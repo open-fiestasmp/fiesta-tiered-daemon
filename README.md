@@ -48,4 +48,11 @@ go test -race ./...
 go vet ./...
 ```
 
+Install the staged-change secret scan before committing:
+
+```sh
+python3 -m pip install pre-commit
+pre-commit install
+```
+
 Tests use temporary synthetic files and SQLite databases. A passing test does not prove compatibility with Paper, remote restore latency, quota enforcement on the USA host, or production readiness.
