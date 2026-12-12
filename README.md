@@ -1,0 +1,51 @@
+# Fiesta Tiered Daemon
+
+This is an isolated prototype for moving whole Minecraft region bundles between storage tiers while stock Paper keeps using normal region-file paths.
+
+It is not connected to either live server. Do not mount it over a world or enable eviction.
+
+## Current code
+
+- `internal/regionfs` exposes marked remote files through FUSE and restores their full bundle before opening a file. If marker lookup or restore fails, a region path remains visible and open fails with an I/O error. That keeps an unavailable remote copy from looking like an empty, new region.
+- `internal/index` stores region state in SQLite WAL mode. It tracks raw and stored hashes separately, records transfer phases, and rejects invalid state changes.
+- `internal/bundle` scans terrain, entity, POI, and oversized-chunk files for one region. It rejects symlinks, changing files, invalid region headers, missing `.mcc` files referenced by a region header, and non-canonical filenames.
+- The index includes byte reservations with a 200,000,000,000-byte Tier 2 hard limit and 185,000,000,000-byte high-water mark. Noncritical reservations stop at high water; critical recalls may use the remaining hard-limit space.
+- Tier 3 has no connection or credentials. It remains unconfigured and disabled.
+
+The index quota guard only works if every Tier 2 region write, archive staging write, and Git staging write uses the same quota index. No live shared writer, OS-enforced allocation, or Tier 2 quota has been verified, so this code does not yet enforce the USA cap in production.
+
+## Transfer ordering
+
+For a move to a remote tier, the caller must:
+
+1. Reserve the destination and staging bytes.
+2. Copy the complete region bundle to staging and verify its raw and stored hashes.
+3. Record the verified destination with `ReadyMove` while the source remains authoritative.
+4. Acquire the eviction gate, confirm Paper has no open file handles for the bundle, publish durable markers, then unlink the source.
+5. Call `CommitMove`; `ReadyMove` accounts the stored bytes and consumes the reservation.
+
+If the process stops after the remote copy is verified, the source remains available or the ready marker points to the verified copy. Before `ReadyMove`, a failed attempt uses `AbortMove` and releases its reservation. After `ReadyMove`, keep the pending marker until the verified remote object has been removed, then use `AbortReadyMove` to release its accounted bytes. If remote cleanup fails, leave the ready marker in place. Never remove the only verified copy.
+
+For recall, reserve local space first, fetch the entire bundle to a temporary directory, verify every file and the bundle manifest, atomically install it, then call `CommitRecall`. Keep the remote copy until the restored local bundle has been checked.
+
+The code does not yet implement these callers or crash-recovery reconciliation. The sequence above is a contract for the next implementation stage, not a claim that transfers run today.
+
+## Blockers before a production trial
+
+- The current India filesystem is nearly full, so there is no room for the required full baseline backup or safe restore testing.
+- The USA host does not have a verified 200 GB Fiesta allocation or a quota shared with Git staging.
+- Oracle does not have a verified WireGuard path to the USA host.
+- The FUSE catalog is still a test interface. It is not connected to the SQLite index or a remote transport.
+- Stock Paper 1.21.11 has not been exercised against this mount. The Paper helper plugin, movement guard, player proximity checks, backup restore test, and post-crash recovery are not implemented.
+- Paper's live region-file cache remains at its existing value. Do not change it until a full backup and a controlled compatibility test are available.
+
+## Development checks
+
+Run the local tests with Go 1.26 or newer:
+
+```sh
+go test -race ./...
+go vet ./...
+```
+
+Tests use temporary synthetic files and SQLite databases. A passing test does not prove compatibility with Paper, remote restore latency, quota enforcement on the USA host, or production readiness.

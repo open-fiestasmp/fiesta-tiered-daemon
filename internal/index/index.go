@@ -1,0 +1,940 @@
+package index
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type Tier int
+
+const (
+	India Tier = iota + 1
+	USA
+	Drive
+)
+
+type State string
+
+const (
+	Active      State = "ACTIVE"
+	MigratingT2 State = "MIGRATING_T2"
+	Warm        State = "WARM"
+	MigratingT3 State = "MIGRATING_T3"
+	Cold        State = "COLD"
+	RecallingT1 State = "RECALLING_T1"
+)
+
+var (
+	ErrNotFound      = errors.New("region not found")
+	ErrConflict      = errors.New("region state changed")
+	ErrHardLimit     = errors.New("storage hard limit would be exceeded")
+	ErrHighWater     = errors.New("storage high-water mark blocks noncritical growth")
+	ErrTier3Disabled = errors.New("Tier 3 is disabled")
+)
+
+const Tier2HardLimit int64 = 200_000_000_000
+const Tier2HighWater int64 = 185_000_000_000
+const Tier3HardLimit int64 = 3_000_000_000_000
+
+type Key struct {
+	Dimension string
+	RegionX   int64
+	RegionZ   int64
+}
+
+type Region struct {
+	Key
+	Filename            string
+	Tier                Tier
+	State               State
+	Pinned              bool
+	RemoteReady         bool
+	PendingReady        bool
+	RawBytes            int64
+	StoredBytes         int64
+	SHA256              string
+	StoredSHA256        string
+	PendingBytes        int64
+	PendingStoredSHA256 string
+	LastAccessed        time.Time
+	LastModified        time.Time
+	TierChanged         time.Time
+}
+
+type BundleFile struct {
+	Component string
+	Filename  string
+	RawBytes  int64
+	SHA256    string
+	Mode      uint32
+	ModTime   time.Time
+}
+
+type RemoteFile struct {
+	Region Region
+	File   BundleFile
+}
+
+type Store struct {
+	db           *sql.DB
+	tier3Enabled bool
+}
+
+func Open(path string) (*Store, error) {
+	return OpenWithOptions(path, Options{})
+}
+
+type Options struct {
+	Tier3Enabled bool
+}
+
+func OpenWithOptions(path string, options Options) (*Store, error) {
+	if !filepath.IsAbs(path) {
+		return nil, errors.New("index path must be absolute")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	dsn := (&url.URL{Scheme: "file", Path: path}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxLifetime(0)
+	store := &Store{db: db, tier3Enabled: options.Tier3Enabled}
+	if err := store.init(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return store, nil
+}
+
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) init() error {
+	for _, statement := range []string{
+		`PRAGMA busy_timeout=5000`,
+		`PRAGMA journal_mode=WAL`,
+		`PRAGMA synchronous=FULL`,
+		`PRAGMA foreign_keys=ON`,
+		`CREATE TABLE IF NOT EXISTS schema_meta (version INTEGER NOT NULL)`,
+		`INSERT INTO schema_meta(version) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_meta)`,
+		`CREATE TABLE IF NOT EXISTS regions (
+			dimension TEXT NOT NULL CHECK (dimension IN ('overworld','nether','end')),
+			region_x INTEGER NOT NULL,
+			region_z INTEGER NOT NULL,
+			filename TEXT NOT NULL,
+			tier INTEGER NOT NULL CHECK (tier BETWEEN 1 AND 3),
+			state TEXT NOT NULL CHECK (state IN ('ACTIVE','MIGRATING_T2','WARM','MIGRATING_T3','COLD','RECALLING_T1')),
+			pinned INTEGER NOT NULL CHECK (pinned IN (0,1)),
+			remote_ready INTEGER NOT NULL CHECK (remote_ready IN (0,1)),
+			pending_ready INTEGER NOT NULL CHECK (pending_ready IN (0,1)),
+			raw_bytes INTEGER NOT NULL CHECK (raw_bytes >= 0),
+			stored_bytes INTEGER NOT NULL CHECK (stored_bytes >= 0),
+			sha256 TEXT NOT NULL,
+			stored_sha256 TEXT NOT NULL,
+			pending_bytes INTEGER NOT NULL DEFAULT 0 CHECK (pending_bytes >= 0),
+			pending_stored_sha256 TEXT NOT NULL DEFAULT '',
+			last_accessed INTEGER NOT NULL,
+			last_modified INTEGER NOT NULL,
+			tier_changed_at INTEGER NOT NULL,
+			PRIMARY KEY (dimension, region_x, region_z),
+			UNIQUE (dimension, filename)
+		)`,
+		`CREATE INDEX IF NOT EXISTS regions_eviction ON regions(tier,state,pinned,last_accessed,raw_bytes DESC)`,
+		`CREATE TABLE IF NOT EXISTS bundle_files (
+			dimension TEXT NOT NULL,
+			region_x INTEGER NOT NULL,
+			region_z INTEGER NOT NULL,
+			component TEXT NOT NULL CHECK (component IN ('region','entities','poi')),
+			filename TEXT NOT NULL,
+			raw_bytes INTEGER NOT NULL CHECK (raw_bytes > 0),
+			sha256 TEXT NOT NULL,
+			mode INTEGER NOT NULL CHECK (mode BETWEEN 0 AND 511),
+			modified_at INTEGER NOT NULL,
+			PRIMARY KEY (dimension,region_x,region_z,component,filename),
+			FOREIGN KEY (dimension,region_x,region_z) REFERENCES regions(dimension,region_x,region_z) ON DELETE CASCADE
+		)`,
+		`CREATE TABLE IF NOT EXISTS tier_quota (
+			tier INTEGER PRIMARY KEY CHECK (tier BETWEEN 1 AND 3),
+			hard_limit INTEGER NOT NULL CHECK (hard_limit > 0),
+			high_water INTEGER NOT NULL CHECK (high_water >= 0 AND high_water <= hard_limit),
+			used_bytes INTEGER NOT NULL CHECK (used_bytes >= 0),
+			reserved_bytes INTEGER NOT NULL DEFAULT 0 CHECK (reserved_bytes >= 0)
+		)`,
+		`CREATE TABLE IF NOT EXISTS quota_reservations (
+			reservation_id TEXT PRIMARY KEY,
+			tier INTEGER NOT NULL REFERENCES tier_quota(tier),
+			bytes INTEGER NOT NULL CHECK (bytes > 0),
+			critical INTEGER NOT NULL CHECK (critical IN (0,1)),
+			created_at INTEGER NOT NULL
+		)`,
+	} {
+		if _, err := s.db.Exec(statement); err != nil {
+			return err
+		}
+	}
+	var version int
+	if err := s.db.QueryRow(`SELECT version FROM schema_meta LIMIT 1`).Scan(&version); err != nil {
+		return err
+	}
+	if version != 1 {
+		return fmt.Errorf("unsupported index schema version %d", version)
+	}
+	return nil
+}
+
+func (s *Store) InsertLocal(region Region) error {
+	if err := validate(region); err != nil {
+		return err
+	}
+	if region.Tier != India || region.State != Active {
+		return errors.New("new local entries must start active on Tier 1")
+	}
+	if region.TierChanged.IsZero() {
+		region.TierChanged = time.Now()
+	}
+	if region.StoredSHA256 == "" {
+		region.StoredSHA256 = region.SHA256
+	}
+	if !validHash(region.StoredSHA256) {
+		return errors.New("invalid stored SHA-256")
+	}
+	_, err := s.db.Exec(`INSERT INTO regions(dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		region.Dimension, region.RegionX, region.RegionZ, region.Filename,
+		int(region.Tier), string(region.State), boolInt(region.Pinned), boolInt(region.RemoteReady), boolInt(region.PendingReady),
+		region.RawBytes, region.StoredBytes, strings.ToLower(region.SHA256), strings.ToLower(region.StoredSHA256), region.PendingBytes, region.PendingStoredSHA256,
+		unix(region.LastAccessed), unix(region.LastModified), unix(region.TierChanged))
+	return err
+}
+
+func (s *Store) Get(key Key) (Region, error) {
+	if err := validateKey(key); err != nil {
+		return Region{}, err
+	}
+	region, err := scanRegion(s.db.QueryRow(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at FROM regions WHERE dimension=? AND region_x=? AND region_z=?`, key.Dimension, key.RegionX, key.RegionZ))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Region{}, ErrNotFound
+	}
+	return region, err
+}
+
+func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	if len(files) == 0 || len(files) > 4096 {
+		return errors.New("bundle manifest must contain between 1 and 4096 files")
+	}
+	seen := make(map[string]struct{}, len(files))
+	var total int64
+	var newest time.Time
+	for _, file := range files {
+		if !validBundleFile(key, file) {
+			return errors.New("invalid bundle file metadata")
+		}
+		identity := file.Component + "\x00" + file.Filename
+		if _, ok := seen[identity]; ok {
+			return errors.New("duplicate bundle file")
+		}
+		seen[identity] = struct{}{}
+		if total > int64(^uint64(0)>>1)-file.RawBytes {
+			return errors.New("bundle size overflows int64")
+		}
+		total += file.RawBytes
+		if file.ModTime.After(newest) {
+			newest = file.ModTime
+		}
+	}
+	mainName := fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ)
+	if _, ok := seen["region\x00"+mainName]; !ok {
+		return errors.New("bundle manifest is missing its terrain region file")
+	}
+	bundleHash := manifestHash(files)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var tier int
+	var state string
+	var remoteReady, pendingReady int
+	if err := tx.QueryRow(`SELECT tier,state,remote_ready,pending_ready FROM regions WHERE dimension=? AND region_x=? AND region_z=?`, key.Dimension, key.RegionX, key.RegionZ).
+		Scan(&tier, &state, &remoteReady, &pendingReady); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if tier != int(India) || state != string(Active) || remoteReady != 0 || pendingReady != 0 {
+		return ErrConflict
+	}
+	if _, err := tx.Exec(`DELETE FROM bundle_files WHERE dimension=? AND region_x=? AND region_z=?`, key.Dimension, key.RegionX, key.RegionZ); err != nil {
+		return err
+	}
+	for _, file := range files {
+		if _, err := tx.Exec(`INSERT INTO bundle_files(dimension,region_x,region_z,component,filename,raw_bytes,sha256,mode,modified_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+			key.Dimension, key.RegionX, key.RegionZ, file.Component, file.Filename, file.RawBytes, strings.ToLower(file.SHA256), file.Mode&0777, unix(file.ModTime)); err != nil {
+			return err
+		}
+	}
+	result, err := tx.Exec(`UPDATE regions SET raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,last_modified=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state='ACTIVE' AND remote_ready=0 AND pending_ready=0`,
+		total, total, bundleHash, bundleHash, unix(newest), key.Dimension, key.RegionX, key.RegionZ)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Manifest(key Key) ([]BundleFile, error) {
+	if err := validateKey(key); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT component,filename,raw_bytes,sha256,mode,modified_at FROM bundle_files WHERE dimension=? AND region_x=? AND region_z=? ORDER BY component,filename`, key.Dimension, key.RegionX, key.RegionZ)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var files []BundleFile
+	for rows.Next() {
+		var file BundleFile
+		var modified int64
+		if err := rows.Scan(&file.Component, &file.Filename, &file.RawBytes, &file.SHA256, &file.Mode, &modified); err != nil {
+			return nil, err
+		}
+		file.ModTime = fromUnix(modified)
+		files = append(files, file)
+	}
+	return files, rows.Err()
+}
+
+func (s *Store) FindBundleFile(key Key, component, filename string) (Region, BundleFile, bool, error) {
+	region, err := s.Get(key)
+	if errors.Is(err, ErrNotFound) {
+		return Region{}, BundleFile{}, false, nil
+	}
+	if err != nil {
+		return Region{}, BundleFile{}, false, err
+	}
+	var file BundleFile
+	var modified int64
+	err = s.db.QueryRow(`SELECT component,filename,raw_bytes,sha256,mode,modified_at FROM bundle_files WHERE dimension=? AND region_x=? AND region_z=? AND component=? AND filename=?`,
+		key.Dimension, key.RegionX, key.RegionZ, component, filename).Scan(&file.Component, &file.Filename, &file.RawBytes, &file.SHA256, &file.Mode, &modified)
+	if errors.Is(err, sql.ErrNoRows) {
+		return region, BundleFile{}, false, nil
+	}
+	if err != nil {
+		return Region{}, BundleFile{}, false, err
+	}
+	file.ModTime = fromUnix(modified)
+	return region, file, true, nil
+}
+
+func (s *Store) RemoteFiles(dimension, component string) ([]RemoteFile, error) {
+	if err := validateKey(Key{Dimension: dimension}); err != nil {
+		return nil, err
+	}
+	if component != "region" && component != "entities" && component != "poi" {
+		return nil, errors.New("invalid bundle component")
+	}
+	rows, err := s.db.Query(`SELECT r.dimension,r.region_x,r.region_z,r.filename,r.tier,r.state,r.pinned,r.remote_ready,r.pending_ready,r.raw_bytes,r.stored_bytes,r.sha256,r.stored_sha256,r.pending_bytes,r.pending_stored_sha256,r.last_accessed,r.last_modified,r.tier_changed_at,
+		f.component,f.filename,f.raw_bytes,f.sha256,f.mode,f.modified_at
+		FROM regions r JOIN bundle_files f ON f.dimension=r.dimension AND f.region_x=r.region_x AND f.region_z=r.region_z
+		WHERE r.dimension=? AND f.component=? AND (r.remote_ready=1 OR r.pending_ready=1) ORDER BY f.filename`, dimension, component)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []RemoteFile
+	for rows.Next() {
+		var remote RemoteFile
+		var tier, pinned, remoteReady, pendingReady int
+		var state string
+		var accessed, modified, changed, fileModified int64
+		if err := rows.Scan(&remote.Region.Dimension, &remote.Region.RegionX, &remote.Region.RegionZ, &remote.Region.Filename,
+			&tier, &state, &pinned, &remoteReady, &pendingReady, &remote.Region.RawBytes, &remote.Region.StoredBytes,
+			&remote.Region.SHA256, &remote.Region.StoredSHA256, &remote.Region.PendingBytes, &remote.Region.PendingStoredSHA256,
+			&accessed, &modified, &changed, &remote.File.Component, &remote.File.Filename, &remote.File.RawBytes,
+			&remote.File.SHA256, &remote.File.Mode, &fileModified); err != nil {
+			return nil, err
+		}
+		remote.Region.Tier, remote.Region.State = Tier(tier), State(state)
+		remote.Region.Pinned, remote.Region.RemoteReady, remote.Region.PendingReady = pinned != 0, remoteReady != 0, pendingReady != 0
+		remote.Region.LastAccessed, remote.Region.LastModified, remote.Region.TierChanged = fromUnix(accessed), fromUnix(modified), fromUnix(changed)
+		remote.File.ModTime = fromUnix(fileModified)
+		result = append(result, remote)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) SetLastAccessed(key Key, at time.Time) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	result, err := s.db.Exec(`UPDATE regions SET last_accessed=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state='ACTIVE'`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
+	return requireOne(result, err)
+}
+
+func (s *Store) SetPinned(key Key, pinned bool) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	var result sql.Result
+	var err error
+	if pinned {
+		result, err = s.db.Exec(`UPDATE regions SET pinned=1 WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state='ACTIVE' AND remote_ready=0`, key.Dimension, key.RegionX, key.RegionZ)
+	} else {
+		result, err = s.db.Exec(`UPDATE regions SET pinned=0 WHERE dimension=? AND region_x=? AND region_z=? AND state IN ('ACTIVE','WARM','COLD')`, key.Dimension, key.RegionX, key.RegionZ)
+	}
+	return requireOne(result, err)
+}
+
+func (s *Store) EvictionCandidates(cutoff time.Time, limit int) ([]Region, error) {
+	if limit < 1 {
+		return nil, errors.New("candidate limit must be positive")
+	}
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at
+		FROM regions WHERE tier=1 AND state='ACTIVE' AND pinned=0 AND remote_ready=0 AND last_accessed>0 AND last_accessed<=? AND raw_bytes>=8192 AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-fA-F]*'
+		ORDER BY raw_bytes DESC, last_accessed ASC LIMIT ?`, unix(cutoff), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []Region
+	for rows.Next() {
+		region, err := scanRegion(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, region)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) BeginMove(key Key, destination Tier, at time.Time) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	var from Tier
+	var state, next string
+	switch destination {
+	case USA:
+		if _, err := s.GetQuota(USA); err != nil {
+			return err
+		}
+		from, state, next = India, string(Active), string(MigratingT2)
+	case Drive:
+		if !s.tier3Enabled {
+			return ErrTier3Disabled
+		}
+		if _, err := s.GetQuota(Drive); err != nil {
+			return err
+		}
+		from, state, next = USA, string(Warm), string(MigratingT3)
+	default:
+		return errors.New("invalid move destination")
+	}
+	var sourceReady int
+	if destination == Drive {
+		sourceReady = 1
+	}
+	result, err := s.db.Exec(`UPDATE regions SET state=?,tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND remote_ready=? AND pending_ready=0 AND pending_bytes=0 AND raw_bytes>=8192 AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-fA-F]*'`,
+		next, unix(at), key.Dimension, key.RegionX, key.RegionZ, int(from), state, sourceReady)
+	return requireOne(result, err)
+}
+
+// ReadyMove records a copied destination only after both destination hashes
+// have been checked. The source remains authoritative until CommitMove.
+func (s *Store) ReadyMove(key Key, destination Tier, storedBytes int64, sha256, storedSHA256, reservationID string) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	if storedBytes <= 0 || !validHash(sha256) || !validHash(storedSHA256) || reservationID == "" {
+		return errors.New("stored size, both SHA-256 hashes, and a quota reservation are required")
+	}
+	var tier int
+	var state string
+	switch destination {
+	case USA:
+		tier, state = int(India), string(MigratingT2)
+	case Drive:
+		if !s.tier3Enabled {
+			return ErrTier3Disabled
+		}
+		tier, state = int(USA), string(MigratingT3)
+	default:
+		return errors.New("invalid move destination")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var reservedTier int
+	var reservedBytes int64
+	if err := tx.QueryRow(`SELECT tier,bytes FROM quota_reservations WHERE reservation_id=?`, reservationID).Scan(&reservedTier, &reservedBytes); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if reservedTier != int(destination) || storedBytes > reservedBytes {
+		return ErrHardLimit
+	}
+	result, err := tx.Exec(`UPDATE regions SET pending_ready=1,pending_bytes=?,pending_stored_sha256=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND pending_ready=0 AND pending_bytes=0 AND lower(sha256)=lower(?)`,
+		storedBytes, strings.ToLower(storedSHA256), key.Dimension, key.RegionX, key.RegionZ, tier, state, sha256)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	result, err = tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes+?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=? AND used_bytes+?<=hard_limit`, storedBytes, reservedBytes, int(destination), reservedBytes, storedBytes)
+	if err := requireOne(result, err); err != nil {
+		if errors.Is(err, ErrConflict) {
+			return ErrHardLimit
+		}
+		return err
+	}
+	result, err = tx.Exec(`DELETE FROM quota_reservations WHERE reservation_id=?`, reservationID)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// CommitMove is called only after the verified destination marker is durable,
+// Paper handles are clear, and the source path has been unlinked.
+func (s *Store) CommitMove(key Key, destination Tier, at time.Time) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	var from int
+	var migrating, stable string
+	switch destination {
+	case USA:
+		from, migrating, stable = int(India), string(MigratingT2), string(Warm)
+	case Drive:
+		from, migrating, stable = int(USA), string(MigratingT3), string(Cold)
+	default:
+		return errors.New("invalid move destination")
+	}
+	result, err := s.db.Exec(`UPDATE regions SET tier=?,state=?,remote_ready=1,pending_ready=0,stored_bytes=pending_bytes,stored_sha256=pending_stored_sha256,pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND pending_ready=1 AND pending_bytes>0 AND length(pending_stored_sha256)=64`,
+		int(destination), stable, unix(at), key.Dimension, key.RegionX, key.RegionZ, from, migrating)
+	return requireOne(result, err)
+}
+
+func (s *Store) AbortMove(key Key, destination Tier, at time.Time) error {
+	return s.abortMove(key, destination, at, false)
+}
+
+// AbortReadyMove rolls back ReadyMove after the caller has removed the verified
+// destination object. If that object cannot be removed, leave the ready marker
+// in place so reads can still recall the authoritative copy.
+func (s *Store) AbortReadyMove(key Key, destination Tier, at time.Time) error {
+	return s.abortMove(key, destination, at, true)
+}
+
+func (s *Store) abortMove(key Key, destination Tier, at time.Time, ready bool) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	var tier int
+	var migrating, stable string
+	switch destination {
+	case USA:
+		tier, migrating, stable = int(India), string(MigratingT2), string(Active)
+	case Drive:
+		tier, migrating, stable = int(USA), string(MigratingT3), string(Warm)
+	default:
+		return errors.New("invalid move destination")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var pendingReady int
+	var pendingBytes int64
+	if err := tx.QueryRow(`SELECT pending_ready,pending_bytes FROM regions WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=?`,
+		key.Dimension, key.RegionX, key.RegionZ, tier, migrating).Scan(&pendingReady, &pendingBytes); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrConflict
+		}
+		return err
+	}
+	if (pendingReady != 0) != ready {
+		return ErrConflict
+	}
+	if pendingReady != 0 {
+		if pendingBytes <= 0 {
+			return ErrConflict
+		}
+		result, err := tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes-? WHERE tier=? AND used_bytes>=?`, pendingBytes, int(destination), pendingBytes)
+		if err := requireOne(result, err); err != nil {
+			return err
+		}
+	}
+	result, err := tx.Exec(`UPDATE regions SET state=?,pending_ready=0,pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=?`,
+		stable, unix(at), key.Dimension, key.RegionX, key.RegionZ, tier, migrating)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) BeginRecall(key Key, at time.Time) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	result, err := s.db.Exec(`UPDATE regions SET state='RECALLING_T1',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND remote_ready=1 AND pending_ready=0 AND ((tier=2 AND state='WARM') OR (tier=3 AND state='COLD'))`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
+	return requireOne(result, err)
+}
+
+func (s *Store) CommitRecall(key Key, rawBytes int64, sha256 string, at time.Time) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	if rawBytes < 8192 || !validHash(sha256) {
+		return errors.New("raw size and SHA-256 are required")
+	}
+	result, err := s.db.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
+		rawBytes, rawBytes, strings.ToLower(sha256), strings.ToLower(sha256), unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
+	return requireOne(result, err)
+}
+
+func (s *Store) AbortRecall(key Key, at time.Time) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	result, err := s.db.Exec(`UPDATE regions SET state=CASE tier WHEN 2 THEN 'WARM' WHEN 3 THEN 'COLD' ELSE state END,remote_ready=1,pending_ready=0,tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND tier IN (2,3)`,
+		unix(at), key.Dimension, key.RegionX, key.RegionZ)
+	return requireOne(result, err)
+}
+
+func (s *Store) TierUsage(tier Tier) (int64, error) {
+	if tier < India || tier > Drive {
+		return 0, errors.New("invalid tier")
+	}
+	var bytes int64
+	err := s.db.QueryRow(`SELECT COALESCE(SUM(stored_bytes),0) FROM regions WHERE tier=?`, int(tier)).Scan(&bytes)
+	return bytes, err
+}
+
+type Quota struct {
+	Tier          Tier
+	HardLimit     int64
+	HighWater     int64
+	UsedBytes     int64
+	ReservedBytes int64
+}
+
+func (s *Store) ConfigureQuota(tier Tier, hardLimit, highWater, observedBytes int64) error {
+	if tier < India || tier > Drive || hardLimit <= 0 || highWater < 0 || highWater > hardLimit || observedBytes < 0 {
+		return errors.New("invalid quota configuration or observed usage")
+	}
+	if tier == USA && (hardLimit != Tier2HardLimit || highWater != Tier2HighWater) {
+		return errors.New("Tier 2 quota must use the configured hard limit and high-water mark")
+	}
+	if tier == Drive && (hardLimit != Tier3HardLimit || highWater != Tier3HardLimit) {
+		return errors.New("Tier 3 quota must use the configured 3 TB hard limit")
+	}
+	_, err := s.db.Exec(`INSERT INTO tier_quota(tier,hard_limit,high_water,used_bytes,reserved_bytes) VALUES(?,?,?,?,0)
+		ON CONFLICT(tier) DO UPDATE SET hard_limit=excluded.hard_limit,high_water=excluded.high_water,used_bytes=excluded.used_bytes`,
+		int(tier), hardLimit, highWater, observedBytes)
+	return err
+}
+
+func (s *Store) GetQuota(tier Tier) (Quota, error) {
+	var quota Quota
+	quota.Tier = tier
+	err := s.db.QueryRow(`SELECT hard_limit,high_water,used_bytes,reserved_bytes FROM tier_quota WHERE tier=?`, int(tier)).Scan(
+		&quota.HardLimit, &quota.HighWater, &quota.UsedBytes, &quota.ReservedBytes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Quota{}, ErrNotFound
+	}
+	return quota, err
+}
+
+func (s *Store) ReconcileUsage(tier Tier, observedBytes int64) (Quota, error) {
+	if observedBytes < 0 {
+		return Quota{}, errors.New("observed usage cannot be negative")
+	}
+	result, err := s.db.Exec(`UPDATE tier_quota SET used_bytes=? WHERE tier=?`, observedBytes, int(tier))
+	if err := requireOne(result, err); err != nil {
+		return Quota{}, err
+	}
+	quota, err := s.GetQuota(tier)
+	if err != nil {
+		return Quota{}, err
+	}
+	if quota.UsedBytes+quota.ReservedBytes > quota.HardLimit {
+		return quota, ErrHardLimit
+	}
+	return quota, nil
+}
+
+func (s *Store) TryReserve(tier Tier, id string, bytes int64, critical bool, at time.Time) error {
+	if tier < India || tier > Drive || id == "" || bytes <= 0 {
+		return errors.New("invalid quota reservation")
+	}
+	if tier == Drive && !s.tier3Enabled {
+		return ErrTier3Disabled
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`UPDATE tier_quota SET reserved_bytes=reserved_bytes+? WHERE tier=? AND used_bytes+reserved_bytes+?<=hard_limit AND (?=1 OR used_bytes+reserved_bytes+?<=high_water)`,
+		bytes, int(tier), bytes, boolInt(critical), bytes)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil {
+		return err
+	} else if count != 1 {
+		var hard, high, used, reserved int64
+		if err := tx.QueryRow(`SELECT hard_limit,high_water,used_bytes,reserved_bytes FROM tier_quota WHERE tier=?`, int(tier)).Scan(&hard, &high, &used, &reserved); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		if bytes > hard-used-reserved {
+			return ErrHardLimit
+		}
+		if !critical && bytes > high-used-reserved {
+			return ErrHighWater
+		}
+		return ErrHardLimit
+	}
+	if _, err := tx.Exec(`INSERT INTO quota_reservations(reservation_id,tier,bytes,critical,created_at) VALUES(?,?,?,?,?)`, id, int(tier), bytes, boolInt(critical), unix(at)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) CommitReservation(id string, actualBytes int64) error {
+	if id == "" || actualBytes <= 0 {
+		return errors.New("invalid reservation commit")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var tier int
+	var reserved int64
+	if err := tx.QueryRow(`SELECT tier,bytes FROM quota_reservations WHERE reservation_id=?`, id).Scan(&tier, &reserved); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if actualBytes > reserved {
+		return ErrHardLimit
+	}
+	result, err := tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes+?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=? AND used_bytes+?<=hard_limit`, actualBytes, reserved, tier, reserved, actualBytes)
+	if err != nil {
+		return err
+	}
+	if count, err := result.RowsAffected(); err != nil {
+		return err
+	} else if count != 1 {
+		return ErrHardLimit
+	}
+	if _, err := tx.Exec(`DELETE FROM quota_reservations WHERE reservation_id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ReleaseUsage(tier Tier, bytes int64) error {
+	if tier < India || tier > Drive || bytes <= 0 {
+		return errors.New("invalid quota usage release")
+	}
+	result, err := s.db.Exec(`UPDATE tier_quota SET used_bytes=used_bytes-? WHERE tier=? AND used_bytes>=?`, bytes, int(tier), bytes)
+	return requireOne(result, err)
+}
+
+func (s *Store) ReleaseReservation(id string) error {
+	if id == "" {
+		return errors.New("reservation id is required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var tier int
+	var bytes int64
+	if err := tx.QueryRow(`SELECT tier,bytes FROM quota_reservations WHERE reservation_id=?`, id).Scan(&tier, &bytes); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE tier_quota SET reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=?`, bytes, tier, bytes); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM quota_reservations WHERE reservation_id=?`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func validate(region Region) error {
+	if err := validateKey(region.Key); err != nil {
+		return err
+	}
+	if !validFilename(region.Filename, region.RegionX, region.RegionZ) {
+		return errors.New("filename does not match region coordinates")
+	}
+	if region.Tier < India || region.Tier > Drive || region.RawBytes < 0 || region.StoredBytes < 0 || region.PendingBytes < 0 {
+		return errors.New("invalid tier or byte count")
+	}
+	if region.RemoteReady || region.PendingReady || region.PendingBytes != 0 || region.PendingStoredSHA256 != "" {
+		return errors.New("new local entries cannot have pending remote state")
+	}
+	if region.SHA256 != "" && !validHash(region.SHA256) {
+		return errors.New("invalid SHA-256")
+	}
+	return nil
+}
+
+func validateKey(key Key) error {
+	if key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
+		return errors.New("invalid dimension")
+	}
+	return nil
+}
+
+func validBundleFile(key Key, file BundleFile) bool {
+	if (file.Component != "region" && file.Component != "entities" && file.Component != "poi") ||
+		file.RawBytes <= 0 || !validHash(file.SHA256) || file.Mode&^0777 != 0 || file.Filename == "" ||
+		filepath.Base(file.Filename) != file.Filename || strings.ContainsAny(file.Filename, "/\\\x00") {
+		return false
+	}
+	if strings.HasSuffix(file.Filename, ".mca") {
+		return validFilename(file.Filename, key.RegionX, key.RegionZ) &&
+			file.Filename == fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ) && file.RawBytes >= 8192
+	}
+	if !strings.HasPrefix(file.Filename, "c.") || !strings.HasSuffix(file.Filename, ".mcc") {
+		return false
+	}
+	parts := strings.Split(file.Filename[:len(file.Filename)-4], ".")
+	if len(parts) != 3 || parts[0] != "c" {
+		return false
+	}
+	chunkX, errX := strconv.ParseInt(parts[1], 10, 64)
+	chunkZ, errZ := strconv.ParseInt(parts[2], 10, 64)
+	return errX == nil && errZ == nil && file.Filename == fmt.Sprintf("c.%d.%d.mcc", chunkX, chunkZ) &&
+		floorDiv(chunkX, 32) == key.RegionX && floorDiv(chunkZ, 32) == key.RegionZ
+}
+
+func floorDiv(value, divisor int64) int64 {
+	quotient := value / divisor
+	if value%divisor < 0 {
+		quotient--
+	}
+	return quotient
+}
+
+func manifestHash(files []BundleFile) string {
+	ordered := append([]BundleFile(nil), files...)
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].Component == ordered[j].Component {
+			return ordered[i].Filename < ordered[j].Filename
+		}
+		return ordered[i].Component < ordered[j].Component
+	})
+	hash := sha256.New()
+	for _, file := range ordered {
+		_, _ = fmt.Fprintf(hash, "%s\x00%s\x00%d\x00%s\x00%o\x00%d\n", file.Component, file.Filename, file.RawBytes, strings.ToLower(file.SHA256), file.Mode&0777, unix(file.ModTime))
+	}
+	return hex.EncodeToString(hash.Sum(nil))
+}
+
+func validFilename(name string, x, z int64) bool {
+	if filepath.Base(name) != name || !strings.HasPrefix(name, "r.") || !strings.HasSuffix(name, ".mca") {
+		return false
+	}
+	parts := strings.Split(name[:len(name)-4], ".")
+	if len(parts) != 3 || parts[0] != "r" {
+		return false
+	}
+	fileX, errX := strconv.ParseInt(parts[1], 10, 64)
+	fileZ, errZ := strconv.ParseInt(parts[2], 10, 64)
+	return errX == nil && errZ == nil && fileX == x && fileZ == z && name == fmt.Sprintf("r.%d.%d.mca", x, z)
+}
+
+func validHash(hash string) bool {
+	if len(hash) != 64 {
+		return false
+	}
+	for _, char := range hash {
+		if !('0' <= char && char <= '9') && !('a' <= char && char <= 'f') && !('A' <= char && char <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
+type scanner interface{ Scan(...any) error }
+
+func scanRegion(row scanner) (Region, error) {
+	var region Region
+	var tier int
+	var state string
+	var pinned int
+	var remoteReady int
+	var pendingReady int
+	var accessed, modified, changed int64
+	err := row.Scan(&region.Dimension, &region.RegionX, &region.RegionZ, &region.Filename,
+		&tier, &state, &pinned, &remoteReady, &pendingReady, &region.RawBytes, &region.StoredBytes, &region.SHA256, &region.StoredSHA256, &region.PendingBytes, &region.PendingStoredSHA256,
+		&accessed, &modified, &changed)
+	if err != nil {
+		return Region{}, err
+	}
+	region.Tier, region.State, region.Pinned, region.RemoteReady, region.PendingReady = Tier(tier), State(state), pinned != 0, remoteReady != 0, pendingReady != 0
+	region.LastAccessed, region.LastModified, region.TierChanged = fromUnix(accessed), fromUnix(modified), fromUnix(changed)
+	return region, nil
+}
+
+func requireOne(result sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return ErrConflict
+	}
+	return nil
+}
+
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
+}
+
+func unix(value time.Time) int64 { return value.UnixNano() }
+
+func fromUnix(value int64) time.Time { return time.Unix(0, value) }

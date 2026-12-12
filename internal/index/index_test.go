@@ -1,0 +1,563 @@
+package index
+
+import (
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+)
+
+const testHash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+func openTestStore(t *testing.T) *Store {
+	return openTestStoreWithOptions(t, Options{})
+}
+
+func openTestStoreWithOptions(t *testing.T, options Options) *Store {
+	t.Helper()
+	store, err := OpenWithOptions(filepath.Join(t.TempDir(), "state", "region_index.db"), options)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close index: %v", err)
+		}
+	})
+	return store
+}
+
+func testRegion(x, z int64, bytes int64) Region {
+	now := time.Unix(1_800_000_000, 0)
+	return Region{
+		Key:          Key{Dimension: "overworld", RegionX: x, RegionZ: z},
+		Filename:     "r." + itoa(x) + "." + itoa(z) + ".mca",
+		Tier:         India,
+		State:        Active,
+		RawBytes:     bytes,
+		StoredBytes:  bytes,
+		SHA256:       testHash,
+		LastAccessed: now,
+		LastModified: now,
+		TierChanged:  now,
+	}
+}
+
+func itoa(value int64) string {
+	return strconv.FormatInt(value, 10)
+}
+
+func TestIndexUsesWALAndRoundTripsRegion(t *testing.T) {
+	store := openTestStore(t)
+	var mode string
+	if err := store.db.QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "wal" {
+		t.Fatalf("journal mode = %q, want wal", mode)
+	}
+	want := testRegion(-3, 8, 8192)
+	if err := store.InsertLocal(want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get(want.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Key != want.Key || got.Filename != want.Filename || got.Tier != want.Tier || got.State != want.State ||
+		got.Pinned != want.Pinned || got.RawBytes != want.RawBytes || got.StoredBytes != want.StoredBytes ||
+		got.SHA256 != want.SHA256 || got.StoredSHA256 != want.SHA256 || !got.LastAccessed.Equal(want.LastAccessed) ||
+		got.RemoteReady || got.PendingReady || got.PendingBytes != 0 || got.PendingStoredSHA256 != "" ||
+		!got.LastModified.Equal(want.LastModified) || !got.TierChanged.Equal(want.TierChanged) {
+		t.Fatalf("round trip mismatch:\n got: %#v\nwant: %#v", got, want)
+	}
+}
+
+func TestBundleManifestKeepsTerrainEntitiesAndOversizedChunksTogether(t *testing.T) {
+	store := openTestStore(t)
+	region := testRegion(-1, -1, 8192)
+	if err := store.InsertLocal(region); err != nil {
+		t.Fatal(err)
+	}
+	files := []BundleFile{
+		{Component: "region", Filename: "r.-1.-1.mca", RawBytes: 8192, SHA256: testHash, Mode: 0644, ModTime: region.LastModified},
+		{Component: "entities", Filename: "r.-1.-1.mca", RawBytes: 8192, SHA256: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff", Mode: 0600, ModTime: region.LastModified.Add(time.Second)},
+		{Component: "region", Filename: "c.-1.-32.mcc", RawBytes: 4096, SHA256: testHash, Mode: 0644, ModTime: region.LastModified},
+		{Component: "entities", Filename: "c.-1.-32.mcc", RawBytes: 4096, SHA256: testHash, Mode: 0644, ModTime: region.LastModified},
+		{Component: "poi", Filename: "c.-1.-32.mcc", RawBytes: 4096, SHA256: testHash, Mode: 0644, ModTime: region.LastModified},
+	}
+	if err := store.ReplaceManifest(region.Key, files); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get(region.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RawBytes != 28672 || got.SHA256 != manifestHash(files) || got.StoredSHA256 != manifestHash(files) {
+		t.Fatalf("bundle aggregate = %#v", got)
+	}
+	manifest, err := store.Manifest(region.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest) != len(files) {
+		t.Fatalf("manifest length = %d, want %d", len(manifest), len(files))
+	}
+	if err := store.ReplaceManifest(region.Key, files[1:]); err == nil {
+		t.Fatal("manifest without terrain file was accepted")
+	}
+	aliased := append([]BundleFile(nil), files...)
+	aliased[1].Filename = "r.-01.-1.mca"
+	if err := store.ReplaceManifest(region.Key, aliased); err == nil {
+		t.Fatal("non-canonical region filename was accepted")
+	}
+	manifest, err = store.Manifest(region.Key)
+	if err != nil || len(manifest) != len(files) {
+		t.Fatalf("invalid replacement changed manifest: length=%d err=%v", len(manifest), err)
+	}
+	if _, _, ok, err := store.FindBundleFile(region.Key, "region", "c.-1.-32.mcc"); err != nil || !ok {
+		t.Fatalf("external chunk lookup ok=%v err=%v", ok, err)
+	}
+
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := store.BeginMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "bundle", 28672, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReadyMove(region.Key, USA, 28672, got.SHA256, testHash, "bundle"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	remote, err := store.RemoteFiles("overworld", "region")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remote) != 2 {
+		t.Fatalf("remote region component files = %d, want terrain and sidecar", len(remote))
+	}
+	remote, err = store.RemoteFiles("overworld", "entities")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remote) != 2 || remote[0].Region.Tier != USA {
+		t.Fatalf("remote entities = %#v", remote)
+	}
+	remote, err = store.RemoteFiles("overworld", "poi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remote) != 1 || remote[0].File.Filename != "c.-1.-32.mcc" {
+		t.Fatalf("remote poi = %#v", remote)
+	}
+}
+
+func TestEvictionCandidatesExcludePinnedSmallAndRecentRegions(t *testing.T) {
+	store := openTestStore(t)
+	base := time.Unix(1_800_000_000, 0)
+	regions := []Region{
+		testRegion(0, 0, 9000),
+		testRegion(1, 0, 12000),
+		testRegion(2, 0, 8191),
+	}
+	regions[1].Pinned = true
+	regions[2].LastAccessed = base.Add(-time.Hour)
+	for _, region := range regions {
+		region.LastAccessed = base.Add(-2 * time.Hour)
+		if err := store.InsertLocal(region); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recent := testRegion(3, 0, 15000)
+	recent.LastAccessed = base.Add(-time.Minute)
+	if err := store.InsertLocal(recent); err != nil {
+		t.Fatal(err)
+	}
+	candidates, err := store.EvictionCandidates(base.Add(-time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 1 || candidates[0].RegionX != 0 {
+		t.Fatalf("candidates = %#v, want only region 0", candidates)
+	}
+	unknownAccess := testRegion(5, 0, 16000)
+	unknownAccess.LastAccessed = time.Time{}
+	if err := store.InsertLocal(unknownAccess); err != nil {
+		t.Fatal(err)
+	}
+	candidates, err = store.EvictionCandidates(base.Add(time.Hour), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range candidates {
+		if candidate.RegionX == 5 {
+			t.Fatal("region with unknown access time was selected for eviction")
+		}
+	}
+}
+
+func TestTierTransitionsAreConditionalAndPreserveHash(t *testing.T) {
+	store := openTestStore(t)
+	region := testRegion(4, -2, 16384)
+	if err := store.InsertLocal(region); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_100, 0)
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginMove(region.Key, USA, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("second begin move error = %v, want conflict", err)
+	}
+	if err := store.CommitMove(region.Key, USA, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("commit before verified destination error = %v, want conflict", err)
+	}
+	if err := store.TryReserve(USA, "tier2-region", 9000, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReadyMove(region.Key, USA, 9000, testHash, testHash, "tier2-region"); err != nil {
+		t.Fatal(err)
+	}
+	intermediate, err := store.Get(region.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intermediate.Tier != India || intermediate.State != MigratingT2 || intermediate.RemoteReady || !intermediate.PendingReady || intermediate.StoredBytes != region.StoredBytes || intermediate.PendingBytes != 9000 {
+		t.Fatalf("pre-unlink record = %#v", intermediate)
+	}
+	if err := store.CommitMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	intermediate, err = store.Get(region.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if intermediate.Tier != USA || intermediate.State != Warm || !intermediate.RemoteReady || intermediate.PendingReady || intermediate.PendingBytes != 0 {
+		t.Fatalf("committed move state = %#v", intermediate)
+	}
+	if got, err := store.TierUsage(USA); err != nil || got != 9000 {
+		t.Fatalf("USA usage = %d, err=%v, want 9000", got, err)
+	}
+	if err := store.SetPinned(region.Key, true); !errors.Is(err, ErrConflict) {
+		t.Fatalf("pinning an offloaded region error = %v, want conflict until recalled", err)
+	}
+	if err := store.BeginRecall(region.Key, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitRecall(region.Key, 16384, testHash, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetPinned(region.Key, true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get(region.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tier != India || got.State != Active || !got.Pinned || got.RemoteReady || got.StoredBytes != 16384 {
+		t.Fatalf("recall result = %#v", got)
+	}
+}
+
+func TestColdArchiveTracksCompressedHashAndRecallRestoresRawHash(t *testing.T) {
+	store := openTestStoreWithOptions(t, Options{Tier3Enabled: true})
+	region := testRegion(-8, 2, 32768)
+	if err := store.InsertLocal(region); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_100, 0)
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "tier2-region", 32768, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReadyMove(region.Key, USA, 32768, testHash, testHash, "tier2-region"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfigureQuota(Drive, Tier3HardLimit, Tier3HardLimit, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginMove(region.Key, Drive, now); err != nil {
+		t.Fatal(err)
+	}
+	compressedHash := "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+	if err := store.TryReserve(Drive, "tier3-region", 12000, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReadyMove(region.Key, Drive, 12000, testHash, compressedHash, "tier3-region"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitMove(region.Key, Drive, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get(region.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tier != Drive || got.State != Cold || got.SHA256 != testHash || got.StoredSHA256 != compressedHash {
+		t.Fatalf("cold record = %#v", got)
+	}
+	if err := store.BeginRecall(region.Key, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitRecall(region.Key, 32768, testHash, now); err != nil {
+		t.Fatal(err)
+	}
+	got, err = store.Get(region.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tier != India || got.State != Active || got.SHA256 != testHash || got.StoredSHA256 != testHash {
+		t.Fatalf("recalled record = %#v", got)
+	}
+}
+
+func TestTier3IsDisabledByDefault(t *testing.T) {
+	store := openTestStore(t)
+	region := testRegion(2, 2, 8192)
+	if err := store.InsertLocal(region); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := store.BeginMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "tier2", 8192, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReadyMove(region.Key, USA, 8192, testHash, testHash, "tier2"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginMove(region.Key, Drive, now); !errors.Is(err, ErrTier3Disabled) {
+		t.Fatalf("Tier 3 move error = %v, want disabled", err)
+	}
+	if err := store.TryReserve(Drive, "tier3", 1, false, now); !errors.Is(err, ErrTier3Disabled) {
+		t.Fatalf("Tier 3 reservation error = %v, want disabled", err)
+	}
+}
+
+func TestFailedTransferCanBeRolledBackWithoutChangingTier(t *testing.T) {
+	store := openTestStore(t)
+	region := testRegion(1, 1, 8192)
+	if err := store.InsertLocal(region); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginMove(region.Key, USA, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AbortMove(region.Key, USA, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.Get(region.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Tier != India || got.State != Active {
+		t.Fatalf("abort result = tier %d state %s", got.Tier, got.State)
+	}
+}
+
+func TestReadyTransferRollbackRequiresReadySpecificPathAndReleasesQuota(t *testing.T) {
+	store := openTestStore(t)
+	region := testRegion(7, -3, 8192)
+	if err := store.InsertLocal(region); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := store.BeginMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "ready-rollback", 8192, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReadyMove(region.Key, USA, 8192, testHash, testHash, "ready-rollback"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AbortMove(region.Key, USA, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("ordinary abort error = %v, want conflict while destination is marked ready", err)
+	}
+	quota, err := store.GetQuota(USA)
+	if err != nil || quota.UsedBytes != 8192 {
+		t.Fatalf("ready destination quota = %#v, err=%v", quota, err)
+	}
+	// The transfer caller has removed the remote object before this rollback.
+	if err := store.AbortReadyMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	quota, err = store.GetQuota(USA)
+	if err != nil || quota.UsedBytes != 0 || quota.ReservedBytes != 0 {
+		t.Fatalf("rolled-back destination quota = %#v, err=%v", quota, err)
+	}
+	got, err := store.Get(region.Key)
+	if err != nil || got.Tier != India || got.State != Active || got.PendingReady || got.PendingBytes != 0 {
+		t.Fatalf("ready move rollback = %#v, err=%v", got, err)
+	}
+}
+
+func TestInvalidHashAndFilenameAreRejected(t *testing.T) {
+	store := openTestStore(t)
+	region := testRegion(0, 0, 8192)
+	region.Filename = "../r.0.0.mca"
+	if err := store.InsertLocal(region); err == nil {
+		t.Fatal("unsafe filename accepted")
+	}
+	region = testRegion(0, 0, 8192)
+	region.SHA256 = "not-a-hash"
+	if err := store.InsertLocal(region); err == nil {
+		t.Fatal("invalid hash accepted")
+	}
+}
+
+func TestQuotaReservationsEnforceHighWaterAndHardLimit(t *testing.T) {
+	store := openTestStore(t)
+	if err := store.ConfigureQuota(India, 1000, 800, 700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(India, "warm-transfer-1", 100, false, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(India, "warm-transfer-2", 1, false, time.Now()); !errors.Is(err, ErrHighWater) {
+		t.Fatalf("reserve above high water error = %v, want ErrHighWater", err)
+	}
+	if err := store.TryReserve(India, "urgent-recall", 200, true, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(India, "over-hard-cap", 1, true, time.Now()); !errors.Is(err, ErrHardLimit) {
+		t.Fatalf("reserve above hard limit error = %v, want ErrHardLimit", err)
+	}
+	if err := store.CommitReservation("warm-transfer-1", 90); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReleaseReservation("urgent-recall"); err != nil {
+		t.Fatal(err)
+	}
+	quota, err := store.GetQuota(India)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quota.UsedBytes != 790 || quota.ReservedBytes != 0 {
+		t.Fatalf("quota after commit/release = %#v", quota)
+	}
+	if err := store.ReleaseUsage(India, 790); err != nil {
+		t.Fatal(err)
+	}
+	quota, err = store.GetQuota(India)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quota.UsedBytes != 0 {
+		t.Fatalf("quota after verified unlink = %#v", quota)
+	}
+}
+
+func TestQuotaReconcileRecordsOverCapUsageAndBlocksGrowth(t *testing.T) {
+	store := openTestStore(t)
+	if err := store.ConfigureQuota(India, 1000, 800, 0); err != nil {
+		t.Fatal(err)
+	}
+	quota, err := store.ReconcileUsage(India, 1001)
+	if !errors.Is(err, ErrHardLimit) || quota.UsedBytes != 1001 {
+		t.Fatalf("over-cap reconciliation = %#v, %v", quota, err)
+	}
+	if err := store.TryReserve(India, "blocked-growth", 1, true, time.Now()); !errors.Is(err, ErrHardLimit) {
+		t.Fatalf("over-cap reserve error = %v, want ErrHardLimit", err)
+	}
+}
+
+func TestTier2QuotaCannotBeRaisedAboveConfiguredCeiling(t *testing.T) {
+	store := openTestStore(t)
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfigureQuota(USA, Tier2HardLimit+1, Tier2HighWater, 0); err == nil {
+		t.Fatal("Tier 2 quota above the hard ceiling was accepted")
+	}
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater-1, 0); err == nil {
+		t.Fatal("unexpected Tier 2 high-water mark was accepted")
+	}
+}
+
+func TestConcurrentQuotaReservationsCannotExceedHardLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "region_index.db")
+	first, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if err := first.ConfigureQuota(India, 10, 10, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	successes := 0
+	errs := make([]error, 0)
+	for i := 0; i < 40; i++ {
+		store := first
+		if i%2 == 1 {
+			store = second
+		}
+		wg.Add(1)
+		go func(i int, store *Store) {
+			defer wg.Done()
+			err := store.TryReserve(India, fmt.Sprintf("reservation-%d", i), 1, true, time.Now())
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				successes++
+			} else if !errors.Is(err, ErrHardLimit) {
+				errs = append(errs, err)
+			}
+		}(i, store)
+	}
+	wg.Wait()
+	if len(errs) != 0 {
+		t.Fatalf("unexpected reservation errors: %v", errs)
+	}
+	if successes != 10 {
+		t.Fatalf("successful reservations = %d, want 10", successes)
+	}
+	quota, err := first.GetQuota(India)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quota.ReservedBytes != 10 || quota.UsedBytes+quota.ReservedBytes > quota.HardLimit {
+		t.Fatalf("concurrent reservations exceeded quota: %#v", quota)
+	}
+}

@@ -1,0 +1,388 @@
+package regionfs
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+)
+
+type fakeCatalog struct {
+	mu        sync.Mutex
+	backing   string
+	files     map[string]FileMeta
+	content   map[string][]byte
+	fail      error
+	lookupErr error
+	listErr   error
+	restores  int
+}
+
+func (f *fakeCatalog) Lookup(_ context.Context, name string) (FileMeta, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lookupErr != nil {
+		return FileMeta{}, false, f.lookupErr
+	}
+	meta, ok := f.files[name]
+	return meta, ok, nil
+}
+
+func (f *fakeCatalog) List(_ context.Context) ([]FileMeta, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	result := make([]FileMeta, 0, len(f.files))
+	for _, meta := range f.files {
+		result = append(result, meta)
+	}
+	return result, nil
+}
+
+func (f *fakeCatalog) Restore(_ context.Context, region string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail != nil {
+		return f.fail
+	}
+	f.restores++
+	for name, meta := range f.files {
+		if meta.Region != region {
+			continue
+		}
+		stage := filepath.Join(f.backing, name+".part")
+		if err := os.WriteFile(stage, f.content[name], 0600); err != nil {
+			return err
+		}
+		if err := os.Rename(stage, filepath.Join(f.backing, name)); err != nil {
+			return err
+		}
+		delete(f.files, name)
+	}
+	return nil
+}
+
+func fixture(t *testing.T) (*Root, *fakeCatalog, string) {
+	t.Helper()
+	backing := t.TempDir()
+	content := []byte("saved-terrain-region")
+	catalog := &fakeCatalog{
+		backing: backing,
+		files: map[string]FileMeta{
+			"r.0.0.mca": {Name: "r.0.0.mca", Region: "overworld/0/0", Size: 8192, Mode: 0644, ModTime: time.Unix(100, 0)},
+		},
+		content: map[string][]byte{"r.0.0.mca": content},
+	}
+	root, err := NewRoot(backing, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.NewNodeFS(root, &fs.Options{})
+	return root, catalog, string(content)
+}
+
+func lookupFile(t *testing.T, root *Root, name string) *fileNode {
+	t.Helper()
+	var out fuse.EntryOut
+	inode, errno := root.Lookup(context.Background(), name, &out)
+	if errno != 0 {
+		t.Fatalf("lookup failed: %v", errno)
+	}
+	node, ok := inode.Operations().(*fileNode)
+	if !ok {
+		t.Fatalf("unexpected node type %T", inode.Operations())
+	}
+	return node
+}
+
+func TestRemoteFileLooksPresentAndRestoresBeforeOpen(t *testing.T) {
+	root, catalog, expected := fixture(t)
+	node := lookupFile(t, root, "r.0.0.mca")
+	var out fuse.AttrOut
+	if errno := node.Getattr(context.Background(), nil, &out); errno != 0 {
+		t.Fatalf("remote getattr failed: %v", errno)
+	}
+	if out.Attr.Size != 8192 {
+		t.Fatalf("virtual size = %d, want 8192", out.Attr.Size)
+	}
+
+	fh, _, errno := node.Open(context.Background(), syscall.O_RDONLY)
+	if errno != 0 {
+		t.Fatalf("remote open failed: %v", errno)
+	}
+	defer fh.(fs.FileReleaser).Release(context.Background())
+	fd, ok := fh.(fs.FilePassthroughFder).PassthroughFd()
+	if !ok {
+		t.Fatal("restored file did not provide a local descriptor")
+	}
+	got := make([]byte, len(expected))
+	if n, err := syscall.Pread(fd, got, 0); err != nil || n != len(got) {
+		t.Fatalf("read restored file: n=%d err=%v", n, err)
+	}
+	if string(got) != expected {
+		t.Fatalf("restored data = %q, want %q", got, expected)
+	}
+	if catalog.restores != 1 {
+		t.Fatalf("restore count = %d, want 1", catalog.restores)
+	}
+}
+
+func TestRestoreFailureLeavesVirtualFileVisibleAndDoesNotCreateLocalFile(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	catalog.fail = errors.New("remote unavailable")
+	node := lookupFile(t, root, "r.0.0.mca")
+	var out fuse.AttrOut
+	if errno := node.Getattr(context.Background(), nil, &out); errno != 0 {
+		t.Fatalf("virtual getattr failed: %v", errno)
+	}
+	if _, _, errno := node.Open(context.Background(), syscall.O_RDONLY); errno != syscall.EIO {
+		t.Fatalf("open errno = %v, want EIO", errno)
+	}
+	if _, err := os.Stat(filepath.Join(root.backing, "r.0.0.mca")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed restore left a local replacement file: %v", err)
+	}
+}
+
+func TestCatalogFailureKeepsRegionFileVisibleAndBlocksOpen(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	catalog.lookupErr = errors.New("marker index unavailable")
+	node := lookupFile(t, root, "r.0.0.mca")
+	var out fuse.AttrOut
+	if errno := node.Getattr(context.Background(), nil, &out); errno != 0 {
+		t.Fatalf("fail-closed getattr failed: %v", errno)
+	}
+	if out.Attr.Size != 8192 {
+		t.Fatalf("fail-closed size = %d, want 8192", out.Attr.Size)
+	}
+	if _, _, errno := node.Open(context.Background(), syscall.O_RDONLY); errno != syscall.EIO {
+		t.Fatalf("open errno = %v, want EIO", errno)
+	}
+	if _, err := os.Stat(filepath.Join(root.backing, "r.0.0.mca")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("catalog failure created a local replacement file: %v", err)
+	}
+}
+
+func TestCatalogFailureDoesNotBlockAnExistingLocalRegion(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	catalog.lookupErr = errors.New("marker index unavailable")
+	path := filepath.Join(root.backing, "r.0.0.mca")
+	content := []byte("local region remains readable")
+	if err := os.WriteFile(path, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	node := lookupFile(t, root, "r.0.0.mca")
+	fh, _, errno := node.Open(context.Background(), syscall.O_RDONLY)
+	if errno != 0 {
+		t.Fatalf("local open with unavailable index failed: %v", errno)
+	}
+	defer fh.(fs.FileReleaser).Release(context.Background())
+	fd, ok := fh.(fs.FilePassthroughFder).PassthroughFd()
+	if !ok {
+		t.Fatal("local file did not provide a descriptor")
+	}
+	got := make([]byte, len(content))
+	if n, err := syscall.Pread(fd, got, 0); err != nil || n != len(got) {
+		t.Fatalf("read local region: n=%d err=%v", n, err)
+	}
+	if string(got) != string(content) {
+		t.Fatalf("local content = %q, want %q", got, content)
+	}
+}
+
+func TestSymlinkInBackingDirectoryIsRejected(t *testing.T) {
+	root, _, _ := fixture(t)
+	outside := filepath.Join(t.TempDir(), "outside.mca")
+	if err := os.WriteFile(outside, []byte("private"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root.backing, "r.0.0.mca")); err != nil {
+		t.Fatal(err)
+	}
+	var out fuse.EntryOut
+	if _, errno := root.Lookup(context.Background(), "r.0.0.mca", &out); errno != syscall.EOPNOTSUPP {
+		t.Fatalf("symlink lookup errno = %v, want EOPNOTSUPP", errno)
+	}
+}
+
+func TestInvalidNamesCannotEscapeBackingDirectory(t *testing.T) {
+	root, _, _ := fixture(t)
+	for _, name := range []string{".", "..", "../outside.mca", "nested/r.0.0.mca", "nested\\r.0.0.mca"} {
+		var out fuse.EntryOut
+		if _, errno := root.Lookup(context.Background(), name, &out); errno != syscall.EINVAL {
+			t.Errorf("lookup %q errno = %v, want EINVAL", name, errno)
+		}
+	}
+}
+
+func TestEvictionGateBlocksNewLookups(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	delete(catalog.files, "r.0.0.mca")
+	if err := os.WriteFile(filepath.Join(root.backing, "r.1.0.mca"), []byte("local"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	unlock := root.LockEviction()
+	started := make(chan struct{})
+	finished := make(chan syscall.Errno, 1)
+	go func() {
+		close(started)
+		var out fuse.EntryOut
+		_, errno := root.Lookup(context.Background(), "r.1.0.mca", &out)
+		finished <- errno
+	}()
+	<-started
+	select {
+	case errno := <-finished:
+		unlock()
+		t.Fatalf("lookup passed eviction gate: %v", errno)
+	case <-time.After(30 * time.Millisecond):
+	}
+	unlock()
+	select {
+	case errno := <-finished:
+		if errno != 0 {
+			t.Fatalf("lookup after unlock failed: %v", errno)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("lookup stayed blocked after eviction gate released")
+	}
+}
+
+func TestCreateCannotTruncateRemoteFileWhenRestoreFails(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	catalog.fail = errors.New("remote unavailable")
+	var out fuse.EntryOut
+	_, _, _, errno := root.Create(context.Background(), "r.0.0.mca", syscall.O_CREAT|syscall.O_TRUNC|syscall.O_WRONLY, 0600, &out)
+	if errno != syscall.EIO {
+		t.Fatalf("create errno = %v, want EIO", errno)
+	}
+	if _, err := os.Stat(filepath.Join(root.backing, "r.0.0.mca")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed restore created/truncated a local file: %v", err)
+	}
+}
+
+func TestUnlinkRestoresRemoteOnlyFileBeforeRemovingIt(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	if errno := root.Unlink(context.Background(), "r.0.0.mca"); errno != 0 {
+		t.Fatalf("unlink errno = %v", errno)
+	}
+	if catalog.restores != 1 {
+		t.Fatalf("restore count = %d, want 1", catalog.restores)
+	}
+	if _, err := os.Stat(filepath.Join(root.backing, "r.0.0.mca")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unlink left a local file: %v", err)
+	}
+	catalog.mu.Lock()
+	_, stillRemote := catalog.files["r.0.0.mca"]
+	catalog.mu.Unlock()
+	if stillRemote {
+		t.Fatal("remote marker remained after a successful unlink")
+	}
+}
+
+func TestUnlinkPreservesRemoteOnlyFileWhenRestoreFails(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	catalog.fail = errors.New("remote unavailable")
+	if errno := root.Unlink(context.Background(), "r.0.0.mca"); errno != syscall.EIO {
+		t.Fatalf("unlink errno = %v, want EIO", errno)
+	}
+	if _, err := os.Stat(filepath.Join(root.backing, "r.0.0.mca")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed restore created a local file: %v", err)
+	}
+	catalog.mu.Lock()
+	_, stillRemote := catalog.files["r.0.0.mca"]
+	catalog.mu.Unlock()
+	if !stillRemote {
+		t.Fatal("remote marker was removed after failed restore")
+	}
+}
+
+func TestCatalogFailureKeepsLocalDirectoryEntriesVisible(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	catalog.listErr = errors.New("marker index unavailable")
+	localName := "r.2.3.mca"
+	if err := os.WriteFile(filepath.Join(root.backing, localName), []byte("local"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stream, errno := root.Readdir(context.Background())
+	if errno != 0 {
+		t.Fatalf("local readdir with unavailable index failed: %v", errno)
+	}
+	defer stream.Close()
+	found := false
+	for stream.HasNext() {
+		entry, errno := stream.Next()
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		if entry.Name == localName {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("local region file disappeared from directory listing")
+	}
+}
+
+func TestMissingUnmarkedFileRemainsMissing(t *testing.T) {
+	root, _, _ := fixture(t)
+	root.catalog = &fakeCatalog{backing: root.backing, files: map[string]FileMeta{}}
+	var out fuse.EntryOut
+	if _, errno := root.Lookup(context.Background(), "r.1.0.mca", &out); errno != syscall.ENOENT {
+		t.Fatalf("lookup errno = %v, want ENOENT", errno)
+	}
+}
+
+func TestFuseMountKeepsRemotePathVisibleUntilRestore(t *testing.T) {
+	backing := t.TempDir()
+	content := []byte("saved-terrain-region")
+	catalog := &fakeCatalog{
+		backing: backing,
+		files: map[string]FileMeta{
+			"r.0.0.mca": {Name: "r.0.0.mca", Region: "overworld/0/0", Size: 8192, Mode: 0644, ModTime: time.Unix(100, 0)},
+		},
+		content: map[string][]byte{"r.0.0.mca": content},
+	}
+	root, err := NewRoot(backing, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mountpoint := t.TempDir()
+	server, err := Mount(mountpoint, root)
+	if err != nil {
+		t.Skipf("FUSE mount unavailable: %v", err)
+	}
+	defer func() {
+		if err := server.Unmount(); err != nil {
+			t.Errorf("unmount FUSE test: %v", err)
+		}
+		server.Wait()
+	}()
+
+	path := filepath.Join(mountpoint, "r.0.0.mca")
+	stat, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("remote marker did not keep path visible: %v", err)
+	}
+	if stat.Size() != 8192 {
+		t.Fatalf("visible remote size = %d, want 8192", stat.Size())
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("remote file open/restore failed: %v", err)
+	}
+	if string(got) != string(content) {
+		t.Fatalf("read = %q, want %q", got, content)
+	}
+	if catalog.restores != 1 {
+		t.Fatalf("restore count = %d, want 1", catalog.restores)
+	}
+}

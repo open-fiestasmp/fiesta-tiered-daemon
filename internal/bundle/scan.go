@@ -1,0 +1,252 @@
+package bundle
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+)
+
+var components = []string{"region", "entities", "poi"}
+
+func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]index.BundleFile, error) {
+	if !filepath.IsAbs(dimensionRoot) || key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
+		return nil, errors.New("absolute dimension root and valid dimension are required")
+	}
+	rootInfo, err := os.Lstat(dimensionRoot)
+	if err != nil {
+		return nil, err
+	}
+	if !rootInfo.IsDir() || rootInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("dimension root must be a real directory")
+	}
+
+	var files []index.BundleFile
+	for _, component := range components {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dir := filepath.Join(dimensionRoot, component)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			if component == "region" {
+				return nil, errors.New("terrain region directory is missing")
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s path must be a real directory", component)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		componentNames := make(map[string]struct{}, len(entries))
+		for _, entry := range entries {
+			componentNames[entry.Name()] = struct{}{}
+		}
+		var externalRefs []string
+		terrainFound := false
+		for _, entry := range entries {
+			x, z, matches, err := fileRegion(entry.Name())
+			if err != nil {
+				return nil, err
+			}
+			if !matches || x != key.RegionX || z != key.RegionZ {
+				continue
+			}
+			file, refs, err := hashStableFile(ctx, dir, component, entry.Name(), key)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, file)
+			externalRefs = append(externalRefs, refs...)
+			if component == "region" && entry.Name() == fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ) {
+				terrainFound = true
+			}
+		}
+		for _, name := range externalRefs {
+			if _, ok := componentNames[name]; !ok {
+				return nil, fmt.Errorf("region file references missing oversized chunk %s/%s", component, name)
+			}
+		}
+		if component == "region" && !terrainFound {
+			return nil, errors.New("terrain region file is missing")
+		}
+	}
+	return files, nil
+}
+
+func fileRegion(name string) (int64, int64, bool, error) {
+	if strings.HasPrefix(name, "r.") && strings.HasSuffix(name, ".mca") {
+		parts := strings.Split(name[:len(name)-4], ".")
+		if len(parts) != 3 {
+			return 0, 0, false, nil
+		}
+		x, errX := strconv.ParseInt(parts[1], 10, 64)
+		z, errZ := strconv.ParseInt(parts[2], 10, 64)
+		if errX != nil || errZ != nil {
+			return 0, 0, false, nil
+		}
+		if name != fmt.Sprintf("r.%d.%d.mca", x, z) {
+			return 0, 0, false, errors.New("non-canonical region filename")
+		}
+		return x, z, true, nil
+	}
+	if strings.HasPrefix(name, "c.") && strings.HasSuffix(name, ".mcc") {
+		parts := strings.Split(name[:len(name)-4], ".")
+		if len(parts) != 3 {
+			return 0, 0, false, nil
+		}
+		chunkX, errX := strconv.ParseInt(parts[1], 10, 64)
+		chunkZ, errZ := strconv.ParseInt(parts[2], 10, 64)
+		if errX != nil || errZ != nil {
+			return 0, 0, false, nil
+		}
+		if name != fmt.Sprintf("c.%d.%d.mcc", chunkX, chunkZ) {
+			return 0, 0, false, errors.New("non-canonical oversized-chunk filename")
+		}
+		return floorDiv(chunkX, 32), floorDiv(chunkZ, 32), true, nil
+	}
+	return 0, 0, false, nil
+}
+
+func hashStableFile(ctx context.Context, dir, component, name string, key index.Key) (index.BundleFile, []string, error) {
+	path := filepath.Join(dir, name)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return index.BundleFile{}, nil, err
+	}
+	file := os.NewFile(uintptr(fd), path)
+	defer file.Close()
+	var before syscall.Stat_t
+	if err := syscall.Fstat(fd, &before); err != nil {
+		return index.BundleFile{}, nil, err
+	}
+	if before.Mode&syscall.S_IFMT != syscall.S_IFREG || before.Size <= 0 {
+		return index.BundleFile{}, nil, errors.New("bundle members must be non-empty regular files")
+	}
+	if strings.HasSuffix(name, ".mca") && before.Size < 8192 {
+		return index.BundleFile{}, nil, errors.New("region files smaller than their 8192-byte header are rejected")
+	}
+	var refs []string
+	if strings.HasSuffix(name, ".mca") {
+		refs, err = externalReferences(file, before.Size, key)
+		if err != nil {
+			return index.BundleFile{}, nil, fmt.Errorf("invalid region header %s: %w", name, err)
+		}
+	}
+	hash := sha256.New()
+	buffer := make([]byte, 1<<20)
+	for {
+		if err := ctx.Err(); err != nil {
+			return index.BundleFile{}, nil, err
+		}
+		count, err := file.Read(buffer)
+		if count > 0 {
+			_, _ = hash.Write(buffer[:count])
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return index.BundleFile{}, nil, err
+		}
+	}
+	var after syscall.Stat_t
+	if err := syscall.Fstat(fd, &after); err != nil {
+		return index.BundleFile{}, nil, err
+	}
+	if before.Dev != after.Dev || before.Ino != after.Ino || before.Size != after.Size ||
+		before.Mtim != after.Mtim || before.Ctim != after.Ctim {
+		return index.BundleFile{}, nil, errors.New("bundle member changed while it was being hashed")
+	}
+	return index.BundleFile{
+		Component: component,
+		Filename:  name,
+		RawBytes:  after.Size,
+		SHA256:    hex.EncodeToString(hash.Sum(nil)),
+		Mode:      uint32(after.Mode & 0777),
+		ModTime:   fileTime(after.Mtim.Sec, after.Mtim.Nsec),
+	}, refs, nil
+}
+
+func externalReferences(file *os.File, size int64, key index.Key) ([]string, error) {
+	if size%4096 != 0 {
+		return nil, errors.New("region file size is not sector-aligned")
+	}
+	maxInt := int64(^uint64(0) >> 1)
+	minInt := -maxInt - 1
+	if key.RegionX < minInt/32 || key.RegionX > (maxInt-31)/32 || key.RegionZ < minInt/32 || key.RegionZ > (maxInt-31)/32 {
+		return nil, errors.New("region coordinates exceed chunk-coordinate bounds")
+	}
+	var header [8192]byte
+	if n, err := file.ReadAt(header[:], 0); err != nil || n != len(header) {
+		if err != nil {
+			return nil, err
+		}
+		return nil, io.ErrUnexpectedEOF
+	}
+	used := map[uint32]struct{}{0: {}, 1: {}}
+	var refs []string
+	for slot := 0; slot < 1024; slot++ {
+		start := slot * 4
+		sector := uint32(header[start])<<16 | uint32(header[start+1])<<8 | uint32(header[start+2])
+		count := uint32(header[start+3])
+		if sector == 0 && count == 0 {
+			continue
+		}
+		if sector < 2 || count == 0 || uint64(sector+count)*4096 > uint64(size) {
+			return nil, fmt.Errorf("invalid sector range in location %d", slot)
+		}
+		for current := sector; current < sector+count; current++ {
+			if _, ok := used[current]; ok {
+				return nil, fmt.Errorf("overlapping sector allocation at %d", current)
+			}
+			used[current] = struct{}{}
+		}
+		var record [5]byte
+		if n, err := file.ReadAt(record[:], int64(sector)*4096); err != nil || n != len(record) {
+			if err != nil {
+				return nil, err
+			}
+			return nil, io.ErrUnexpectedEOF
+		}
+		length := binary.BigEndian.Uint32(record[:4])
+		if length == 0 || uint64(length)+4 > uint64(count)*4096 {
+			return nil, fmt.Errorf("invalid chunk length in location %d", slot)
+		}
+		if record[4]&0x80 != 0 {
+			chunkX := key.RegionX*32 + int64(slot%32)
+			chunkZ := key.RegionZ*32 + int64(slot/32)
+			refs = append(refs, fmt.Sprintf("c.%d.%d.mcc", chunkX, chunkZ))
+		}
+	}
+	return refs, nil
+}
+
+func floorDiv(value, divisor int64) int64 {
+	quotient := value / divisor
+	if value%divisor < 0 {
+		quotient--
+	}
+	return quotient
+}
+
+func fileTime(seconds, nanoseconds int64) time.Time {
+	return time.Unix(seconds, nanoseconds)
+}
