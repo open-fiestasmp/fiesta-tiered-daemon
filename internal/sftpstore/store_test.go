@@ -11,15 +11,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 )
 
 type localRemote struct {
-	root string
+	root      string
+	freeBytes uint64
 }
 
 func (r *localRemote) local(name string) string {
 	return filepath.Join(r.root, filepath.FromSlash(strings.TrimPrefix(path.Clean(name), "/")))
+}
+func (r *localRemote) FreeBytes(string) (uint64, error) {
+	if r.freeBytes != 0 {
+		return r.freeBytes, nil
+	}
+	return ^uint64(0), nil
 }
 func (r *localRemote) Lstat(name string) (os.FileInfo, error) { return os.Lstat(r.local(name)) }
 func (r *localRemote) ReadDir(name string) ([]os.FileInfo, error) {
@@ -168,6 +176,32 @@ func TestFetchPreservesMinimumLocalReserve(t *testing.T) {
 	store.freeBytes = func(string) (uint64, error) { return uint64(manifest.RawBytes + 99), nil }
 	if _, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256); err == nil || !strings.Contains(err.Error(), "reserve") {
 		t.Fatalf("Fetch error = %v", err)
+	}
+}
+
+func TestPutPreservesMinimumRemoteReserve(t *testing.T) {
+	source, key, _ := fixture(t)
+	files, err := bundle.ScanRegion(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := makeManifest(key, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot, freeBytes: uint64(manifest.RawBytes) + 1000 + uploadHeadroomBytes - 1}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	store.minFreeBytes = 1000
+	if _, err := store.Put(context.Background(), source, key); err == nil || !strings.Contains(err.Error(), "reserve") {
+		t.Fatalf("Put error = %v, want reserve block", err)
+	}
+	remote.freeBytes++
+	if _, err := store.Put(context.Background(), source, key); err != nil {
+		t.Fatalf("Put with exact reserve = %v", err)
 	}
 }
 

@@ -31,6 +31,7 @@ type remoteFile interface {
 }
 
 type remoteFS interface {
+	FreeBytes(string) (uint64, error)
 	Lstat(string) (os.FileInfo, error)
 	ReadDir(string) ([]os.FileInfo, error)
 	Mkdir(string) error
@@ -47,11 +48,14 @@ type remoteFS interface {
 
 type openRemote func(context.Context) (remoteFS, error)
 
+const uploadHeadroomBytes uint64 = 1 << 20
+
 type Store struct {
 	root         string
 	open         openRemote
 	minFreeBytes int64
 	freeBytes    func(string) (uint64, error)
+	putMu        sync.Mutex
 	mu           sync.Mutex
 	locks        map[index.Key]chan struct{}
 }
@@ -97,6 +101,8 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 		return objectstore.Manifest{}, err
 	}
 	defer remote.Close()
+	s.putMu.Lock()
+	defer s.putMu.Unlock()
 	final := s.objectPath(key)
 	if _, err := remote.Lstat(final); err == nil {
 		existing, verifyErr := verifyRemote(ctx, remote, final, key)
@@ -120,6 +126,22 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 	stage := path.Join(s.root, ".staging", stageName)
 	if err := ensureRemoteDirs(remote, path.Dir(stage)); err != nil {
 		return objectstore.Manifest{}, err
+	}
+	freeBytes, err := remote.FreeBytes(s.root)
+	if err != nil {
+		return objectstore.Manifest{}, fmt.Errorf("measure Tier 2 free space: %w", err)
+	}
+	if s.minFreeBytes < 0 || manifest.RawBytes < 0 {
+		return objectstore.Manifest{}, errors.New("Tier 2 reserve or bundle size is invalid")
+	}
+	required := uint64(manifest.RawBytes)
+	reserve := uint64(s.minFreeBytes)
+	if required > ^uint64(0)-reserve-uploadHeadroomBytes {
+		return objectstore.Manifest{}, errors.New("Tier 2 upload size overflows free-space accounting")
+	}
+	required += reserve + uploadHeadroomBytes
+	if freeBytes < required {
+		return objectstore.Manifest{}, errors.New("Tier 2 disk reserve blocks upload")
 	}
 	if err := remote.Mkdir(stage); err != nil {
 		return objectstore.Manifest{}, err

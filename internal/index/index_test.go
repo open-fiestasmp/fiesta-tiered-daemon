@@ -574,7 +574,7 @@ func TestTier2QuotaCannotBeRaisedAboveConfiguredCeiling(t *testing.T) {
 func TestTier2ReservationsIncludeFreshGitStagingUsage(t *testing.T) {
 	store := openTestStore(t)
 	now := time.Now()
-	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 174_000_000_000); err != nil {
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 64_000_000_000); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.TryReserve(USA, "without-staging-sample", 1, false, now); !errors.Is(err, ErrExternalUsageStale) {

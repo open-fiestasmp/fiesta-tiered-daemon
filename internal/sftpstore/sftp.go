@@ -1,6 +1,8 @@
 package sftpstore
 
 import (
+	"errors"
+	"math"
 	"os"
 	"time"
 
@@ -8,6 +10,20 @@ import (
 )
 
 type sftpFS struct{ session *sftptransport.Session }
+
+func (s *sftpFS) FreeBytes(name string) (uint64, error) {
+	if _, ok := s.session.SFTP.HasExtension("statvfs@openssh.com"); !ok {
+		return 0, errors.New("SFTP server does not support statvfs")
+	}
+	stats, err := s.session.SFTP.StatVFS(name)
+	if err != nil {
+		return 0, err
+	}
+	if stats.Frsize != 0 && stats.Bavail > math.MaxUint64/stats.Frsize {
+		return 0, errors.New("remote free-space value overflows uint64")
+	}
+	return stats.Frsize * stats.Bavail, nil
+}
 
 func (s *sftpFS) Lstat(name string) (os.FileInfo, error) { return s.session.SFTP.Lstat(name) }
 func (s *sftpFS) ReadDir(name string) ([]os.FileInfo, error) {

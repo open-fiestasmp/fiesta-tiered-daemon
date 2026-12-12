@@ -41,8 +41,8 @@ The coordinator is only an isolated prototype: its production guard, remote tran
 ## Blockers before a production trial
 
 - Earlier read-only checks reported little free space on the India node; this working session has not refreshed production capacity. Take no baseline or restore action until free space is measured.
-- No retained check verifies a 200 GB Fiesta allocation on the USA node or a quota shared with Git staging.
-- The current RFC sets a 200 GB Tier 2 cap, while the earlier Luna-use instruction capped all Fiesta use at 80–100 GB including proxy and staging. Treat that allocation as unresolved; neither prototype arithmetic nor available shared disk is an OS-enforced quota.
+- The prototype uses an 80 GB Tier 2 hard cap and a 75 GB high-water mark. Before each upload, the SFTP store requires the server's `statvfs` extension and preserves a 15 GiB free-space reserve; uploads are serialized within one store instance. These are controller checks, not an OS-enforced quota.
+- Before any transfer, the usage sample must cover all Fiesta-owned data sharing the USA disk, including proxy, queue, backups, object storage, and Git staging. The remote filesystem is shared and no Fiesta-specific OS quota has been verified, so production offload remains disabled.
 - No retained check verifies a WireGuard path between the India and USA nodes.
 - The FUSE catalog is still a test interface. It is not connected to the SQLite index or a remote transport.
 - Stock Paper 1.21.11 has not been exercised against this mount. The Paper helper plugin, movement guard, player proximity checks, backup restore test, and post-crash recovery are not implemented.
