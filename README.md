@@ -9,6 +9,7 @@ It is not connected to either live server. Do not mount it over a world or enabl
 - `internal/regionfs` exposes marked remote files through FUSE and restores their full bundle before opening a file. If marker lookup or restore fails, a region path remains visible and open fails with an I/O error. That keeps an unavailable remote copy from looking like an empty, new region.
 - `internal/index` stores region state in SQLite WAL mode. It tracks raw and stored hashes separately, records transfer phases, and rejects invalid state changes.
 - `internal/bundle` scans terrain, entity, POI, and oversized-chunk files for one region. It rejects symlinks, changing files, invalid region headers, missing `.mcc` files referenced by a region header, and non-canonical filenames.
+- `internal/objectstore` stages and verifies complete region bundles on a local filesystem, then publishes them by directory rename. Fetch returns a verified temporary bundle for a later installer. It is not connected to SSH/SFTP, the index, a remote host, or an eviction path, and it does not enforce the shared Tier 2 quota.
 - The index includes byte reservations with a 200,000,000,000-byte Tier 2 hard limit and 185,000,000,000-byte high-water mark. Noncritical reservations stop at high water; critical recalls may use the remaining hard-limit space.
 - Tier 3 has no connection or credentials. It remains unconfigured and disabled.
 

@@ -1,0 +1,162 @@
+package objectstore
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+)
+
+func fixture(t *testing.T) (string, index.Key, map[string][]byte) {
+	t.Helper()
+	root := t.TempDir()
+	key := index.Key{Dimension: "overworld", RegionX: -1, RegionZ: -1}
+	want := map[string][]byte{
+		"region/r.-1.-1.mca":   regionWithSidecar(),
+		"region/c.-1.-32.mcc":  []byte("external terrain chunk"),
+		"entities/r.-1.-1.mca": make([]byte, 8192),
+		"poi/r.-1.-1.mca":      make([]byte, 8192),
+	}
+	for relative, data := range want {
+		path := filepath.Join(root, relative)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root, key, want
+}
+
+func regionWithSidecar() []byte {
+	data := make([]byte, 3*4096)
+	location := 31 * 4
+	data[location+2] = 2
+	data[location+3] = 1
+	binary.BigEndian.PutUint32(data[2*4096:2*4096+4], 1)
+	data[2*4096+4] = 0x82
+	return data
+}
+
+func TestPutFetchAndVerifyWholeRegionBundle(t *testing.T) {
+	source, key, want := fixture(t)
+	store, err := New(filepath.Join(t.TempDir(), "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(manifest.Files) != len(want) || manifest.RawBytes <= 0 || !validHash(manifest.BundleSHA256) {
+		t.Fatalf("unexpected manifest: %#v", manifest)
+	}
+	verified, err := store.Verify(context.Background(), key, manifest.BundleSHA256)
+	if err != nil || verified.BundleSHA256 != manifest.BundleSHA256 {
+		t.Fatalf("verify manifest = %#v, err=%v", verified, err)
+	}
+	if _, err := store.Verify(context.Background(), key, strings.Repeat("f", 64)); err == nil {
+		t.Fatal("bundle verified without matching the trusted index hash")
+	}
+	second, err := store.Put(context.Background(), source, key)
+	if err != nil || second.BundleSHA256 != manifest.BundleSHA256 {
+		t.Fatalf("idempotent put = %#v, err=%v", second, err)
+	}
+	prepared, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = prepared.Cleanup() })
+	for relative, expected := range want {
+		got, err := os.ReadFile(filepath.Join(prepared.Path, relative))
+		if err != nil || string(got) != string(expected) {
+			t.Fatalf("restored %s mismatch: err=%v", relative, err)
+		}
+	}
+}
+
+func TestConcurrentPutsPublishOneVerifiedObject(t *testing.T) {
+	source, key, _ := fixture(t)
+	store, err := New(filepath.Join(t.TempDir(), "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wait sync.WaitGroup
+	errs := make(chan error, 2)
+	for range 2 {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			_, err := store.Put(context.Background(), source, key)
+			errs <- err
+		}()
+	}
+	wait.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	files, err := bundle.ScanRegion(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := newManifest(key, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("published object failed verification: %v", err)
+	}
+}
+
+func TestVerifyRejectsTamperedAndUnexpectedObjectFiles(t *testing.T) {
+	source, key, _ := fixture(t)
+	store, err := New(filepath.Join(t.TempDir(), "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	object := objectPath(store.root, key)
+	if err := os.WriteFile(filepath.Join(object, "region", "extra.mcc"), []byte("unexpected"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("unexpected object member was accepted")
+	}
+	if err := os.Remove(filepath.Join(object, "region", "extra.mcc")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(object, "region", "c.-1.-32.mcc"), []byte("tampered"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("tampered object member was accepted")
+	}
+}
+
+func TestInvalidDimensionCannotEscapeObjectRoot(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := index.Key{Dimension: "../outside", RegionX: 0, RegionZ: 0}
+	if _, err := store.Verify(context.Background(), key, ""); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid dimension verification error = %v", err)
+	}
+	if _, err := store.Fetch(context.Background(), key, t.TempDir(), ""); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid dimension fetch error = %v", err)
+	}
+}
