@@ -316,19 +316,23 @@ func newMoveFixture(t *testing.T) *moveFixture {
 		t.Fatal(err)
 	}
 	evidence := eviction.Evidence{
-		Now:                    now,
-		IdleTTL:                4 * time.Hour,
-		ProximityBarrierAt:     now.Add(-3 * time.Second),
-		PlayerSnapshotAt:       now.Add(-2 * time.Second),
-		PlayerSnapshotVerified: true,
-		ProximityBarrierHeld:   true,
-		Players:                []eviction.Position{{X: 100_000, Z: 100_000}},
-		EvictionGateAt:         now.Add(-3 * time.Second),
-		FDScanAt:               now.Add(-2 * time.Second),
-		FDScanVerified:         true,
-		EvictionGateHeld:       true,
-		ChunkyBarrierAt:        now.Add(-3 * time.Second),
-		ChunkyBarrierHeld:      true,
+		Now:                      now,
+		IdleTTL:                  4 * time.Hour,
+		ProximityBarrierAt:       now.Add(-3 * time.Second),
+		PlayerSnapshotAt:         now.Add(-2 * time.Second),
+		PlayerSnapshotVerified:   true,
+		ProximityBarrierHeld:     true,
+		Players:                  []eviction.Position{{X: 100_000, Z: 100_000}},
+		PaperChunkBarrierAt:      now.Add(-3 * time.Second),
+		PaperLoadedSnapshotAt:    now.Add(-2 * time.Second),
+		PaperLoadedSnapshotValid: true,
+		PaperChunkBarrierHeld:    true,
+		EvictionGateAt:           now.Add(-3 * time.Second),
+		FDScanAt:                 now.Add(-2 * time.Second),
+		FDScanVerified:           true,
+		EvictionGateHeld:         true,
+		ChunkyBarrierAt:          now.Add(-3 * time.Second),
+		ChunkyBarrierHeld:        true,
 	}
 	guard := &testGuard{evidence: evidence}
 	source := &testSourceRemover{}

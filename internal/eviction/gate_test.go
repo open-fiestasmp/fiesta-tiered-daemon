@@ -21,25 +21,29 @@ func validInputs() (Candidate, Evidence) {
 		HeaderValid:   true,
 	}
 	evidence := Evidence{
-		Now:                    now,
-		IdleTTL:                4 * time.Hour,
-		ProximityBarrierAt:     now.Add(-3 * time.Second),
-		PlayerSnapshotAt:       now.Add(-2 * time.Second),
-		PlayerSnapshotVerified: true,
-		ProximityBarrierHeld:   true,
-		Players:                []Position{{X: 100_000, Z: 100_000}},
-		EvictionGateAt:         now.Add(-3 * time.Second),
-		FDScanAt:               now.Add(-2 * time.Second),
-		FDScanVerified:         true,
-		EvictionGateHeld:       true,
-		QuotaMeasuredAt:        now.Add(-time.Second),
-		QuotaVerified:          true,
-		Tier2UsedBytes:         100_000_000_000,
-		GitStagingBytes:        84_000_000_000,
-		Tier2HardLimit:         index.Tier2HardLimit,
-		Tier2HighWater:         index.Tier2HighWater,
-		ChunkyBarrierAt:        now.Add(-3 * time.Second),
-		ChunkyBarrierHeld:      true,
+		Now:                      now,
+		IdleTTL:                  4 * time.Hour,
+		ProximityBarrierAt:       now.Add(-3 * time.Second),
+		PlayerSnapshotAt:         now.Add(-2 * time.Second),
+		PlayerSnapshotVerified:   true,
+		ProximityBarrierHeld:     true,
+		Players:                  []Position{{X: 100_000, Z: 100_000}},
+		PaperChunkBarrierAt:      now.Add(-3 * time.Second),
+		PaperLoadedSnapshotAt:    now.Add(-2 * time.Second),
+		PaperLoadedSnapshotValid: true,
+		PaperChunkBarrierHeld:    true,
+		EvictionGateAt:           now.Add(-3 * time.Second),
+		FDScanAt:                 now.Add(-2 * time.Second),
+		FDScanVerified:           true,
+		EvictionGateHeld:         true,
+		QuotaMeasuredAt:          now.Add(-time.Second),
+		QuotaVerified:            true,
+		Tier2UsedBytes:           100_000_000_000,
+		GitStagingBytes:          84_000_000_000,
+		Tier2HardLimit:           index.Tier2HardLimit,
+		Tier2HighWater:           index.Tier2HighWater,
+		ChunkyBarrierAt:          now.Add(-3 * time.Second),
+		ChunkyBarrierHeld:        true,
 	}
 	return candidate, evidence
 }
@@ -77,6 +81,38 @@ func TestEvaluateReadyRemovalRequiresFreshBarriersAndClearDescriptors(t *testing
 	}
 }
 
+func TestEvaluateRequiresPaperLoadedChunkBarrier(t *testing.T) {
+	candidate, evidence := validInputs()
+	evidence.PaperLoadedRegions = []index.Key{candidate.Key}
+	decision := Evaluate(candidate, evidence)
+	if decision.Eligible || !containsReason(decision, "Paper still has chunks loaded for the region") {
+		t.Fatalf("decision = %#v, want loaded-region block", decision)
+	}
+
+	evidence.PaperLoadedRegions = nil
+	evidence.PaperChunkBarrierHeld = false
+	decision = Evaluate(candidate, evidence)
+	if decision.Eligible || !containsReason(decision, "Paper chunk-load barrier is not held") {
+		t.Fatalf("decision = %#v, want chunk-load barrier block", decision)
+	}
+
+	evidence.PaperChunkBarrierHeld = true
+	evidence.PaperLoadedSnapshotValid = false
+	decision = Evaluate(candidate, evidence)
+	if decision.Eligible || !containsReason(decision, "Paper loaded-chunk snapshot is missing, stale, or unverified") {
+		t.Fatalf("decision = %#v, want unverified loaded-chunk snapshot block", decision)
+	}
+}
+
+func TestEvaluateReadyRemovalBlocksLoadedPaperRegion(t *testing.T) {
+	candidate, evidence := validInputs()
+	evidence.PaperLoadedRegions = []index.Key{candidate.Key}
+	decision := EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, evidence)
+	if decision.Eligible || !containsReason(decision, "Paper still has chunks loaded for the region") {
+		t.Fatalf("ready removal = %#v, want loaded-region block", decision)
+	}
+}
+
 func TestEvaluateBlocksPlayerAtRegionBoundaryRadius(t *testing.T) {
 	candidate, evidence := validInputs()
 	evidence.Players = []Position{{X: 1511, Z: 200}}
@@ -107,9 +143,11 @@ func TestEvaluateCountsGitStagingInTier2HighWater(t *testing.T) {
 func TestEvaluateBlocksStaleOrUnknownEvidence(t *testing.T) {
 	candidate, evidence := validInputs()
 	evidence.PlayerSnapshotVerified = false
+	evidence.PaperLoadedSnapshotValid = false
 	evidence.FDScanAt = time.Time{}
 	evidence.QuotaVerified = false
 	evidence.ProximityBarrierHeld = false
+	evidence.PaperChunkBarrierHeld = false
 	evidence.EvictionGateHeld = false
 	evidence.ChunkyBarrierHeld = false
 	decision := Evaluate(candidate, evidence)
