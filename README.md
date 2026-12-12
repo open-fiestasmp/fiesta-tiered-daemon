@@ -21,7 +21,7 @@ It is not connected to either live server. Do not mount it over a world or enabl
 
 The index quota guard only works if every Tier 2 region write, archive staging write, and Git staging write uses the same quota index, and the external-usage scanner reports all existing staging files. No live roots are configured, no scheduled reporter or shared writer is connected, and no OS-enforced Tier 2 quota has been verified, so this code does not yet enforce the USA cap in production.
 
-The SFTP store has only been exercised through a temporary local-filesystem adapter. A separate read-only check of the USA account confirmed that SFTP `statvfs` works and measured the shared filesystem, but no region bundle has been uploaded and no Fiesta-specific OS quota has been verified. Remote directory durability after a host crash or power loss has not been verified, so this remains a transport prototype rather than a production mover.
+On 2026-12-13, the tagged Luna integration test used a unique temporary directory and completed a synthetic region-bundle upload, readback verification, usage scan, fetch, hash check, and verified deletion. The roughly 37 KB fixture took about 168 seconds end to end from Oracle; this is a serious cold-transfer latency warning, not production throughput evidence. Cleanup left no integration-test directory. No production world data was used, and no Fiesta-specific OS quota or remote crash durability has been verified.
 
 ## Transfer ordering
 
@@ -37,11 +37,11 @@ If the process stops before the ready marker, Tier 1 remains authoritative and a
 
 For recall, reserve local space first, fetch the entire bundle to a temporary directory, verify every file and the bundle manifest, atomically install it, then call `CommitRecall`. Keep the remote copy until the restored local bundle has been checked.
 
-The coordinator is only an isolated prototype: its production guard, remote transport, scheduler, and startup reconciler are not wired to a production catalog. The source remover requires caller-held barriers and has only been exercised against temporary fixtures. The Chunky lock adapter is tested against separate Go processes and Java `FileChannel`, but has no live lock path or production caller. These tests do not establish that transfers run today or that Paper, quota, player, and FUSE barriers can be safely acquired in production.
+The coordinator is only an isolated prototype: its production guard, scheduler, and startup reconciler are not wired to a production catalog. The source remover requires caller-held barriers and has only been exercised against temporary fixtures. The Chunky lock adapter is tested against separate Go processes and Java `FileChannel`, but has no live lock path or production caller. The tagged SFTP round-trip used synthetic data and a disposable remote directory; it does not establish that Paper, quota, player, and FUSE barriers can be safely acquired in production.
 
 ## Blockers before a production trial
 
-- Read-only capacity checks on 2026-12-12 found limited headroom on the shared USA filesystem after preserving the 15 GiB free-space reserve. No Fiesta-specific allocation is verified; recheck before any transfer and require room for the complete candidate bundle.
+- The shared USA filesystem has no verified Fiesta-specific hard allocation. Recheck available space before any transfer and require room for the complete candidate bundle plus the 15 GiB free-space reserve.
 - The prototype uses an 80 GB Tier 2 hard cap and a 75 GB high-water mark. Before each upload, the SFTP store requires the server's `statvfs` extension and preserves a 15 GiB free-space reserve; uploads are serialized within one store instance. These are controller checks, not an OS-enforced quota.
 - Before any transfer, the usage sample must cover all Fiesta-owned data sharing the USA disk, including proxy, queue, backups, object storage, and Git staging. The remote filesystem is shared and no Fiesta-specific OS quota has been verified, so production offload remains disabled.
 - No retained check verifies a WireGuard path between the India and USA nodes.
@@ -67,4 +67,4 @@ pre-commit install
 
 GitHub Actions runs the race tests and `go vet` on pushes and pull requests.
 
-Tests use temporary synthetic files and SQLite databases. A passing test does not prove compatibility with Paper, remote restore latency, quota enforcement on the USA host, or production readiness.
+Tests use temporary synthetic files and SQLite databases. The tagged SFTP test confirms one small remote round-trip but also shows very high latency. A passing test does not prove compatibility with Paper, acceptable remote restore latency, quota enforcement on the USA host, or production readiness.
