@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-12 15:09 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-12 15:21 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -52,3 +52,5 @@ At 14:45 IST, the full Go race suite and `go vet ./...` passed again after exten
 At 15:00 IST on 2026-12-12, `go test -count=1 -race ./...`, `go vet ./...`, and `git diff --check` passed after the loaded-region safety gate change. Tests used the pre-existing `/tmp` Go caches because the root filesystem is full; an initial attempt with Go's default cache failed with `no space left on device`, and no cleanup was performed. `gitleaks` and `pre-commit` are not installed in this environment. No production state was contacted or changed.
 
 At 15:09 IST, the helper tracks loaded chunks by dimension/chunk coordinate, sends a deduplicated loaded-region list when it fits the IPC frame, and marks oversized snapshots incomplete. The daemon stores only complete, validated snapshots and exposes them as short-lived informational evidence. The helper and daemon still do not acquire a Paper chunk-load barrier, so this evidence cannot authorize eviction. Full `go test -count=1 -race ./...`, `go vet ./...`, and `git diff --check` passed. The Java plugin source compiled against locally cached APIs and the tracker checks passed in a standalone harness; Gradle tests could not start because downloading its pinned distribution timed out. No plugin JAR was installed. Gitleaks is unavailable; the new diff was manually reviewed and contains no credential material.
+
+At 15:21 IST, the helper's loaded-region tracker was changed to maintain per-region chunk counts. Duplicate load/unload events remain idempotent, and periodic snapshots now copy and sort the distinct region keys rather than iterating over every loaded chunk each half-second. The Gradle `test pluginJar` tasks passed offline using the existing `/tmp` Gradle cache. Paper's early 1.21 development event regression was checked against the upstream fix in PR #11104 and the current 1.21.11 API docs; exact behavior on Fiesta's server jar remains unverified. No production server, world, service, route, queue, settings, or eviction state changed. Eviction remains disabled because no Paper chunk-load barrier or complete daemon runtime exists.
