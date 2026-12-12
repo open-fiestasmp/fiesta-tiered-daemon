@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-12 10:25 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-12 10:40 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -9,6 +9,7 @@ Updated 2026-12-12 10:25 IST. This repository is an isolated prototype. It is no
 - A whole-region scanner for terrain, entities, POI, and external `.mcc` chunk files. It checks stable file metadata, hashes, region headers, sidecar references, and canonical names.
 - A local filesystem object store that stages and verifies complete bundles. Per-region fetch/verify/put/delete operations serialize within the daemon process so object cleanup cannot remove a bundle during recall. It does not connect to another host.
 - A pinned-host-key SSH/SFTP client and Tier 2 store. It requires the OpenSSH `fsync` and POSIX rename extensions, uploads full region bundles to a unique staging directory, verifies every member before publication, and reads the published object back before returning. Fetch checks that estimated post-fetch free space stays above 15 GiB. This is a point-in-time check, not a reservation; concurrent restores or unrelated writes can consume the space. A loopback SSH test checks key pinning and fails closed when the SFTP server lacks `fsync`; bundle-transfer tests use a local filesystem adapter. No remote endpoint has been contacted.
+- A local Tier 3 archive codec that packs/restores a whole region bundle as a Zstd level-19 archive with an embedded manifest. It rechecks source stability, hashes restored members, rejects unexpected tar paths, and checks local free space before extraction. Round-trip tests include terrain, entities, POI, and `.mcc` sidecars. It does not upload to Drive or provide remote quota accounting.
 - A FUSE prototype that favors durable remote markers over partial local restores, serializes operations by region, and requires a startup-recovery preflight before mounting. Remote-only unlinks restore the complete region before deleting the requested local member, then sync the parent directory; failed restores preserve the remote marker.
 - An isolated Tier 1-to-Tier 2 transfer coordinator with retry paths for interrupted copies and removals. It revalidates the bundle under the guard, checks the access timestamp atomically when publishing the ready marker, verifies the complete Tier 2 bundle, and leaves the source authoritative until that marker is durable. Synthetic tests cover denied gates, staged-copy source changes, access races, and recovery after a partial unlink.
 - A Chunky lock adapter that uses the same whole-file POSIX record lock as FiestaChunky's Java `FileChannel` task lock. `ChunkyGuard` holds this lock together with the player/FUSE guard through source removal. The Go lock was tested across processes and against a Java `FileChannel` probe.
@@ -24,7 +25,7 @@ Updated 2026-12-12 10:25 IST. This repository is an isolated prototype. It is no
 - A production guard, scheduler, and live-root wiring. The local source remover assumes caller-held player/FUSE/Chunky barriers and is only tested against temporary fixtures.
 - Live staging-root configuration and scheduling, integration that makes every writer reserve from the same index, and an operating-system quota on the USA host. Until these pieces are in place, the shared hard cap is not enforced.
 - A durable local-space reservation shared by concurrent region recalls.
-- Integration with the existing Git world-archive staging process, or the Tier 3 Drive uploader and enable script.
+- Integration with the existing Git world-archive staging process, the Tier 3 Drive uploader, remote quota reconciliation, and the enable script.
 - Stock Paper compatibility, remote SFTP outage/restart/corruption/full-disk tests, or real-client cold-load and latency checks.
 
 ## Deployment gate
@@ -33,4 +34,4 @@ Do not enable production eviction or offload until a full baseline backup succee
 
 ## Checks
 
-At 10:25 IST on 2026-12-12, `go test -count=1 -race ./...`, `go vet ./...`, and `git diff --check` passed. Gitleaks 8.30.1 scanned the worktree and all 11 existing commits with no findings. Tests use synthetic files, a loopback SSH handshake, and a local filesystem SFTP adapter; they do not establish successful SFTP transfers to the USA node, quota enforcement, remote crash durability, stock Paper compatibility, or production readiness.
+At 10:40 IST on 2026-12-12, `go test -count=1 -race ./...`, `go vet ./...`, and `git diff --check` passed. Tests use synthetic files, local Zstd archive round trips, a loopback SSH handshake, and a local filesystem SFTP adapter; they do not establish successful SFTP or Drive transfers, quota enforcement, remote crash durability, stock Paper compatibility, or production readiness. Gitleaks has not yet scanned this new diff.
