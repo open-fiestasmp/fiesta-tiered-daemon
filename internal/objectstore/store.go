@@ -159,6 +159,21 @@ func (s *Store) Verify(ctx context.Context, key index.Key, expectedBundleSHA256 
 	return manifest, nil
 }
 
+// RemoveVerified deletes an unreferenced object only after verifying its
+// complete manifest and all member hashes. The caller must prove that no
+// durable index marker or in-flight restore references this object.
+func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expectedBundleSHA256 string) error {
+	if _, err := s.Verify(ctx, key, expectedBundleSHA256); err != nil {
+		return err
+	}
+	object := objectPath(s.root, key)
+	parent := filepath.Dir(object)
+	if err := os.RemoveAll(object); err != nil {
+		return err
+	}
+	return syncDirectory(parent)
+}
+
 // Fetch verifies every stored member and returns a complete temporary bundle.
 // The caller must keep it staged until it can install the whole bundle safely.
 func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedBundleSHA256 string) (Prepared, error) {
@@ -535,12 +550,18 @@ func sortFiles(files []File) {
 }
 
 func bundleHash(files []File) string {
-	h := sha256.New()
+	indexed := make([]index.BundleFile, 0, len(files))
 	for _, file := range files {
-		fmt.Fprintf(h, "%s\x00%s\x00%d\x00%s\x00%o\x00%s\n", file.Component, file.Filename, file.RawBytes,
-			strings.ToLower(file.SHA256), file.Mode&0777, file.ModTime.UTC().Format(time.RFC3339Nano))
+		indexed = append(indexed, index.BundleFile{
+			Component: file.Component,
+			Filename:  file.Filename,
+			RawBytes:  file.RawBytes,
+			SHA256:    file.SHA256,
+			Mode:      file.Mode,
+			ModTime:   file.ModTime,
+		})
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	return index.BundleManifestHash(indexed)
 }
 
 func rawBytes(files []File) int64 {

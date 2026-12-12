@@ -95,12 +95,12 @@ func fileRegion(name string) (int64, int64, bool, error) {
 	if strings.HasPrefix(name, "r.") && strings.HasSuffix(name, ".mca") {
 		parts := strings.Split(name[:len(name)-4], ".")
 		if len(parts) != 3 {
-			return 0, 0, false, nil
+			return 0, 0, false, errors.New("malformed region filename")
 		}
 		x, errX := strconv.ParseInt(parts[1], 10, 64)
 		z, errZ := strconv.ParseInt(parts[2], 10, 64)
 		if errX != nil || errZ != nil {
-			return 0, 0, false, nil
+			return 0, 0, false, errors.New("malformed region coordinates")
 		}
 		if name != fmt.Sprintf("r.%d.%d.mca", x, z) {
 			return 0, 0, false, errors.New("non-canonical region filename")
@@ -110,12 +110,12 @@ func fileRegion(name string) (int64, int64, bool, error) {
 	if strings.HasPrefix(name, "c.") && strings.HasSuffix(name, ".mcc") {
 		parts := strings.Split(name[:len(name)-4], ".")
 		if len(parts) != 3 {
-			return 0, 0, false, nil
+			return 0, 0, false, errors.New("malformed external chunk filename")
 		}
 		chunkX, errX := strconv.ParseInt(parts[1], 10, 64)
 		chunkZ, errZ := strconv.ParseInt(parts[2], 10, 64)
 		if errX != nil || errZ != nil {
-			return 0, 0, false, nil
+			return 0, 0, false, errors.New("malformed external chunk coordinates")
 		}
 		if name != fmt.Sprintf("c.%d.%d.mcc", chunkX, chunkZ) {
 			return 0, 0, false, errors.New("non-canonical oversized-chunk filename")
@@ -123,6 +123,17 @@ func fileRegion(name string) (int64, int64, bool, error) {
 		return floorDiv(chunkX, 32), floorDiv(chunkZ, 32), true, nil
 	}
 	return 0, 0, false, nil
+}
+
+// IsRegionMember reports whether a canonical region or external-chunk file
+// belongs to key. Names that resemble region members but are malformed are
+// rejected so cleanup cannot silently ignore aliases.
+func IsRegionMember(name string, key index.Key) (bool, error) {
+	if key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
+		return false, errors.New("invalid region dimension")
+	}
+	x, z, matches, err := fileRegion(name)
+	return matches && x == key.RegionX && z == key.RegionZ, err
 }
 
 func hashStableFile(ctx context.Context, dir, component, name string, key index.Key) (index.BundleFile, []string, error) {

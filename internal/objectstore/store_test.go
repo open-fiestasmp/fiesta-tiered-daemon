@@ -147,6 +147,30 @@ func TestVerifyRejectsTamperedAndUnexpectedObjectFiles(t *testing.T) {
 	}
 }
 
+func TestRemoveVerifiedRequiresMatchingTrustedManifest(t *testing.T) {
+	source, key, _ := fixture(t)
+	store, err := New(filepath.Join(t.TempDir(), "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveVerified(context.Background(), key, strings.Repeat("f", 64)); err == nil {
+		t.Fatal("object was deleted with a mismatched trusted hash")
+	}
+	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("mismatched delete damaged object: %v", err)
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("deleted object verify error = %v, want not-exist", err)
+	}
+}
+
 func TestInvalidDimensionCannotEscapeObjectRoot(t *testing.T) {
 	store, err := New(filepath.Join(t.TempDir(), "tier2"))
 	if err != nil {

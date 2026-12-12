@@ -37,16 +37,18 @@ const (
 )
 
 var (
-	ErrNotFound      = errors.New("region not found")
-	ErrConflict      = errors.New("region state changed")
-	ErrHardLimit     = errors.New("storage hard limit would be exceeded")
-	ErrHighWater     = errors.New("storage high-water mark blocks noncritical growth")
-	ErrTier3Disabled = errors.New("Tier 3 is disabled")
+	ErrNotFound           = errors.New("region not found")
+	ErrConflict           = errors.New("region state changed")
+	ErrHardLimit          = errors.New("storage hard limit would be exceeded")
+	ErrHighWater          = errors.New("storage high-water mark blocks noncritical growth")
+	ErrTier3Disabled      = errors.New("Tier 3 is disabled")
+	ErrExternalUsageStale = errors.New("Tier 2 external usage measurement is missing or stale")
 )
 
 const Tier2HardLimit int64 = 200_000_000_000
 const Tier2HighWater int64 = 185_000_000_000
 const Tier3HardLimit int64 = 3_000_000_000_000
+const ExternalUsageFreshness = 60 * time.Second
 
 type Key struct {
 	Dimension string
@@ -132,7 +134,7 @@ func (s *Store) init() error {
 		`PRAGMA synchronous=FULL`,
 		`PRAGMA foreign_keys=ON`,
 		`CREATE TABLE IF NOT EXISTS schema_meta (version INTEGER NOT NULL)`,
-		`INSERT INTO schema_meta(version) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM schema_meta)`,
+		`INSERT INTO schema_meta(version) SELECT 2 WHERE NOT EXISTS (SELECT 1 FROM schema_meta)`,
 		`CREATE TABLE IF NOT EXISTS regions (
 			dimension TEXT NOT NULL CHECK (dimension IN ('overworld','nether','end')),
 			region_x INTEGER NOT NULL,
@@ -174,7 +176,9 @@ func (s *Store) init() error {
 			hard_limit INTEGER NOT NULL CHECK (hard_limit > 0),
 			high_water INTEGER NOT NULL CHECK (high_water >= 0 AND high_water <= hard_limit),
 			used_bytes INTEGER NOT NULL CHECK (used_bytes >= 0),
-			reserved_bytes INTEGER NOT NULL DEFAULT 0 CHECK (reserved_bytes >= 0)
+			reserved_bytes INTEGER NOT NULL DEFAULT 0 CHECK (reserved_bytes >= 0),
+			external_bytes INTEGER NOT NULL DEFAULT 0 CHECK (external_bytes >= 0),
+			external_measured_at INTEGER NOT NULL DEFAULT 0
 		)`,
 		`CREATE TABLE IF NOT EXISTS quota_reservations (
 			reservation_id TEXT PRIMARY KEY,
@@ -192,7 +196,41 @@ func (s *Store) init() error {
 	if err := s.db.QueryRow(`SELECT version FROM schema_meta LIMIT 1`).Scan(&version); err != nil {
 		return err
 	}
-	if version != 1 {
+	if version == 1 {
+		columns, err := s.db.Query(`PRAGMA table_info(tier_quota)`)
+		if err != nil {
+			return err
+		}
+		found := map[string]bool{}
+		for columns.Next() {
+			var cid, notnull, primaryKey int
+			var name, columnType string
+			var defaultValue any
+			if err := columns.Scan(&cid, &name, &columnType, &notnull, &defaultValue, &primaryKey); err != nil {
+				_ = columns.Close()
+				return err
+			}
+			found[name] = true
+		}
+		if err := columns.Close(); err != nil {
+			return err
+		}
+		if !found["external_bytes"] {
+			if _, err := s.db.Exec(`ALTER TABLE tier_quota ADD COLUMN external_bytes INTEGER NOT NULL DEFAULT 0 CHECK (external_bytes >= 0)`); err != nil {
+				return err
+			}
+		}
+		if !found["external_measured_at"] {
+			if _, err := s.db.Exec(`ALTER TABLE tier_quota ADD COLUMN external_measured_at INTEGER NOT NULL DEFAULT 0`); err != nil {
+				return err
+			}
+		}
+		if _, err := s.db.Exec(`UPDATE schema_meta SET version=2`); err != nil {
+			return err
+		}
+		version = 2
+	}
+	if version != 2 {
 		return fmt.Errorf("unsupported index schema version %d", version)
 	}
 	return nil
@@ -264,7 +302,7 @@ func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
 	if _, ok := seen["region\x00"+mainName]; !ok {
 		return errors.New("bundle manifest is missing its terrain region file")
 	}
-	bundleHash := manifestHash(files)
+	bundleHash := BundleManifestHash(files)
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -386,7 +424,7 @@ func (s *Store) SetLastAccessed(key Key, at time.Time) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	result, err := s.db.Exec(`UPDATE regions SET last_accessed=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state='ACTIVE'`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
+	result, err := s.db.Exec(`UPDATE regions SET last_accessed=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state IN ('ACTIVE','MIGRATING_T2') AND pending_ready=0`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
 	return requireOne(result, err)
 }
 
@@ -426,6 +464,27 @@ func (s *Store) EvictionCandidates(cutoff time.Time, limit int) ([]Region, error
 	return result, rows.Err()
 }
 
+// InFlightMoves returns every row that must be reconciled before the world
+// filesystem can be mounted. Stable ACTIVE/WARM/COLD rows are omitted.
+func (s *Store) InFlightMoves() ([]Region, error) {
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at
+		FROM regions WHERE state IN ('MIGRATING_T2','MIGRATING_T3','RECALLING_T1') OR pending_ready=1 OR pending_bytes>0 OR pending_stored_sha256<>''
+		ORDER BY dimension,region_x,region_z`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var regions []Region
+	for rows.Next() {
+		region, err := scanRegion(rows)
+		if err != nil {
+			return nil, err
+		}
+		regions = append(regions, region)
+	}
+	return regions, rows.Err()
+}
+
 func (s *Store) BeginMove(key Key, destination Tier, at time.Time) error {
 	if err := validateKey(key); err != nil {
 		return err
@@ -461,6 +520,24 @@ func (s *Store) BeginMove(key Key, destination Tier, at time.Time) error {
 // ReadyMove records a copied destination only after both destination hashes
 // have been checked. The source remains authoritative until CommitMove.
 func (s *Store) ReadyMove(key Key, destination Tier, storedBytes int64, sha256, storedSHA256, reservationID string) error {
+	return s.readyMove(key, destination, storedBytes, sha256, storedSHA256, reservationID, nil)
+}
+
+// ReadyMoveIdle publishes the destination marker only if the region's access
+// timestamp still matches the value checked under the held eviction gate.
+func (s *Store) ReadyMoveIdle(key Key, destination Tier, storedBytes int64, sha256, storedSHA256, reservationID string, lastAccessed, idleCutoff time.Time) error {
+	if lastAccessed.IsZero() || idleCutoff.IsZero() || lastAccessed.After(idleCutoff) {
+		return errors.New("verified idle access timestamp and cutoff are required")
+	}
+	return s.readyMove(key, destination, storedBytes, sha256, storedSHA256, reservationID, &idleCondition{lastAccessed: lastAccessed, cutoff: idleCutoff})
+}
+
+type idleCondition struct {
+	lastAccessed time.Time
+	cutoff       time.Time
+}
+
+func (s *Store) readyMove(key Key, destination Tier, storedBytes int64, sha256, storedSHA256, reservationID string, idle *idleCondition) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
@@ -496,12 +573,17 @@ func (s *Store) ReadyMove(key Key, destination Tier, storedBytes int64, sha256, 
 	if reservedTier != int(destination) || storedBytes > reservedBytes {
 		return ErrHardLimit
 	}
-	result, err := tx.Exec(`UPDATE regions SET pending_ready=1,pending_bytes=?,pending_stored_sha256=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND pending_ready=0 AND pending_bytes=0 AND lower(sha256)=lower(?)`,
-		storedBytes, strings.ToLower(storedSHA256), key.Dimension, key.RegionX, key.RegionZ, tier, state, sha256)
+	statement := `UPDATE regions SET pending_ready=1,pending_bytes=?,pending_stored_sha256=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND pending_ready=0 AND pending_bytes=0 AND lower(sha256)=lower(?)`
+	args := []any{storedBytes, strings.ToLower(storedSHA256), key.Dimension, key.RegionX, key.RegionZ, tier, state, sha256}
+	if idle != nil {
+		statement += ` AND last_accessed=? AND last_accessed<=?`
+		args = append(args, unix(idle.lastAccessed), unix(idle.cutoff))
+	}
+	result, err := tx.Exec(statement, args...)
 	if err := requireOne(result, err); err != nil {
 		return err
 	}
-	result, err = tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes+?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=? AND used_bytes+?<=hard_limit`, storedBytes, reservedBytes, int(destination), reservedBytes, storedBytes)
+	result, err = tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes+?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=? AND used_bytes+external_bytes+(reserved_bytes-?)+?<=hard_limit`, storedBytes, reservedBytes, int(destination), reservedBytes, reservedBytes, storedBytes)
 	if err := requireOne(result, err); err != nil {
 		if errors.Is(err, ErrConflict) {
 			return ErrHardLimit
@@ -634,11 +716,40 @@ func (s *Store) TierUsage(tier Tier) (int64, error) {
 }
 
 type Quota struct {
-	Tier          Tier
-	HardLimit     int64
-	HighWater     int64
-	UsedBytes     int64
-	ReservedBytes int64
+	Tier               Tier
+	HardLimit          int64
+	HighWater          int64
+	UsedBytes          int64
+	ReservedBytes      int64
+	ExternalBytes      int64
+	ExternalMeasuredAt time.Time
+}
+
+type Reservation struct {
+	ID        string
+	Tier      Tier
+	Bytes     int64
+	CreatedAt time.Time
+}
+
+func (s *Store) GetReservation(id string) (Reservation, error) {
+	if id == "" {
+		return Reservation{}, errors.New("reservation id is required")
+	}
+	var reservation Reservation
+	var tier int
+	var createdAt int64
+	err := s.db.QueryRow(`SELECT reservation_id,tier,bytes,created_at FROM quota_reservations WHERE reservation_id=?`, id).
+		Scan(&reservation.ID, &tier, &reservation.Bytes, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Reservation{}, ErrNotFound
+	}
+	if err != nil {
+		return Reservation{}, err
+	}
+	reservation.Tier = Tier(tier)
+	reservation.CreatedAt = fromUnix(createdAt)
+	return reservation, nil
 }
 
 func (s *Store) ConfigureQuota(tier Tier, hardLimit, highWater, observedBytes int64) error {
@@ -660,8 +771,10 @@ func (s *Store) ConfigureQuota(tier Tier, hardLimit, highWater, observedBytes in
 func (s *Store) GetQuota(tier Tier) (Quota, error) {
 	var quota Quota
 	quota.Tier = tier
-	err := s.db.QueryRow(`SELECT hard_limit,high_water,used_bytes,reserved_bytes FROM tier_quota WHERE tier=?`, int(tier)).Scan(
-		&quota.HardLimit, &quota.HighWater, &quota.UsedBytes, &quota.ReservedBytes)
+	var measuredAt int64
+	err := s.db.QueryRow(`SELECT hard_limit,high_water,used_bytes,reserved_bytes,external_bytes,external_measured_at FROM tier_quota WHERE tier=?`, int(tier)).Scan(
+		&quota.HardLimit, &quota.HighWater, &quota.UsedBytes, &quota.ReservedBytes, &quota.ExternalBytes, &measuredAt)
+	quota.ExternalMeasuredAt = fromUnix(measuredAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Quota{}, ErrNotFound
 	}
@@ -680,10 +793,30 @@ func (s *Store) ReconcileUsage(tier Tier, observedBytes int64) (Quota, error) {
 	if err != nil {
 		return Quota{}, err
 	}
-	if quota.UsedBytes+quota.ReservedBytes > quota.HardLimit {
+	if exceeds(quota.HardLimit, quota.UsedBytes, quota.ReservedBytes, quota.ExternalBytes) {
 		return quota, ErrHardLimit
 	}
 	return quota, nil
+}
+
+// ReconcileExternalUsage records storage owned by another writer in the same
+// quota domain, such as archive and Git staging files.
+func (s *Store) ReconcileExternalUsage(tier Tier, externalBytes int64, at time.Time) error {
+	if tier < India || tier > Drive || externalBytes < 0 || at.IsZero() {
+		return errors.New("invalid external usage measurement")
+	}
+	result, err := s.db.Exec(`UPDATE tier_quota SET external_bytes=?,external_measured_at=? WHERE tier=?`, externalBytes, unix(at), int(tier))
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	quota, err := s.GetQuota(tier)
+	if err != nil {
+		return err
+	}
+	if exceeds(quota.HardLimit, quota.UsedBytes, quota.ReservedBytes, quota.ExternalBytes) {
+		return ErrHardLimit
+	}
+	return nil
 }
 
 func (s *Store) TryReserve(tier Tier, id string, bytes int64, critical bool, at time.Time) error {
@@ -698,7 +831,20 @@ func (s *Store) TryReserve(tier Tier, id string, bytes int64, critical bool, at 
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec(`UPDATE tier_quota SET reserved_bytes=reserved_bytes+? WHERE tier=? AND used_bytes+reserved_bytes+?<=hard_limit AND (?=1 OR used_bytes+reserved_bytes+?<=high_water)`,
+	if tier == USA {
+		var measuredAt int64
+		if err := tx.QueryRow(`SELECT external_measured_at FROM tier_quota WHERE tier=?`, int(tier)).Scan(&measuredAt); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return err
+		}
+		observed := fromUnix(measuredAt)
+		if measuredAt == 0 || observed.After(at) || at.Sub(observed) > ExternalUsageFreshness {
+			return ErrExternalUsageStale
+		}
+	}
+	result, err := tx.Exec(`UPDATE tier_quota SET reserved_bytes=reserved_bytes+? WHERE tier=? AND used_bytes+reserved_bytes+external_bytes+?<=hard_limit AND (?=1 OR used_bytes+reserved_bytes+external_bytes+?<=high_water)`,
 		bytes, int(tier), bytes, boolInt(critical), bytes)
 	if err != nil {
 		return err
@@ -706,17 +852,17 @@ func (s *Store) TryReserve(tier Tier, id string, bytes int64, critical bool, at 
 	if count, err := result.RowsAffected(); err != nil {
 		return err
 	} else if count != 1 {
-		var hard, high, used, reserved int64
-		if err := tx.QueryRow(`SELECT hard_limit,high_water,used_bytes,reserved_bytes FROM tier_quota WHERE tier=?`, int(tier)).Scan(&hard, &high, &used, &reserved); err != nil {
+		var hard, high, used, reserved, external int64
+		if err := tx.QueryRow(`SELECT hard_limit,high_water,used_bytes,reserved_bytes,external_bytes FROM tier_quota WHERE tier=?`, int(tier)).Scan(&hard, &high, &used, &reserved, &external); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return ErrNotFound
 			}
 			return err
 		}
-		if bytes > hard-used-reserved {
+		if exceeds(hard, used, reserved, external, bytes) {
 			return ErrHardLimit
 		}
-		if !critical && bytes > high-used-reserved {
+		if !critical && exceeds(high, used, reserved, external, bytes) {
 			return ErrHighWater
 		}
 		return ErrHardLimit
@@ -747,7 +893,7 @@ func (s *Store) CommitReservation(id string, actualBytes int64) error {
 	if actualBytes > reserved {
 		return ErrHardLimit
 	}
-	result, err := tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes+?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=? AND used_bytes+?<=hard_limit`, actualBytes, reserved, tier, reserved, actualBytes)
+	result, err := tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes+?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=? AND used_bytes+external_bytes+(reserved_bytes-?)+?<=hard_limit`, actualBytes, reserved, tier, reserved, reserved, actualBytes)
 	if err != nil {
 		return err
 	}
@@ -853,7 +999,7 @@ func floorDiv(value, divisor int64) int64 {
 	return quotient
 }
 
-func manifestHash(files []BundleFile) string {
+func BundleManifestHash(files []BundleFile) string {
 	ordered := append([]BundleFile(nil), files...)
 	sort.Slice(ordered, func(i, j int) bool {
 		if ordered[i].Component == ordered[j].Component {
@@ -891,6 +1037,17 @@ func validHash(hash string) bool {
 		}
 	}
 	return true
+}
+
+func exceeds(limit int64, values ...int64) bool {
+	var total int64
+	for _, value := range values {
+		if value < 0 || total > limit-value {
+			return true
+		}
+		total += value
+	}
+	return total > limit
 }
 
 type scanner interface{ Scan(...any) error }

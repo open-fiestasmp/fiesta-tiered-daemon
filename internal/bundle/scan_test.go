@@ -116,6 +116,15 @@ func TestScanRegionRejectsNonCanonicalCoordinateNames(t *testing.T) {
 	}
 }
 
+func TestIsRegionMemberRejectsMalformedRegionAliases(t *testing.T) {
+	key := index.Key{Dimension: "overworld", RegionX: 0, RegionZ: 0}
+	for _, name := range []string{"r.0.bad.mca", "r.0.0.extra.mca", "c.0.bad.mcc", "c.0.0.extra.mcc"} {
+		if _, err := IsRegionMember(name, key); err == nil {
+			t.Errorf("malformed region member %q was ignored", name)
+		}
+	}
+}
+
 func externalRegion() []byte {
 	data := make([]byte, 3*4096)
 	const slot = 31

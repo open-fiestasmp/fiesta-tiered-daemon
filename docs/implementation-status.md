@@ -4,19 +4,23 @@ Updated 2026-12-12. This repository is an isolated prototype. It is not installe
 
 ## Present in the prototype
 
-- A SQLite WAL index for region states, manifests, transfer phases, and atomic Tier 2 byte reservations. The configured Tier 2 ceiling is 200,000,000,000 bytes and its high-water mark is 185,000,000,000 bytes. These application checks do not enforce a host-wide quota by themselves.
+- A SQLite WAL index for region states, manifests, transfer phases, and atomic Tier 2 byte reservations. The prototype uses the RFC's 200,000,000,000-byte ceiling and 185,000,000,000-byte high-water mark. It can account for externally measured bytes such as Git staging; Tier 2 reservations fail closed when that measurement is absent or older than 60 seconds. This application check is not an OS-enforced quota, and the production allocation remains unresolved against the earlier 80–100 GB shared-use limit.
+- An external-usage scanner helper for configured staging directories. It has no live roots or periodic scheduler yet.
 - A whole-region scanner for terrain, entities, POI, and external `.mcc` chunk files. It checks stable file metadata, hashes, region headers, sidecar references, and canonical names.
 - A local filesystem object store that stages and verifies complete bundles. It does not connect to another host.
-- A FUSE prototype that favors durable remote markers over partial local restores, serializes operations by region, and requires a startup-recovery preflight before mounting. Failed restores remain blocked in-process.
-- A side-effect-free eviction gate evaluator. It trusts caller-supplied snapshots and reports reasons; it does not inspect Paper, players, descriptors, quota, or files and cannot move or delete anything.
+- A FUSE prototype that favors durable remote markers over partial local restores, serializes operations by region, and requires a startup-recovery preflight before mounting. Remote-only unlinks restore the complete region before deleting the local member; failed restores preserve the remote marker.
+- An isolated Tier 1-to-Tier 2 transfer coordinator with retry paths for interrupted copies and removals. It revalidates the bundle under the guard, checks the access timestamp atomically when publishing the ready marker, verifies the complete Tier 2 bundle, and leaves the source authoritative until that marker is durable. Synthetic tests cover denied gates, staged-copy source changes, access races, and recovery after a partial unlink.
+- A side-effect-free eviction gate evaluator. It trusts caller-supplied snapshots; the caller must hold player movement, FUSE/Paper file-access, and Chunky-writer barriers while final validation and removal run.
+- An index query that enumerates unfinished moves and a startup reconciler that can finish interrupted Tier 1-to-Tier 2 operations before the FUSE mount preflight. The mount-catalog wrapper fails closed on reconciliation errors, and the reconciler deliberately blocks unresolved Tier 3 and recall states because those recovery paths are not implemented.
 - Tier 3 has no credentials or transport and is disabled in the index.
 
 ## Not implemented
 
-- A production catalog that connects the SQLite index, FUSE, and object store.
-- Durable startup reconciliation after a process crash. The current failed-restore barrier is in memory only.
-- An SSH/SFTP transport, daemon process, service unit, safe Paper helper plugin, player-movement IPC, or live proximity/file-descriptor collectors.
-- An operating-system quota shared by region objects, Git backups, and temporary staging on the USA host.
+- A production catalog that connects the SQLite index, FUSE, object store, and transfer coordinator.
+- Production catalog wiring for startup reconciliation and crash recovery across all transfer and restore phases. The helper currently handles Tier 1-to-Tier 2 moves only; Tier 3 and recall states keep mount blocked.
+- An SSH/SFTP transport, daemon process, service unit, safe Paper helper plugin, player-movement IPC, Chunky coordination, or live proximity/file-descriptor collectors.
+- A production guard, remote transport, scheduler, and live-root wiring. The local source remover assumes caller-held player/FUSE/Chunky barriers and is only tested against temporary fixtures.
+- Live staging-root configuration and scheduling, integration that makes every writer reserve from the same index, and an operating-system quota on the USA host. Until these pieces are in place, the shared hard cap is not enforced.
 - Integration with the existing Git world-archive staging process, or the Tier 3 Drive uploader and enable script.
 - Stock Paper compatibility, outage/restart/corruption/full-disk tests, or real-client cold-load and latency checks.
 
@@ -26,4 +30,4 @@ Do not enable production eviction or offload until a full baseline backup succee
 
 ## Checks
 
-Local `go test -race ./...` and `go vet ./...` pass. GitHub Actions also passed the race tests and vet for the current implementation commits. These results cover synthetic data and do not establish production readiness.
+Record local test and static-analysis results only after they are run against the current working tree. Passing synthetic tests do not establish production readiness.

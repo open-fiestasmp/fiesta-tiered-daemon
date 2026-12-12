@@ -38,6 +38,8 @@ func validInputs() (Candidate, Evidence) {
 		GitStagingBytes:        84_000_000_000,
 		Tier2HardLimit:         index.Tier2HardLimit,
 		Tier2HighWater:         index.Tier2HighWater,
+		ChunkyBarrierAt:        now.Add(-3 * time.Second),
+		ChunkyBarrierHeld:      true,
 	}
 	return candidate, evidence
 }
@@ -47,6 +49,31 @@ func TestEvaluateAllowsCandidateExactlyAtHighWater(t *testing.T) {
 	decision := Evaluate(candidate, evidence)
 	if !decision.Eligible || len(decision.Reasons) != 0 {
 		t.Fatalf("decision = %#v, want eligible at exact high-water usage", decision)
+	}
+}
+
+func TestEvaluateReadyRemovalRequiresFreshBarriersAndClearDescriptors(t *testing.T) {
+	candidate, evidence := validInputs()
+	decision := EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, evidence)
+	if !decision.Eligible {
+		t.Fatalf("ready removal = %#v, want eligible", decision)
+	}
+	evidence.OpenFDPaths = []string{candidate.BundlePaths[0]}
+	decision = EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, evidence)
+	if decision.Eligible || !containsReason(decision, "Paper still has a bundle member open") {
+		t.Fatalf("ready removal with open handle = %#v", decision)
+	}
+	evidence.OpenFDPaths = nil
+	evidence.Players = []Position{{X: 0, Z: 0}}
+	decision = EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, evidence)
+	if decision.Eligible || !containsReason(decision, "a player is within 1000 blocks of the region") {
+		t.Fatalf("ready removal with nearby player = %#v", decision)
+	}
+	evidence.Players = []Position{{X: 100_000, Z: 100_000}}
+	evidence.ChunkyBarrierHeld = false
+	decision = EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, evidence)
+	if decision.Eligible || !containsReason(decision, "Chunky writer barrier is not held") {
+		t.Fatalf("ready removal without Chunky barrier = %#v", decision)
 	}
 }
 
@@ -84,10 +111,12 @@ func TestEvaluateBlocksStaleOrUnknownEvidence(t *testing.T) {
 	evidence.QuotaVerified = false
 	evidence.ProximityBarrierHeld = false
 	evidence.EvictionGateHeld = false
+	evidence.ChunkyBarrierHeld = false
 	decision := Evaluate(candidate, evidence)
 	if decision.Eligible || !containsReason(decision, "player proximity snapshot is missing, stale, or unverified") ||
 		!containsReason(decision, "Paper file-descriptor scan is missing, stale, or unverified") ||
-		!containsReason(decision, "Tier 2 quota measurement is missing, stale, or unverified") {
+		!containsReason(decision, "Tier 2 quota measurement is missing, stale, or unverified") ||
+		!containsReason(decision, "Chunky writer barrier is not held") {
 		t.Fatalf("decision = %#v, want fail-closed evidence blocks", decision)
 	}
 }

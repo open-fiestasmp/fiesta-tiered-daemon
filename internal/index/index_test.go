@@ -1,6 +1,7 @@
 package index
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -76,6 +77,42 @@ func TestIndexUsesWALAndRoundTripsRegion(t *testing.T) {
 	}
 }
 
+func TestInFlightMovesListsOnlyUnresolvedRowsInOrder(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	regions := []Region{testRegion(2, 0, 8192), testRegion(0, 0, 8192), testRegion(1, 0, 8192)}
+	for _, region := range regions {
+		if err := store.InsertLocal(region); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginMove(regions[1].Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginMove(regions[2].Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "pending-ready", 8192, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReadyMove(regions[2].Key, USA, 8192, testHash, testHash, "pending-ready"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.InFlightMoves()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Key != regions[1].Key || got[1].Key != regions[2].Key || !got[1].PendingReady {
+		t.Fatalf("in-flight rows = %#v", got)
+	}
+}
+
 func TestBundleManifestKeepsTerrainEntitiesAndOversizedChunksTogether(t *testing.T) {
 	store := openTestStore(t)
 	region := testRegion(-1, -1, 8192)
@@ -96,7 +133,7 @@ func TestBundleManifestKeepsTerrainEntitiesAndOversizedChunksTogether(t *testing
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.RawBytes != 28672 || got.SHA256 != manifestHash(files) || got.StoredSHA256 != manifestHash(files) {
+	if got.RawBytes != 28672 || got.SHA256 != BundleManifestHash(files) || got.StoredSHA256 != BundleManifestHash(files) {
 		t.Fatalf("bundle aggregate = %#v", got)
 	}
 	manifest, err := store.Manifest(region.Key)
@@ -127,6 +164,9 @@ func TestBundleManifestKeepsTerrainEntitiesAndOversizedChunksTogether(t *testing
 	}
 	now := time.Now()
 	if err := store.BeginMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.TryReserve(USA, "bundle", 28672, false, now); err != nil {
@@ -221,8 +261,19 @@ func TestTierTransitionsAreConditionalAndPreserveHash(t *testing.T) {
 	if err := store.BeginMove(region.Key, USA, now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second begin move error = %v, want conflict", err)
 	}
+	accessedAt := now.Add(time.Second)
+	if err := store.SetLastAccessed(region.Key, accessedAt); err != nil {
+		t.Fatal(err)
+	}
+	accessed, err := store.Get(region.Key)
+	if err != nil || !accessed.LastAccessed.Equal(accessedAt) {
+		t.Fatalf("pre-ready Tier 1 access time = %v, err=%v", accessed.LastAccessed, err)
+	}
 	if err := store.CommitMove(region.Key, USA, now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("commit before verified destination error = %v, want conflict", err)
+	}
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
+		t.Fatal(err)
 	}
 	if err := store.TryReserve(USA, "tier2-region", 9000, false, now); err != nil {
 		t.Fatal(err)
@@ -282,6 +333,9 @@ func TestColdArchiveTracksCompressedHashAndRecallRestoresRawHash(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := store.BeginMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.TryReserve(USA, "tier2-region", 32768, false, now); err != nil {
@@ -344,6 +398,9 @@ func TestTier3IsDisabledByDefault(t *testing.T) {
 	if err := store.BeginMove(region.Key, USA, now); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.TryReserve(USA, "tier2", 8192, false, now); err != nil {
 		t.Fatal(err)
 	}
@@ -396,6 +453,9 @@ func TestReadyTransferRollbackRequiresReadySpecificPathAndReleasesQuota(t *testi
 	}
 	now := time.Now()
 	if err := store.BeginMove(region.Key, USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.TryReserve(USA, "ready-rollback", 8192, false, now); err != nil {
@@ -505,6 +565,124 @@ func TestTier2QuotaCannotBeRaisedAboveConfiguredCeiling(t *testing.T) {
 	}
 	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater-1, 0); err == nil {
 		t.Fatal("unexpected Tier 2 high-water mark was accepted")
+	}
+}
+
+func TestTier2ReservationsIncludeFreshGitStagingUsage(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now()
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 174_000_000_000); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "without-staging-sample", 1, false, now); !errors.Is(err, ErrExternalUsageStale) {
+		t.Fatalf("reservation without staging sample = %v, want ErrExternalUsageStale", err)
+	}
+	if err := store.ReconcileExternalUsage(USA, 10_000_000_000, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "at-high-water", 1_000_000_000, false, now); err != nil {
+		t.Fatalf("reservation at high water = %v", err)
+	}
+	if err := store.TryReserve(USA, "over-high-water", 1, false, now); !errors.Is(err, ErrHighWater) {
+		t.Fatalf("reservation above high water = %v, want ErrHighWater", err)
+	}
+	if err := store.TryReserve(USA, "over-hard-limit", 15_000_000_001, true, now); !errors.Is(err, ErrHardLimit) {
+		t.Fatalf("critical reservation above hard limit = %v, want ErrHardLimit", err)
+	}
+	quota, err := store.GetQuota(USA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quota.ExternalBytes != 10_000_000_000 || !quota.ExternalMeasuredAt.Equal(now) {
+		t.Fatalf("external usage snapshot = %#v", quota)
+	}
+}
+
+func TestTier2ReservationsRejectStaleGitStagingUsage(t *testing.T) {
+	store := openTestStore(t)
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := store.ReconcileExternalUsage(USA, 0, now.Add(-ExternalUsageFreshness-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "stale-staging-sample", 1, false, now); !errors.Is(err, ErrExternalUsageStale) {
+		t.Fatalf("reservation with stale staging sample = %v, want ErrExternalUsageStale", err)
+	}
+}
+
+func TestTier2CommitKeepsOtherReservationsInsideHardLimit(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now()
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	first := int64(8192)
+	second := Tier2HardLimit - first - 100
+	if err := store.TryReserve(USA, "first", first, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "second", second, true, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileExternalUsage(USA, 101, now); !errors.Is(err, ErrHardLimit) {
+		t.Fatalf("over-limit external update = %v, want ErrHardLimit", err)
+	}
+	if err := store.CommitReservation("first", first); !errors.Is(err, ErrHardLimit) {
+		t.Fatalf("commit exceeding aggregate reservations = %v, want ErrHardLimit", err)
+	}
+}
+
+func TestVersionOneQuotaSchemaMigratesExternalUsageColumns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "region_index.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, statement := range []string{
+		`CREATE TABLE schema_meta (version INTEGER NOT NULL)`,
+		`INSERT INTO schema_meta(version) VALUES(1)`,
+		`CREATE TABLE tier_quota (
+			tier INTEGER PRIMARY KEY,
+			hard_limit INTEGER NOT NULL,
+			high_water INTEGER NOT NULL,
+			used_bytes INTEGER NOT NULL,
+			reserved_bytes INTEGER NOT NULL DEFAULT 0
+		)`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var version int
+	if err := store.db.QueryRow(`SELECT version FROM schema_meta`).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if version != 2 {
+		t.Fatalf("schema version = %d, want 2", version)
+	}
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "migrated-index", 1, false, now); err != nil {
+		t.Fatalf("reserve after migration: %v", err)
 	}
 }
 

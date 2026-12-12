@@ -52,6 +52,8 @@ type Evidence struct {
 	GitStagingBytes        int64
 	Tier2HardLimit         int64
 	Tier2HighWater         int64
+	ChunkyBarrierAt        time.Time
+	ChunkyBarrierHeld      bool
 }
 
 type Decision struct {
@@ -82,6 +84,9 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 	if candidate.HeaderBytes < 8192 || !candidate.HeaderValid {
 		reasons = append(reasons, "region header has not passed validation")
 	}
+	if !evidence.ChunkyBarrierHeld || evidence.ChunkyBarrierAt.IsZero() || candidate.BundleScanAt.Before(evidence.ChunkyBarrierAt) {
+		reasons = append(reasons, "Chunky writer barrier is not held during the source scan")
+	}
 	if !fresh(evidence.Now, evidence.PlayerSnapshotAt) || !evidence.PlayerSnapshotVerified {
 		reasons = append(reasons, "player proximity snapshot is missing, stale, or unverified")
 	} else {
@@ -98,6 +103,9 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 	}
 	if !evidence.ProximityBarrierHeld || evidence.ProximityBarrierAt.IsZero() || evidence.PlayerSnapshotAt.Before(evidence.ProximityBarrierAt) {
 		reasons = append(reasons, "player movement barrier is not held")
+	}
+	if !evidence.ChunkyBarrierHeld || evidence.ChunkyBarrierAt.IsZero() || evidence.FDScanAt.Before(evidence.ChunkyBarrierAt) {
+		reasons = append(reasons, "Chunky writer barrier is not held during the descriptor check")
 	}
 	if !fresh(evidence.Now, evidence.FDScanAt) || !evidence.FDScanVerified {
 		reasons = append(reasons, "Paper file-descriptor scan is missing, stale, or unverified")
@@ -118,6 +126,50 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 		if exceeds(evidence.Tier2HighWater, usage...) {
 			reasons = append(reasons, "Tier 2 high-water mark would be exceeded, including Git staging")
 		}
+	}
+	sort.Strings(reasons)
+	return Decision{Eligible: len(reasons) == 0, Reasons: reasons}
+}
+
+// EvaluateReadyRemoval checks the shorter recovery path after a durable,
+// verified remote marker has already been published. It deliberately omits
+// quota growth and source-bundle scanning; the caller must independently
+// verify the remote object and have the source remover validate every file it
+// finds before unlinking it.
+func EvaluateReadyRemoval(key index.Key, paths []string, evidence Evidence) Decision {
+	var reasons []string
+	if key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
+		reasons = append(reasons, "region dimension is invalid")
+	}
+	if len(paths) == 0 || !allAbsolute(paths) {
+		reasons = append(reasons, "ready region paths are missing or invalid")
+	}
+	if !fresh(evidence.Now, evidence.PlayerSnapshotAt) || !evidence.PlayerSnapshotVerified {
+		reasons = append(reasons, "player proximity snapshot is missing, stale, or unverified")
+	} else {
+		for _, player := range evidence.Players {
+			if !finite(player.X) || !finite(player.Z) {
+				reasons = append(reasons, "player proximity snapshot contains invalid coordinates")
+				break
+			}
+			if distanceToRegion(player, key) <= PlayerRadiusBlocks {
+				reasons = append(reasons, "a player is within 1000 blocks of the region")
+				break
+			}
+		}
+	}
+	if !evidence.ProximityBarrierHeld || evidence.ProximityBarrierAt.IsZero() || evidence.PlayerSnapshotAt.Before(evidence.ProximityBarrierAt) {
+		reasons = append(reasons, "player movement barrier is not held")
+	}
+	if !evidence.ChunkyBarrierHeld || evidence.ChunkyBarrierAt.IsZero() || evidence.FDScanAt.Before(evidence.ChunkyBarrierAt) {
+		reasons = append(reasons, "Chunky writer barrier is not held during the descriptor check")
+	}
+	if !fresh(evidence.Now, evidence.FDScanAt) || !evidence.FDScanVerified {
+		reasons = append(reasons, "Paper file-descriptor scan is missing, stale, or unverified")
+	} else if !evidence.EvictionGateHeld || evidence.EvictionGateAt.IsZero() || evidence.FDScanAt.Before(evidence.EvictionGateAt) {
+		reasons = append(reasons, "FUSE eviction gate is not held during the descriptor check")
+	} else if overlapsOpenFile(paths, evidence.OpenFDPaths) {
+		reasons = append(reasons, "Paper still has a bundle member open")
 	}
 	sort.Strings(reasons)
 	return Decision{Eligible: len(reasons) == 0, Reasons: reasons}
