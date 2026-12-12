@@ -17,12 +17,14 @@ import (
 )
 
 const (
-	ProtocolVersion = 1
-	MaxMessageBytes = 1 << 20
-	MaxPlayers      = 256
-	MaxAccessBatch  = 256
-	MaxBlocked      = 8192
-	MaxConnections  = 32
+	ProtocolVersion   = 1
+	MaxMessageBytes   = 1 << 20
+	MaxPlayers        = 256
+	MaxAccessBatch    = 256
+	MaxBlocked        = 8192
+	MaxLoadedRegions  = 8192
+	MaxConnections    = 32
+	SnapshotFreshness = 5 * time.Second
 )
 
 type Region struct {
@@ -48,6 +50,7 @@ type Access struct {
 type Backend interface {
 	Status(context.Context) (string, error)
 	UpdatePlayers(context.Context, []Player, time.Time) ([]Region, error)
+	UpdateLoadedRegions(context.Context, []Region, time.Time) error
 	RecordAccess(context.Context, []Access) error
 	Recall(context.Context, Region) error
 	Pin(context.Context, Region) error
@@ -194,13 +197,28 @@ func (s *Server) dispatch(ctx context.Context, req request) (response, error) {
 		}
 		at := time.UnixMilli(req.SentAtMS)
 		now := s.clock()
-		if req.SentAtMS <= 0 || at.After(now.Add(time.Second)) || now.Sub(at) > 5*time.Second {
+		if req.SentAtMS <= 0 || at.After(now.Add(time.Second)) || now.Sub(at) > SnapshotFreshness {
 			return response{}, errors.New("player snapshot is stale")
 		}
 		for _, player := range req.Players {
 			if !validDimension(player.Dimension) || !finiteCoordinate(player.X) || !finiteCoordinate(player.Y) || !finiteCoordinate(player.Z) || !finiteVelocity(player.VelocityX) || !finiteVelocity(player.VelocityZ) {
 				return response{}, errors.New("invalid player position")
 			}
+		}
+		if req.LoadedRegionsComplete {
+			if len(req.LoadedRegions) > MaxLoadedRegions {
+				return response{}, errors.New("loaded-region snapshot is too large")
+			}
+			for _, region := range req.LoadedRegions {
+				if !validRegion(region) {
+					return response{}, errors.New("invalid loaded-region snapshot")
+				}
+			}
+			if err := s.backend.UpdateLoadedRegions(ctx, req.LoadedRegions, at); err != nil {
+				return response{}, errors.New("loaded-region snapshot unavailable")
+			}
+		} else if len(req.LoadedRegions) != 0 {
+			return response{}, errors.New("incomplete loaded-region snapshot contains data")
 		}
 		blocked, err := s.backend.UpdatePlayers(ctx, req.Players, at)
 		if err != nil || len(blocked) > MaxBlocked {
@@ -278,14 +296,16 @@ func finiteVelocity(value float64) bool {
 }
 
 type request struct {
-	Version   int      `json:"v"`
-	Op        string   `json:"op"`
-	SentAtMS  int64    `json:"sent_at_ms,omitempty"`
-	Players   []Player `json:"players,omitempty"`
-	Regions   []Access `json:"regions,omitempty"`
-	Dimension string   `json:"dimension,omitempty"`
-	RegionX   int      `json:"region_x,omitempty"`
-	RegionZ   int      `json:"region_z,omitempty"`
+	Version               int      `json:"v"`
+	Op                    string   `json:"op"`
+	SentAtMS              int64    `json:"sent_at_ms,omitempty"`
+	Players               []Player `json:"players,omitempty"`
+	LoadedRegions         []Region `json:"loaded_regions,omitempty"`
+	LoadedRegionsComplete bool     `json:"loaded_regions_complete,omitempty"`
+	Regions               []Access `json:"regions,omitempty"`
+	Dimension             string   `json:"dimension,omitempty"`
+	RegionX               int      `json:"region_x,omitempty"`
+	RegionZ               int      `json:"region_z,omitempty"`
 }
 
 type response struct {

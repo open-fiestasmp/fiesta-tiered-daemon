@@ -34,6 +34,7 @@ func TestResponseFitsMaximumBlockedRegionSet(t *testing.T) {
 type testBackend struct {
 	mu       sync.Mutex
 	players  []Player
+	loaded   []Region
 	access   []Access
 	recalled []Region
 	pinned   []Region
@@ -49,6 +50,13 @@ func (b *testBackend) UpdatePlayers(_ context.Context, players []Player, _ time.
 	defer b.mu.Unlock()
 	b.players = append([]Player(nil), players...)
 	return []Region{{Dimension: "nether", RegionX: -1, RegionZ: 2}}, b.err
+}
+
+func (b *testBackend) UpdateLoadedRegions(_ context.Context, regions []Region, _ time.Time) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.loaded = append([]Region(nil), regions...)
+	return b.err
 }
 
 func (b *testBackend) RecordAccess(_ context.Context, access []Access) error {
@@ -101,12 +109,15 @@ func TestUnixSocketStatusAndPlayerProtocol(t *testing.T) {
 	}
 
 	sentAt := time.Now().UnixMilli()
-	players := exchangeUnix(t, socket, fmt.Sprintf(`{"v":1,"op":"players","sent_at_ms":%d,"players":[{"dimension":"overworld","x":12,"y":64,"z":-24,"vx":1.5,"vz":-2}]}`, sentAt))
+	players := exchangeUnix(t, socket, fmt.Sprintf(`{"v":1,"op":"players","sent_at_ms":%d,"players":[{"dimension":"overworld","x":12,"y":64,"z":-24,"vx":1.5,"vz":-2}],"loaded_regions_complete":true,"loaded_regions":[{"dimension":"overworld","region_x":0,"region_z":-1}]}`, sentAt))
 	if !players.OK || len(players.BlockedRegions) != 1 || players.BlockedRegions[0] != (Region{Dimension: "nether", RegionX: -1, RegionZ: 2}) {
 		t.Fatalf("player response = %#v", players)
 	}
 	if len(backend.players) != 1 || backend.players[0].X != 12 || backend.players[0].VelocityZ != -2 {
 		t.Fatalf("player snapshot received by backend = %#v", backend.players)
+	}
+	if len(backend.loaded) != 1 || backend.loaded[0] != (Region{Dimension: "overworld", RegionX: 0, RegionZ: -1}) {
+		t.Fatalf("loaded-region snapshot received by backend = %#v", backend.loaded)
 	}
 
 	cancel()
@@ -128,9 +139,11 @@ func TestDispatchRejectsInvalidOrStalePlayerData(t *testing.T) {
 	now := time.Now()
 	server.clock = func() time.Time { return now }
 	for name, req := range map[string]request{
-		"stale":     {Version: ProtocolVersion, Op: "players", SentAtMS: now.Add(-6 * time.Second).UnixMilli()},
-		"nan":       {Version: ProtocolVersion, Op: "players", SentAtMS: now.UnixMilli(), Players: []Player{{Dimension: "overworld", X: math.NaN()}}},
-		"dimension": {Version: ProtocolVersion, Op: "players", SentAtMS: now.UnixMilli(), Players: []Player{{Dimension: "world", X: 0}}},
+		"stale":                      {Version: ProtocolVersion, Op: "players", SentAtMS: now.Add(-6 * time.Second).UnixMilli()},
+		"nan":                        {Version: ProtocolVersion, Op: "players", SentAtMS: now.UnixMilli(), Players: []Player{{Dimension: "overworld", X: math.NaN()}}},
+		"dimension":                  {Version: ProtocolVersion, Op: "players", SentAtMS: now.UnixMilli(), Players: []Player{{Dimension: "world", X: 0}}},
+		"loaded region":              {Version: ProtocolVersion, Op: "players", SentAtMS: now.UnixMilli(), LoadedRegionsComplete: true, LoadedRegions: []Region{{Dimension: "world"}}},
+		"partial loaded region data": {Version: ProtocolVersion, Op: "players", SentAtMS: now.UnixMilli(), LoadedRegions: []Region{{Dimension: "overworld"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := server.dispatch(context.Background(), req); err == nil {

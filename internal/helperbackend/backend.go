@@ -29,6 +29,8 @@ type Backend struct {
 	mu          sync.Mutex
 	remote      map[helperipc.Region]struct{}
 	refreshedAt time.Time
+	loaded      []helperipc.Region
+	loadedAt    time.Time
 	requestedAt map[index.Key]time.Time
 	clock       func() time.Time
 }
@@ -42,6 +44,59 @@ func New(store *index.Store, queueRecall RecallQueue) (*Backend, error) {
 
 func (b *Backend) Status(context.Context) (string, error) {
 	return "Storage helper prototype connected; production eviction disabled.", nil
+}
+
+func (b *Backend) UpdateLoadedRegions(ctx context.Context, regions []helperipc.Region, at time.Time) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	now := b.clock()
+	if at.IsZero() || at.After(now.Add(time.Second)) || now.Sub(at) > helperipc.SnapshotFreshness || len(regions) > helperipc.MaxLoadedRegions {
+		return errors.New("loaded-region snapshot is stale or invalid")
+	}
+	seen := make(map[helperipc.Region]struct{}, len(regions))
+	loaded := make([]helperipc.Region, 0, len(regions))
+	for _, region := range regions {
+		if !validRegion(region) {
+			return errors.New("loaded-region snapshot contains an invalid region")
+		}
+		if _, ok := seen[region]; ok {
+			continue
+		}
+		seen[region] = struct{}{}
+		loaded = append(loaded, region)
+	}
+	sort.Slice(loaded, func(i, j int) bool {
+		if loaded[i].Dimension != loaded[j].Dimension {
+			return loaded[i].Dimension < loaded[j].Dimension
+		}
+		if loaded[i].RegionX != loaded[j].RegionX {
+			return loaded[i].RegionX < loaded[j].RegionX
+		}
+		return loaded[i].RegionZ < loaded[j].RegionZ
+	})
+	b.mu.Lock()
+	b.loaded = loaded
+	b.loadedAt = at
+	b.mu.Unlock()
+	return nil
+}
+
+// LoadedRegionSnapshot returns the last complete informational snapshot.
+// It is not eviction authority: no chunk-load barrier is acquired here.
+func (b *Backend) LoadedRegionSnapshot() ([]helperipc.Region, time.Time, bool) {
+	now := b.clock()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.loadedAt.IsZero() || b.loadedAt.After(now) || now.Sub(b.loadedAt) > helperipc.SnapshotFreshness {
+		return nil, b.loadedAt, false
+	}
+	return append([]helperipc.Region(nil), b.loaded...), b.loadedAt, true
+}
+
+func validRegion(region helperipc.Region) bool {
+	return (region.Dimension == "overworld" || region.Dimension == "nether" || region.Dimension == "end") &&
+		region.RegionX >= -58594 && region.RegionX <= 58594 && region.RegionZ >= -58594 && region.RegionZ <= 58594
 }
 
 func (b *Backend) UpdatePlayers(ctx context.Context, players []helperipc.Player, _ time.Time) ([]helperipc.Region, error) {

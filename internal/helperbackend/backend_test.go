@@ -100,6 +100,39 @@ func TestRecallRequestsRetryAfterCooldownAndClearOnFailure(t *testing.T) {
 	}
 }
 
+func TestLoadedRegionSnapshotIsSortedCopiedAndExpires(t *testing.T) {
+	store, now := openStore(t)
+	backend, err := New(store, func(context.Context, index.Key) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	clock := now
+	backend.clock = func() time.Time { return clock }
+	input := []helperipc.Region{
+		{Dimension: "nether", RegionX: 1, RegionZ: 2},
+		{Dimension: "overworld", RegionX: -1, RegionZ: 3},
+		{Dimension: "nether", RegionX: 1, RegionZ: 2},
+	}
+	if err := backend.UpdateLoadedRegions(context.Background(), input, now); err != nil {
+		t.Fatal(err)
+	}
+	input[0].RegionX = 99
+	regions, at, fresh := backend.LoadedRegionSnapshot()
+	want := []helperipc.Region{{Dimension: "nether", RegionX: 1, RegionZ: 2}, {Dimension: "overworld", RegionX: -1, RegionZ: 3}}
+	if !fresh || !at.Equal(now) || len(regions) != len(want) || regions[0] != want[0] || regions[1] != want[1] {
+		t.Fatalf("snapshot = %#v at %v fresh %v, want %#v", regions, at, fresh, want)
+	}
+	regions[0].RegionX = 77
+	copyOfRegions, _, fresh := backend.LoadedRegionSnapshot()
+	if !fresh || copyOfRegions[0] != want[0] {
+		t.Fatalf("snapshot was modified through returned slice: %#v", copyOfRegions)
+	}
+	clock = now.Add(helperipc.SnapshotFreshness + time.Second)
+	if _, _, fresh := backend.LoadedRegionSnapshot(); fresh {
+		t.Fatal("stale loaded-region snapshot remained trusted")
+	}
+}
+
 func TestPinOnlyWorksForActiveLocalRegion(t *testing.T) {
 	store, now := openStore(t)
 	local := index.Region{
