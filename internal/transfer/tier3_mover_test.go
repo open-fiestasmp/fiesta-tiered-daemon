@@ -84,7 +84,7 @@ func TestTier3QuotaDenialAbortsNewMoveWithoutRemovingWarmSource(t *testing.T) {
 	}
 }
 
-func TestTier3AmbiguousUploadKeepsWarmSourceAndReservation(t *testing.T) {
+func TestTier3AmbiguousUploadKeepsWarmSourceAndRetryCompletesOnce(t *testing.T) {
 	f := newTier3MoveFixture(t)
 	f.cold.failAfterPut = true
 	if _, err := f.mover.Move(context.Background(), f.key); err == nil {
@@ -100,6 +100,17 @@ func TestTier3AmbiguousUploadKeepsWarmSourceAndReservation(t *testing.T) {
 	reservation, err := f.db.GetReservation(tier3ReservationID(f.key))
 	if err != nil || reservation.Bytes != f.cold.size {
 		t.Fatalf("ambiguous upload reservation = %#v, err=%v", reservation, err)
+	}
+	f.cold.failAfterPut = false
+	result, err := f.mover.Move(context.Background(), f.key)
+	if err != nil || result.State != index.Cold {
+		t.Fatalf("retry after ambiguous upload = %#v, err=%v", result, err)
+	}
+	if len(f.cold.objects) != 1 {
+		t.Fatalf("retry created %d cold objects, want one", len(f.cold.objects))
+	}
+	if _, err := f.warm.Verify(context.Background(), f.key, f.bundleHash); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("warm source remains after verified retry: %v", err)
 	}
 }
 

@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-12 14:33 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-12 14:45 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -44,3 +44,5 @@ At 13:11 IST on 2026-12-12, `go test -count=1 -race ./...` and `go vet ./...` pa
 At 13:47 IST, `go test -count=1 -race ./...`, `go vet ./...`, `git diff --check`, and gitleaks passed after adding Tier 3 recall and startup recovery. The Tier 3 test packs and unpacks a synthetic region through a fake rclone runner; it does not contact Google Drive. These checks are local only; no remote endpoint or live server was contacted, and no production world, service, route, queue, setting, or eviction state changed.
 
 At 14:33 IST, `go test -count=1 -race ./...`, `go vet ./...`, `git diff --cached --check`, and the configured Gitleaks pre-commit hook passed after adding the Tier 2-to-Tier 3 mover and resumable SFTP cleanup. New tests cover cold-marker ordering, interrupted Tier 2 cleanup recovery, quota denial, ambiguous upload, invalid local archive cleanup, changed remote-member preservation, and content-addressed archive verification. These remain synthetic/local checks: no Google Drive, remote SFTP host, production world, service, route, queue, setting, or eviction state was contacted or changed.
+
+At 14:45 IST, the full Go race suite and `go vet ./...` passed again after extending the ambiguous-upload fixture to retry and complete the move exactly once. No live remote or production system was used.
