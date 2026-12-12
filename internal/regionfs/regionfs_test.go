@@ -74,7 +74,8 @@ func (f *fakeCatalog) Restore(_ context.Context, region string) error {
 func fixture(t *testing.T) (*Root, *fakeCatalog, string) {
 	t.Helper()
 	backing := t.TempDir()
-	content := []byte("saved-terrain-region")
+	content := make([]byte, 8192)
+	copy(content, "saved-terrain-region")
 	catalog := &fakeCatalog{
 		backing: backing,
 		files: map[string]FileMeta{
@@ -88,6 +89,82 @@ func fixture(t *testing.T) (*Root, *fakeCatalog, string) {
 	}
 	fs.NewNodeFS(root, &fs.Options{})
 	return root, catalog, string(content)
+}
+
+func TestRemoteMarkerTakesPrecedenceOverPartialLocalRegion(t *testing.T) {
+	root, catalog, expected := fixture(t)
+	path := filepath.Join(root.backing, "r.0.0.mca")
+	if err := os.WriteFile(path, []byte("partial restore"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out fuse.EntryOut
+	if _, errno := root.Lookup(context.Background(), "r.0.0.mca", &out); errno != 0 {
+		t.Fatalf("lookup failed: %v", errno)
+	}
+	if out.Attr.Size != 8192 {
+		t.Fatalf("lookup exposed partial size %d, want remote size 8192", out.Attr.Size)
+	}
+	node := lookupFile(t, root, "r.0.0.mca")
+	fh, _, errno := node.Open(context.Background(), syscall.O_RDONLY)
+	if errno != 0 {
+		t.Fatalf("open failed: %v", errno)
+	}
+	defer fh.(fs.FileReleaser).Release(context.Background())
+	fd, ok := fh.(fs.FilePassthroughFder).PassthroughFd()
+	if !ok {
+		t.Fatal("restored file did not provide a local descriptor")
+	}
+	got := make([]byte, len(expected))
+	if n, err := syscall.Pread(fd, got, 0); err != nil || n != len(got) {
+		t.Fatalf("read restored file: n=%d err=%v", n, err)
+	}
+	if string(got) != expected {
+		t.Fatal("partial local data was served instead of the remote copy")
+	}
+	if catalog.restores != 1 {
+		t.Fatalf("restore count = %d, want 1", catalog.restores)
+	}
+}
+
+func TestFailedRestoreBlocksPartialLocalFileIfIndexThenFails(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	path := filepath.Join(root.backing, "r.0.0.mca")
+	if err := os.WriteFile(path, []byte("partial restore"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	node := lookupFile(t, root, "r.0.0.mca")
+	catalog.fail = errors.New("remote unavailable")
+	if _, _, errno := node.Open(context.Background(), syscall.O_RDONLY); errno != syscall.EIO {
+		t.Fatalf("failed restore open errno = %v, want EIO", errno)
+	}
+	catalog.fail = nil
+	catalog.lookupErr = errors.New("index unavailable")
+	if _, _, errno := node.Open(context.Background(), syscall.O_RDONLY); errno != syscall.EIO {
+		t.Fatalf("open exposed partial local data after index failure: %v", errno)
+	}
+}
+
+func TestCreateRestoresRemoteBundleBeforeTruncatingPartialLocalFile(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	if err := os.WriteFile(filepath.Join(root.backing, "r.0.0.mca"), []byte("partial"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out fuse.EntryOut
+	_, handle, _, errno := root.Create(context.Background(), "r.0.0.mca", syscall.O_CREAT|syscall.O_TRUNC|syscall.O_WRONLY, 0600, &out)
+	if errno != 0 {
+		t.Fatalf("create failed: %v", errno)
+	}
+	defer handle.(fs.FileReleaser).Release(context.Background())
+	if catalog.restores != 1 {
+		t.Fatalf("restore count = %d, want 1", catalog.restores)
+	}
+	info, err := os.Stat(filepath.Join(root.backing, "r.0.0.mca"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != 0 {
+		t.Fatalf("created file size = %d, want 0 after requested truncation", info.Size())
+	}
 }
 
 func lookupFile(t *testing.T, root *Root, name string) *fileNode {
@@ -256,6 +333,37 @@ func TestEvictionGateBlocksNewLookups(t *testing.T) {
 	}
 }
 
+func TestRegionLocksSerializeTerrainAndOversizedChunkFiles(t *testing.T) {
+	root, _, _ := fixture(t)
+	first := root.lockRegions("r.-1.-1.mca")
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		close(started)
+		unlock := root.lockRegions("c.-1.-32.mcc")
+		unlock()
+		close(finished)
+	}()
+	<-started
+	select {
+	case <-finished:
+		first()
+		t.Fatal("sidecar lock did not wait for its terrain region lock")
+	case <-time.After(30 * time.Millisecond):
+	}
+	first()
+	select {
+	case <-finished:
+	case <-time.After(time.Second):
+		t.Fatal("sidecar lock stayed blocked after terrain unlock")
+	}
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	if len(root.restore) != 0 {
+		t.Fatalf("region lock table retained %d idle entries", len(root.restore))
+	}
+}
+
 func TestCreateCannotTruncateRemoteFileWhenRestoreFails(t *testing.T) {
 	root, catalog, _ := fixture(t)
 	catalog.fail = errors.New("remote unavailable")
@@ -343,7 +451,8 @@ func TestMissingUnmarkedFileRemainsMissing(t *testing.T) {
 
 func TestFuseMountKeepsRemotePathVisibleUntilRestore(t *testing.T) {
 	backing := t.TempDir()
-	content := []byte("saved-terrain-region")
+	content := make([]byte, 8192)
+	copy(content, "saved-terrain-region")
 	catalog := &fakeCatalog{
 		backing: backing,
 		files: map[string]FileMeta{
@@ -380,7 +489,7 @@ func TestFuseMountKeepsRemotePathVisibleUntilRestore(t *testing.T) {
 		t.Fatalf("remote file open/restore failed: %v", err)
 	}
 	if string(got) != string(content) {
-		t.Fatalf("read = %q, want %q", got, content)
+		t.Fatal("mounted read did not return the complete saved region")
 	}
 	if catalog.restores != 1 {
 		t.Fatalf("restore count = %d, want 1", catalog.restores)
