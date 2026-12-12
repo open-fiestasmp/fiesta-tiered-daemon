@@ -250,8 +250,8 @@ func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, exp
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() != expected.RawBytes {
-		return errors.New("Tier 2 member is not the expected regular file")
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() != expected.RawBytes || uint32(info.Mode().Perm())&0777 != expected.Mode&0777 || info.ModTime().Unix() != expected.ModTime.Unix() {
+		return errors.New("Tier 2 member metadata differs from the manifest")
 	}
 	file, err := remote.Open(filename)
 	if err != nil {
@@ -262,9 +262,9 @@ func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, exp
 		_ = file.Close()
 		return err
 	}
-	if !opened.Mode().IsRegular() || opened.Size() != expected.RawBytes {
+	if !opened.Mode().IsRegular() || opened.Size() != expected.RawBytes || uint32(opened.Mode().Perm())&0777 != expected.Mode&0777 || opened.ModTime().Unix() != expected.ModTime.Unix() {
 		_ = file.Close()
-		return errors.New("opened Tier 2 member changed type or size")
+		return errors.New("opened Tier 2 member metadata differs from the manifest")
 	}
 	copyErr := copyAndHash(ctx, io.Discard, file, expected.RawBytes, expected.SHA256)
 	after, statErr := file.Stat()
@@ -335,6 +335,9 @@ func downloadFile(ctx context.Context, source remoteFile, destination string, ex
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if err := os.Chmod(destination, os.FileMode(expected.Mode)&0777); err != nil {
+		return err
 	}
 	return os.Chtimes(destination, expected.ModTime, expected.ModTime)
 }

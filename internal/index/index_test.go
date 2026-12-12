@@ -488,6 +488,24 @@ func TestTier3IsDisabledByDefault(t *testing.T) {
 	}
 }
 
+func TestTier3RecallIsDisabledByDefault(t *testing.T) {
+	store := openTestStore(t)
+	region := testRegion(3, -4, 8192)
+	if err := store.InsertLocal(region); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE regions SET tier=3,state='COLD',remote_ready=1 WHERE dimension=? AND region_x=? AND region_z=?`, region.Dimension, region.RegionX, region.RegionZ); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BeginRecall(region.Key, time.Now()); !errors.Is(err, ErrTier3Disabled) {
+		t.Fatalf("disabled Tier 3 recall error = %v, want ErrTier3Disabled", err)
+	}
+	got, err := store.Get(region.Key)
+	if err != nil || got.State != Cold || got.Tier != Drive {
+		t.Fatalf("disabled recall changed state: %#v, err=%v", got, err)
+	}
+}
+
 func TestFailedTransferCanBeRolledBackWithoutChangingTier(t *testing.T) {
 	store := openTestStore(t)
 	region := testRegion(1, 1, 8192)

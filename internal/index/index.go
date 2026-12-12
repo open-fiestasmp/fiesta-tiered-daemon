@@ -801,7 +801,18 @@ func (s *Store) BeginRecall(key Key, at time.Time) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	result, err := s.db.Exec(`UPDATE regions SET state='RECALLING_T1',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND remote_ready=1 AND pending_ready=0 AND ((tier=2 AND state='WARM') OR (tier=3 AND state='COLD'))`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
+	region, err := s.Get(key)
+	if err != nil {
+		return err
+	}
+	if region.Tier == Drive && !s.tier3Enabled {
+		return ErrTier3Disabled
+	}
+	condition := `(tier=2 AND state='WARM')`
+	if s.tier3Enabled {
+		condition += ` OR (tier=3 AND state='COLD')`
+	}
+	result, err := s.db.Exec(`UPDATE regions SET state='RECALLING_T1',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND remote_ready=1 AND pending_ready=0 AND (`+condition+`)`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
 	return requireOne(result, err)
 }
 
