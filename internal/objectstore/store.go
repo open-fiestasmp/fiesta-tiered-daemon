@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -51,11 +52,30 @@ type Store struct {
 	root string
 }
 
+type objectLockID struct {
+	root string
+	key  index.Key
+}
+
+type objectLock struct {
+	gate chan struct{}
+	refs int
+}
+
+var objectLocks struct {
+	sync.Mutex
+	locks map[objectLockID]*objectLock
+}
+
 func New(root string) (*Store, error) {
 	if !filepath.IsAbs(root) {
 		return nil, errors.New("object store root must be absolute")
 	}
 	if err := ensureDirectory(root); err != nil {
+		return nil, err
+	}
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
 		return nil, err
 	}
 	objects := filepath.Join(root, "objects")
@@ -69,6 +89,14 @@ func New(root string) (*Store, error) {
 // It publishes the object with a same-filesystem directory rename; it does not
 // update a remote marker or remove the source region.
 func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (Manifest, error) {
+	if err := validateKey(key); err != nil {
+		return Manifest{}, err
+	}
+	unlock, err := s.lock(ctx, key)
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer unlock()
 	files, err := bundle.ScanRegion(ctx, dimensionRoot, key)
 	if err != nil {
 		return Manifest{}, err
@@ -146,6 +174,11 @@ func (s *Store) Verify(ctx context.Context, key index.Key, expectedBundleSHA256 
 	if err := validateKey(key); err != nil {
 		return Manifest{}, err
 	}
+	unlock, err := s.lock(ctx, key)
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer unlock()
 	if !validHash(expectedBundleSHA256) {
 		return Manifest{}, errors.New("trusted bundle SHA-256 is required")
 	}
@@ -163,7 +196,25 @@ func (s *Store) Verify(ctx context.Context, key index.Key, expectedBundleSHA256 
 // complete manifest and all member hashes. The caller must prove that no
 // durable index marker or in-flight restore references this object.
 func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expectedBundleSHA256 string) error {
-	if _, err := s.Verify(ctx, key, expectedBundleSHA256); err != nil {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	unlock, err := s.lock(ctx, key)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if !validHash(expectedBundleSHA256) {
+		return errors.New("trusted bundle SHA-256 is required")
+	}
+	manifest, err := verifyObject(ctx, objectPath(s.root, key), key)
+	if err != nil {
+		return err
+	}
+	if manifest.BundleSHA256 != strings.ToLower(expectedBundleSHA256) {
+		return errors.New("bundle SHA-256 does not match the trusted index")
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	object := objectPath(s.root, key)
@@ -186,6 +237,11 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedB
 	if !filepath.IsAbs(stagingRoot) {
 		return Prepared{}, errors.New("restore staging root must be absolute")
 	}
+	unlock, err := s.lock(ctx, key)
+	if err != nil {
+		return Prepared{}, err
+	}
+	defer unlock()
 	if err := ensureDirectory(stagingRoot); err != nil {
 		return Prepared{}, err
 	}
@@ -228,6 +284,57 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedB
 	}
 	complete = true
 	return prepared, nil
+}
+
+func (s *Store) lock(ctx context.Context, key index.Key) (func(), error) {
+	if s == nil || s.root == "" {
+		return nil, errors.New("object store is not initialized")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	id := objectLockID{root: s.root, key: key}
+	objectLocks.Lock()
+	lock := objectLocks.locks[id]
+	if lock == nil {
+		lock = &objectLock{gate: make(chan struct{}, 1)}
+		if objectLocks.locks == nil {
+			objectLocks.locks = make(map[objectLockID]*objectLock)
+		}
+		objectLocks.locks[id] = lock
+	}
+	lock.refs++
+	objectLocks.Unlock()
+	select {
+	case lock.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-lock.gate
+			objectLocks.Lock()
+			lock.refs--
+			if lock.refs == 0 {
+				delete(objectLocks.locks, id)
+			}
+			objectLocks.Unlock()
+			return nil, err
+		}
+		return func() {
+			<-lock.gate
+			objectLocks.Lock()
+			lock.refs--
+			if lock.refs == 0 {
+				delete(objectLocks.locks, id)
+			}
+			objectLocks.Unlock()
+		}, nil
+	case <-ctx.Done():
+		objectLocks.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(objectLocks.locks, id)
+		}
+		objectLocks.Unlock()
+		return nil, ctx.Err()
+	}
 }
 
 func objectPath(root string, key index.Key) string {

@@ -98,6 +98,17 @@ func fixture(t *testing.T) (*Root, *fakeCatalog, string) {
 	return root, catalog, string(content)
 }
 
+func TestNewRootRejectsSymlinkedBackingDirectory(t *testing.T) {
+	target := t.TempDir()
+	backing := filepath.Join(t.TempDir(), "backing")
+	if err := os.Symlink(target, backing); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewRoot(backing, &fakeCatalog{}); err == nil {
+		t.Fatal("symlinked FUSE backing directory was accepted")
+	}
+}
+
 func TestRemoteMarkerTakesPrecedenceOverPartialLocalRegion(t *testing.T) {
 	root, catalog, expected := fixture(t)
 	path := filepath.Join(root.backing, "r.0.0.mca")
@@ -400,6 +411,44 @@ func TestUnlinkRestoresRemoteOnlyFileBeforeRemovingIt(t *testing.T) {
 	catalog.mu.Unlock()
 	if stillRemote {
 		t.Fatal("remote marker remained after a successful unlink")
+	}
+}
+
+func TestRemoteOnlyTerrainUnlinkKeepsRestoredSidecarsAndClearsRegionMarkers(t *testing.T) {
+	backing := t.TempDir()
+	content := map[string][]byte{
+		"r.0.0.mca": make([]byte, 8192),
+		"c.0.0.mcc": []byte("external chunk data"),
+	}
+	files := make(map[string]FileMeta, len(content))
+	for name, bytes := range content {
+		files[name] = FileMeta{Name: name, Region: "overworld/0/0", Size: uint64(len(bytes)), Mode: 0644}
+	}
+	catalog := &fakeCatalog{backing: backing, files: files, content: map[string][]byte{
+		"r.0.0.mca": content["r.0.0.mca"],
+		"c.0.0.mcc": content["c.0.0.mcc"],
+	}}
+	root, err := NewRoot(backing, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.NewNodeFS(root, &fs.Options{})
+	if errno := root.Unlink(context.Background(), "r.0.0.mca"); errno != 0 {
+		t.Fatalf("unlink errno = %v", errno)
+	}
+	name := "c.0.0.mcc"
+	got, err := os.ReadFile(filepath.Join(backing, name))
+	if err != nil || string(got) != string(content[name]) {
+		t.Fatalf("restored sidecar %s mismatch: err=%v", name, err)
+	}
+	var out fuse.EntryOut
+	if _, errno := root.Lookup(context.Background(), "r.0.0.mca", &out); errno != syscall.ENOENT {
+		t.Fatalf("deleted remote terrain lookup errno = %v, want ENOENT", errno)
+	}
+	catalog.mu.Lock()
+	defer catalog.mu.Unlock()
+	if len(catalog.files) != 0 {
+		t.Fatalf("remote region markers remain after restore: %#v", catalog.files)
 	}
 }
 

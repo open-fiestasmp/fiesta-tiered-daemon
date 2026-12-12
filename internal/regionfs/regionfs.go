@@ -16,6 +16,7 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
+	"golang.org/x/sys/unix"
 )
 
 type FileMeta struct {
@@ -57,7 +58,7 @@ func NewRoot(backing string, catalog Catalog) (*Root, error) {
 	if !filepath.IsAbs(backing) || catalog == nil {
 		return nil, errors.New("absolute backing directory and catalog are required")
 	}
-	st, err := os.Stat(backing)
+	st, err := os.Lstat(backing)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +230,29 @@ func (r *Root) Unlink(ctx context.Context, name string) syscall.Errno {
 	if r.isBlocked(name) {
 		return syscall.EIO
 	}
-	return fs.ToErrno(os.Remove(filepath.Join(r.backing, name)))
+	return unlinkAndSync(r.backing, name)
+}
+
+func unlinkAndSync(directory, name string) syscall.Errno {
+	dirFD, err := unix.Open(directory, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fs.ToErrno(err)
+	}
+	defer unix.Close(dirFD)
+	var current unix.Stat_t
+	if err := unix.Fstatat(dirFD, name, &current, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return fs.ToErrno(err)
+	}
+	if current.Mode&unix.S_IFMT != unix.S_IFREG {
+		return syscall.EOPNOTSUPP
+	}
+	if err := unix.Unlinkat(dirFD, name, 0); err != nil {
+		return fs.ToErrno(err)
+	}
+	if err := unix.Fsync(dirFD); err != nil {
+		return fs.ToErrno(err)
+	}
+	return 0
 }
 
 func (r *Root) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
