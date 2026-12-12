@@ -59,8 +59,8 @@ type Decision struct {
 	Reasons  []string
 }
 
-// Evaluate only reports whether a candidate passes the dry-run eviction gates.
-// It does not reserve storage, move files, publish markers, or delete data.
+// Evaluate trusts its supplied evidence and only reports whether a candidate
+// passes the dry-run gates. It does not collect evidence or mutate any state.
 func Evaluate(candidate Candidate, evidence Evidence) Decision {
 	var reasons []string
 	if evidence.Now.IsZero() || evidence.IdleTTL <= 0 || candidate.LastAccessed.IsZero() || candidate.LastAccessed.After(evidence.Now) || evidence.Now.Sub(candidate.LastAccessed) < evidence.IdleTTL {
