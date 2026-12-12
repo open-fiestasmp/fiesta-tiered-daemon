@@ -32,12 +32,26 @@ type testPermit struct{ close func() error }
 
 func (p testPermit) Close() error { return p.close() }
 
+type testTier3Fetcher struct {
+	store      *objectstore.Store
+	bundleHash string
+}
+
+func (f testTier3Fetcher) Fetch(ctx context.Context, key index.Key, region index.Region, staging string) (objectstore.Prepared, error) {
+	if region.Tier != index.Drive || region.SHA256 != f.bundleHash {
+		return objectstore.Prepared{}, errors.New("unexpected Tier 3 fixture metadata")
+	}
+	return f.store.Fetch(ctx, key, staging, f.bundleHash)
+}
+
 type recallFixture struct {
 	manager *Manager
 	db      *index.Store
 	key     index.Key
 	root    string
 	want    []byte
+	tier2   *objectstore.Store
+	hash    string
 }
 
 func newRecallFixture(t *testing.T) recallFixture {
@@ -65,7 +79,7 @@ func newRecallFixture(t *testing.T) recallFixture {
 		t.Fatal(err)
 	}
 	now := time.Now().UTC().Truncate(time.Second)
-	db, err := index.Open(filepath.Join(base, "index", "region_index.db"))
+	db, err := index.OpenWithOptions(filepath.Join(base, "index", "region_index.db"), index.Options{Tier3Enabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -131,7 +145,39 @@ func newRecallFixture(t *testing.T) recallFixture {
 			t.Fatal(err)
 		}
 	}
-	return recallFixture{manager: manager, db: db, key: key, root: root, want: terrain}
+	return recallFixture{manager: manager, db: db, key: key, root: root, want: terrain, tier2: tier2, hash: manifest.BundleSHA256}
+}
+
+func moveFixtureToTier3(t *testing.T, fixture recallFixture) {
+	t.Helper()
+	region, err := fixture.db.Get(fixture.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if region.Tier != index.USA || region.State != index.Warm {
+		t.Fatalf("fixture is not Tier 2 warm: %#v", region)
+	}
+	now := time.Now().UTC()
+	const archiveSize int64 = 4096
+	archiveHash := "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	if err := fixture.db.ConfigureQuota(index.Drive, index.Tier3HardLimit, index.Tier3HardLimit, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.ReconcileExternalUsage(index.Drive, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.TryReserve(index.Drive, "test-tier3", archiveSize, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.BeginMove(fixture.key, index.Drive, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.ReadyMoveExternal(fixture.key, archiveSize, fixture.hash, archiveHash, "test-tier3", archiveSize, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.CommitMove(fixture.key, index.Drive, now); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestRestoreInstallsVerifiedBundleAndCommitsLast(t *testing.T) {
@@ -244,6 +290,50 @@ func TestReconcileCompletesInterruptedTier2Recall(t *testing.T) {
 	region, err := fixture.db.Get(fixture.key)
 	if err != nil || region.Tier != index.India || region.State != index.Active || region.RemoteReady {
 		t.Fatalf("reconciled region = %#v, err=%v", region, err)
+	}
+}
+
+func TestRestoreTier3UsesArchiveFetcherAndKeepsIndexColdWithoutIt(t *testing.T) {
+	fixture := newRecallFixture(t)
+	moveFixtureToTier3(t, fixture)
+	if _, err := fixture.manager.Restore(context.Background(), fixture.key); err == nil {
+		t.Fatal("Tier 3 recall proceeded without a configured fetcher")
+	}
+	region, err := fixture.db.Get(fixture.key)
+	if err != nil || region.Tier != index.Drive || region.State != index.Cold || !region.RemoteReady {
+		t.Fatalf("unconfigured Tier 3 recall changed authority: %#v, err=%v", region, err)
+	}
+
+	fixture.manager.Tier3 = testTier3Fetcher{store: fixture.tier2, bundleHash: fixture.hash}
+	result, err := fixture.manager.Restore(context.Background(), fixture.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.State != index.Active || result.BundleHash != fixture.hash {
+		t.Fatalf("Tier 3 restore result = %#v", result)
+	}
+	region, err = fixture.db.Get(fixture.key)
+	if err != nil || region.Tier != index.India || region.State != index.Active || region.RemoteReady {
+		t.Fatalf("Tier 3 recall did not commit local authority: %#v, err=%v", region, err)
+	}
+	if _, err := os.Stat(filepath.Join(fixture.root, "region", "r.-2.4.mca")); err != nil {
+		t.Fatalf("restored terrain is unavailable: %v", err)
+	}
+}
+
+func TestReconcileCompletesInterruptedTier3Recall(t *testing.T) {
+	fixture := newRecallFixture(t)
+	moveFixtureToTier3(t, fixture)
+	fixture.manager.Tier3 = testTier3Fetcher{store: fixture.tier2, bundleHash: fixture.hash}
+	if err := fixture.db.BeginRecall(fixture.key, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.manager.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	region, err := fixture.db.Get(fixture.key)
+	if err != nil || region.Tier != index.India || region.State != index.Active || region.RemoteReady {
+		t.Fatalf("Tier 3 startup recovery result = %#v, err=%v", region, err)
 	}
 }
 

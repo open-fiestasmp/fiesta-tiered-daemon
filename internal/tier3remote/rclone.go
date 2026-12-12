@@ -19,6 +19,7 @@ import (
 	"syscall"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/tier3archive"
 )
 
@@ -55,6 +56,40 @@ type Reference struct {
 
 type Fetched struct {
 	path string
+}
+
+type PreparedFetcher struct {
+	Store        *Store
+	ZstdBinary   string
+	MinFreeBytes uint64
+}
+
+// Fetch returns a verified region bundle ready for guarded installation. It
+// does not change the index or remove any Tier 2 copy.
+func (f PreparedFetcher) Fetch(ctx context.Context, key index.Key, region index.Region, stagingDir string) (objectstore.Prepared, error) {
+	if f.Store == nil || !filepath.IsAbs(f.ZstdBinary) || f.MinFreeBytes == 0 || region.Tier != index.Drive || region.Key != key ||
+		(region.State != index.Cold && region.State != index.RecallingT1) || region.Pinned || !region.RemoteReady ||
+		region.PendingReady || region.PendingBytes != 0 || region.PendingStoredSHA256 != "" || region.StoredBytes <= 0 ||
+		!validHash(region.SHA256) || !validHash(region.StoredSHA256) {
+		return objectstore.Prepared{}, errors.New("verified Tier 3 archive metadata and an absolute zstd binary are required")
+	}
+	ref := Reference{
+		Key: key, BundleSHA256: strings.ToLower(region.SHA256), ArchiveSHA256: strings.ToLower(region.StoredSHA256),
+		ArchiveBytes: region.StoredBytes, RemotePath: f.Store.objectPath(key, strings.ToLower(region.StoredSHA256)),
+	}
+	archive, err := f.Store.Fetch(ctx, ref, stagingDir)
+	if err != nil {
+		return objectstore.Prepared{}, err
+	}
+	prepared, unpackErr := tier3archive.Unpack(ctx, archive.Path(), stagingDir, f.ZstdBinary, key, ref.ArchiveSHA256, ref.BundleSHA256, f.MinFreeBytes)
+	cleanupErr := archive.Cleanup()
+	if unpackErr != nil || cleanupErr != nil {
+		if prepared.Path != "" {
+			cleanupErr = errors.Join(cleanupErr, prepared.Cleanup())
+		}
+		return objectstore.Prepared{}, errors.Join(unpackErr, cleanupErr)
+	}
+	return prepared, nil
 }
 
 func (f Fetched) Path() string { return f.path }

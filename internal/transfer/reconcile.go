@@ -19,7 +19,8 @@ type RecallReconciler interface {
 }
 
 // StartupReconciler must run before FUSE or Paper can access the world, while
-// other tier writers are stopped. Tier 3 recovery remains fail-closed.
+// other tier writers are stopped. A recall tier is usable only when its
+// injected recovery path is configured and the index accepts that tier.
 type StartupReconciler struct {
 	Index  InFlightIndex
 	Mover  *Mover
@@ -45,7 +46,7 @@ func (r *StartupReconciler) Reconcile(ctx context.Context) error {
 				return fmt.Errorf("cannot mount world with unresolved %s region %s/%d/%d", region.State, region.Dimension, region.RegionX, region.RegionZ)
 			}
 		case index.RecallingT1:
-			if region.Tier != index.USA || r.Recall == nil {
+			if (region.Tier != index.USA && region.Tier != index.Drive) || r.Recall == nil {
 				return fmt.Errorf("cannot mount world with unresolved %s region %s/%d/%d", region.State, region.Dimension, region.RegionX, region.RegionZ)
 			}
 		default:

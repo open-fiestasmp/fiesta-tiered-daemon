@@ -3,17 +3,20 @@ package tier3remote
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/tier3archive"
@@ -247,6 +250,67 @@ func TestFetchValidatesArchiveAndReturnsPrivateTemporaryFile(t *testing.T) {
 	}
 	if runner.calls < 5 {
 		t.Fatalf("expected upload, remote verification, move and fetch calls; got %d", runner.calls)
+	}
+}
+
+func TestPreparedFetcherVerifiesAndUnpacksRemoteRegion(t *testing.T) {
+	zstd, err := exec.LookPath("zstd")
+	if err != nil {
+		t.Skip("zstd is not installed")
+	}
+	key := testKey()
+	world := filepath.Join(t.TempDir(), "world")
+	for _, component := range []string{"region", "entities", "poi"} {
+		if err := os.MkdirAll(filepath.Join(world, component), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	terrain := make([]byte, 3*4096)
+	location := 17 * 4
+	terrain[location+2] = 2
+	terrain[location+3] = 1
+	binary.BigEndian.PutUint32(terrain[2*4096:2*4096+4], 1)
+	terrain[2*4096+4] = 0x82
+	if err := os.WriteFile(filepath.Join(world, "region", "r.-2.4.mca"), terrain, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(world, "region", "c.-47.128.mcc"), []byte("oversized chunk"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	packed, err := tier3archive.Pack(context.Background(), world, t.TempDir(), zstd, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Remove(packed.Path) })
+	store, _ := testStore(t)
+	ref, err := store.Put(context.Background(), key, packed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staging := t.TempDir()
+	if err := os.Chmod(staging, 0700); err != nil {
+		t.Fatal(err)
+	}
+	region := index.Region{
+		Key: key, Tier: index.Drive, State: index.RecallingT1, RemoteReady: true,
+		RawBytes: packed.Manifest.RawBytes, StoredBytes: ref.ArchiveBytes,
+		SHA256: ref.BundleSHA256, StoredSHA256: ref.ArchiveSHA256,
+	}
+	prepared, err := (PreparedFetcher{Store: store, ZstdBinary: zstd, MinFreeBytes: 1}).Fetch(context.Background(), key, region, staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Cleanup()
+	if prepared.Manifest.BundleSHA256 != ref.BundleSHA256 || prepared.Manifest.RawBytes != region.RawBytes {
+		t.Fatalf("prepared bundle metadata = %+v", prepared.Manifest)
+	}
+	actual, err := bundle.ScanRegion(context.Background(), prepared.Path, key)
+	if err != nil || index.BundleManifestHash(actual) != ref.BundleSHA256 {
+		t.Fatalf("prepared Tier 3 files differ from the trusted bundle: %v", err)
+	}
+	left, err := filepath.Glob(filepath.Join(staging, ".fiesta-tier3-fetch-*.tar.zst"))
+	if err != nil || len(left) != 0 {
+		t.Fatalf("temporary fetched archive was not removed: %v (%v)", left, err)
 	}
 }
 

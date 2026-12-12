@@ -32,6 +32,10 @@ type Fetcher interface {
 	Fetch(context.Context, index.Key, string, string) (objectstore.Prepared, error)
 }
 
+type Tier3Fetcher interface {
+	Fetch(context.Context, index.Key, index.Region, string) (objectstore.Prepared, error)
+}
+
 type Guard interface {
 	Acquire(context.Context, index.Key, []string) (Permit, error)
 }
@@ -43,6 +47,7 @@ type Permit interface {
 type Manager struct {
 	Index       Index
 	Tier2       Fetcher
+	Tier3       Tier3Fetcher
 	Guard       Guard
 	Roots       map[string]string
 	StagingRoot string
@@ -117,11 +122,23 @@ func (m *Manager) Restore(ctx context.Context, key index.Key) (result Result, re
 		}
 		return Result{State: index.Active, RawBytes: region.RawBytes, BundleHash: region.SHA256}, nil
 	}
-	if region.Tier != index.USA || region.Pinned || region.PendingReady || region.PendingBytes != 0 || region.PendingStoredSHA256 != "" || !region.RemoteReady || !validHash(region.SHA256) || !strings.EqualFold(region.SHA256, region.StoredSHA256) {
-		return Result{}, errors.New("only verified Tier 2 bundles can be recalled by this manager; Tier 3 remains disabled")
+	if region.Pinned || region.PendingReady || region.PendingBytes != 0 || region.PendingStoredSHA256 != "" || !region.RemoteReady || !validHash(region.SHA256) {
+		return Result{}, errors.New("only verified remote bundles without pending moves can be recalled")
+	}
+	switch region.Tier {
+	case index.USA:
+		if region.State != index.Warm && region.State != index.RecallingT1 || !validHash(region.StoredSHA256) || !strings.EqualFold(region.SHA256, region.StoredSHA256) {
+			return Result{}, errors.New("Tier 2 region is not in a verified recallable state")
+		}
+	case index.Drive:
+		if m.Tier3 == nil || region.State != index.Cold && region.State != index.RecallingT1 || !validHash(region.StoredSHA256) || region.StoredBytes <= 0 {
+			return Result{}, errors.New("Tier 3 recall requires an enabled archive fetcher and verified cold archive")
+		}
+	default:
+		return Result{}, errors.New("only Tier 2 and Tier 3 regions can be recalled by this manager")
 	}
 	recovered := region.State == index.RecallingT1
-	if region.State == index.Warm {
+	if region.State == index.Warm || region.State == index.Cold {
 		if err := m.Index.BeginRecall(key, m.Now()); err != nil {
 			return Result{}, err
 		}
@@ -136,9 +153,15 @@ func (m *Manager) Restore(ctx context.Context, key index.Key) (result Result, re
 	if err := validateIndexManifest(key, region, files); err != nil {
 		return Result{}, err
 	}
-	prepared, err := m.Tier2.Fetch(ctx, key, m.StagingRoot, region.StoredSHA256)
+	var prepared objectstore.Prepared
+	switch region.Tier {
+	case index.USA:
+		prepared, err = m.Tier2.Fetch(ctx, key, m.StagingRoot, region.StoredSHA256)
+	case index.Drive:
+		prepared, err = m.Tier3.Fetch(ctx, key, region, m.StagingRoot)
+	}
 	if err != nil {
-		return Result{}, fmt.Errorf("fetch Tier 2 region: %w", err)
+		return Result{}, fmt.Errorf("fetch Tier %d region: %w", region.Tier, err)
 	}
 	if err := validatePreparedPath(m.StagingRoot, prepared.Path); err != nil {
 		return Result{}, fmt.Errorf("inspect prepared recall path: %w", err)
@@ -166,7 +189,7 @@ func (m *Manager) Restore(ctx context.Context, key index.Key) (result Result, re
 		return Result{}, err
 	}
 	if err := installPrepared(ctx, prepared.Path, root, key, files); err != nil {
-		return Result{}, fmt.Errorf("install Tier 2 region: %w", err)
+		return Result{}, fmt.Errorf("install Tier %d region: %w", region.Tier, err)
 	}
 	if err := verifyLocalBundle(ctx, root, key, region, files); err != nil {
 		return Result{}, fmt.Errorf("verify installed region: %w", err)
@@ -194,8 +217,11 @@ func (m *Manager) Reconcile(ctx context.Context) error {
 		if region.State != index.RecallingT1 {
 			return fmt.Errorf("cannot reconcile unsupported in-flight state %s for %s/%d/%d", region.State, region.Dimension, region.RegionX, region.RegionZ)
 		}
-		if region.Tier != index.USA {
-			return fmt.Errorf("cannot recover non-Tier-2 recall %s/%d/%d", region.Dimension, region.RegionX, region.RegionZ)
+		if region.Tier != index.USA && region.Tier != index.Drive {
+			return fmt.Errorf("cannot recover unsupported recall tier %d for %s/%d/%d", region.Tier, region.Dimension, region.RegionX, region.RegionZ)
+		}
+		if region.Tier == index.Drive && m.Tier3 == nil {
+			return fmt.Errorf("cannot recover Tier 3 recall without an enabled archive fetcher for %s/%d/%d", region.Dimension, region.RegionX, region.RegionZ)
 		}
 		if _, err := m.Restore(ctx, region.Key); err != nil {
 			return fmt.Errorf("recover %s region %d,%d before mount: %w", region.Dimension, region.RegionX, region.RegionZ, err)
