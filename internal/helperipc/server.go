@@ -18,7 +18,7 @@ import (
 
 const (
 	ProtocolVersion = 1
-	MaxMessageBytes = 64 * 1024
+	MaxMessageBytes = 1 << 20
 	MaxPlayers      = 256
 	MaxAccessBatch  = 256
 	MaxBlocked      = 8192

@@ -77,6 +77,31 @@ func TestIndexUsesWALAndRoundTripsRegion(t *testing.T) {
 	}
 }
 
+func TestLastAccessedDoesNotMoveBackwards(t *testing.T) {
+	store := openTestStore(t)
+	region := testRegion(2, 3, 8192)
+	if err := store.InsertLocal(region); err != nil {
+		t.Fatal(err)
+	}
+
+	later := region.LastAccessed.Add(10 * time.Minute)
+	earlier := region.LastAccessed.Add(time.Minute)
+	if err := store.SetLastAccessed(region.Key, later); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetLastAccessed(region.Key, earlier); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := store.Get(region.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.LastAccessed.Equal(later) {
+		t.Fatalf("last access moved backwards to %v, want %v", got.LastAccessed, later)
+	}
+}
+
 func TestInFlightMovesListsOnlyUnresolvedRowsInOrder(t *testing.T) {
 	store := openTestStore(t)
 	now := time.Now().UTC().Truncate(time.Second)

@@ -272,6 +272,27 @@ func (s *Store) Get(key Key) (Region, error) {
 	return region, err
 }
 
+// GuardedRegions lists regions that are not in a stable local Tier 1 state.
+// It does not join bundle_files: a missing or incomplete remote manifest must
+// still keep Paper's movement guard closed for that coordinate.
+func (s *Store) GuardedRegions() ([]Region, error) {
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at
+		FROM regions WHERE tier<>1 OR state<>'ACTIVE' OR remote_ready=1 OR pending_ready=1 ORDER BY dimension,region_x,region_z`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var regions []Region
+	for rows.Next() {
+		region, err := scanRegion(rows)
+		if err != nil {
+			return nil, err
+		}
+		regions = append(regions, region)
+	}
+	return regions, rows.Err()
+}
+
 func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
 	if err := validateKey(key); err != nil {
 		return err
@@ -425,7 +446,7 @@ func (s *Store) SetLastAccessed(key Key, at time.Time) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	result, err := s.db.Exec(`UPDATE regions SET last_accessed=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state IN ('ACTIVE','MIGRATING_T2') AND pending_ready=0`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
+	result, err := s.db.Exec(`UPDATE regions SET last_accessed=MAX(last_accessed,?) WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state IN ('ACTIVE','MIGRATING_T2') AND pending_ready=0`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
 	return requireOne(result, err)
 }
 
@@ -791,8 +812,8 @@ func (s *Store) CommitRecall(key Key, rawBytes int64, sha256 string, at time.Tim
 	if rawBytes < 8192 || !validHash(sha256) {
 		return errors.New("raw size and SHA-256 are required")
 	}
-	result, err := s.db.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
-		rawBytes, rawBytes, strings.ToLower(sha256), strings.ToLower(sha256), unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
+	result, err := s.db.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,last_accessed=MAX(last_accessed,?),pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
+		rawBytes, rawBytes, strings.ToLower(sha256), strings.ToLower(sha256), unix(at), unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
 	return requireOne(result, err)
 }
 

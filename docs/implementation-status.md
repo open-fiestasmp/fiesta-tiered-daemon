@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-12 12:26 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-12 13:02 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -17,19 +17,19 @@ Updated 2026-12-12 12:26 IST. This repository is an isolated prototype. It is no
 - A Chunky lock adapter that uses the same whole-file POSIX record lock as FiestaChunky's Java `FileChannel` task lock. `ChunkyGuard` holds this lock together with the player/FUSE guard through source removal. The Go lock was tested across processes and against a Java `FileChannel` probe.
 - A side-effect-free eviction gate evaluator. It trusts caller-supplied snapshots; the caller must hold player movement, FUSE/Paper file-access, and Chunky-writer barriers while final validation and removal run.
 - An index query that enumerates unfinished moves and a startup reconciler that can finish interrupted Tier 1-to-Tier 2 operations before the FUSE mount preflight. The mount-catalog wrapper fails closed on reconciliation errors, and the reconciler deliberately blocks unresolved Tier 3 and recall states because those recovery paths are not implemented.
-- `internal/helperipc` now implements the plugin's bounded v1 Unix-socket request/response protocol. It validates freshness, dimensions, coordinates, batch sizes, and socket permissions; its backend is not connected to the index or mover, and it is not served by a daemon process.
+- `internal/helperipc` implements the plugin's bounded v1 Unix-socket request/response protocol. `internal/helperbackend` now connects snapshots and access batches to the SQLite index, returns all non-stable indexed regions that intersect the projected player zones, coalesces recall requests with a retry cooldown, and only allows pins for active Tier 1 regions. Index queries for the guard do not rely on bundle-manifest rows, and access updates cannot move timestamps backwards. The recall queue remains an injected interface; there is no daemon process or socket service.
 - Tier 3 has no credentials or account connection and is disabled in the index. Its rclone adapter is not connected to a daemon, index transition, or startup recovery path.
 
 ## Not implemented
 
 - A production catalog that connects the SQLite index, FUSE, SFTP store, and transfer coordinator. No remote handshake, live host quota, shared staging accounting, or remote crash durability has been tested.
 - Production catalog wiring for startup reconciliation and crash recovery across all transfer and restore phases. The helper currently handles Tier 1-to-Tier 2 moves only; Tier 3 and recall states keep mount blocked.
-- A daemon process and service unit, production wiring for the standalone Paper helper prototype and IPC backend, live Chunky lock path/configuration, live proximity/file-descriptor collectors, or production catalog wiring for the SFTP store.
+- A daemon process and service unit, production wiring for the standalone Paper helper prototype and IPC backend, live Chunky lock path/configuration, live file-descriptor collectors, or production catalog wiring for the SFTP store.
 - A production guard, scheduler, and live-root wiring. The local source remover assumes caller-held player/FUSE/Chunky barriers and is only tested against temporary fixtures.
 - Live staging-root configuration and scheduling, integration that makes every writer reserve from the same index, and an operating-system quota on the USA host. Until these pieces are in place, the shared hard cap is not enforced.
 - A durable local-space reservation shared by concurrent region recalls.
 - Integration with the existing Git world-archive staging process and daemon use of the Tier 3 adapter. `ReadyMoveExternal` is tested, but no caller ties upload, remote quota measurement, and index settlement together. Restart recovery for `MIGRATING_T3`/recalls and reconciliation of interrupted staging objects are also missing.
-- Stock Paper compatibility, remote SFTP outage/restart/corruption/full-disk tests, or real-client cold-load and latency checks.
+- Exact-head Paper/FUSE integration, remote SFTP outage/restart/corruption/full-disk tests, or real-client cold-load and latency checks.
 
 ## Deployment gate
 
@@ -37,4 +37,4 @@ Do not enable production eviction or offload until a full baseline backup succee
 
 ## Checks
 
-At 12:26 IST on 2026-12-12, `go test -count=1 -race ./...` and `go vet ./...` passed, including new helper IPC tests for the v1 protocol. The Paper helper built and passed its unit tests; at 12:13 IST it also loaded on a disposable loopback Paper 1.21.11 server, where `/fstorage status` failed closed with a clear unavailable-daemon response. Gitleaks 8.30.1 previously found no secrets in the daemon working tree or the 15 committed revisions scanned. The enable-script gate accepted an exact-cap fake quota and refused a below-cap fake quota. No Google Drive account or remote SFTP endpoint was contacted. These checks do not establish remote transfer reliability, production quota enforcement, crash recovery, end-to-end Paper/daemon integration, or readiness to enable offload.
+At 13:02 IST on 2026-12-12, `go test -count=1 -race ./...`, `go vet ./...`, and the Paper helper's `test pluginJar` tasks passed. The Go tests cover projected-region guard results, recall coalescing/retry, pin restrictions, and monotonic access times. The Paper helper was not reloaded against a daemon in this check. Gitleaks 8.30.1 previously found no secrets in the daemon working tree or the 16 committed revisions scanned. The enable-script gate accepted an exact-cap fake quota and refused a below-cap fake quota. No Google Drive account or remote SFTP endpoint was contacted. These checks do not establish remote transfer reliability, production quota enforcement, crash recovery, end-to-end Paper/daemon integration, or readiness to enable offload.
