@@ -350,7 +350,7 @@ func TestColdArchiveTracksCompressedHashAndRecallRestoresRawHash(t *testing.T) {
 	if err := store.ConfigureQuota(Drive, Tier3HardLimit, Tier3HardLimit, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ReconcileExternalUsage(Drive, 0, now); err != nil {
+	if err := store.ReconcileTierUsage(Drive, 0, 0, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.BeginMove(region.Key, Drive, now); err != nil {
@@ -360,11 +360,46 @@ func TestColdArchiveTracksCompressedHashAndRecallRestoresRawHash(t *testing.T) {
 	if err := store.TryReserve(Drive, "tier3-region", 12000, false, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.ReadyMove(region.Key, Drive, 12000, testHash, compressedHash, "tier3-region"); err != nil {
+	if err := store.ReadyMove(region.Key, Drive, 12000, testHash, compressedHash, "tier3-region"); !errors.Is(err, ErrTier3Settlement) {
+		t.Fatalf("Tier 3 ready without a post-upload quota sample = %v, want ErrTier3Settlement", err)
+	}
+	settledAt := time.Now()
+	if err := store.ReadyMoveExternal(region.Key, 12000, testHash, compressedHash, "tier3-region", 12000, 0, settledAt.Add(-ExternalUsageFreshness-time.Second)); !errors.Is(err, ErrExternalUsageStale) {
+		t.Fatalf("Tier 3 settlement with stale post-upload quota sample = %v, want ErrExternalUsageStale", err)
+	}
+	if err := store.ReadyMoveExternal(region.Key, 12000, testHash, compressedHash, "tier3-region", Tier3HardLimit+1, 0, settledAt); !errors.Is(err, ErrHardLimit) {
+		t.Fatalf("over-limit Tier 3 settlement = %v, want ErrHardLimit", err)
+	}
+	pending, err := store.Get(region.Key)
+	if err != nil || pending.State != MigratingT3 || pending.PendingReady {
+		t.Fatalf("failed settlement changed migration state: %#v err=%v", pending, err)
+	}
+	quota, err := store.GetQuota(Drive)
+	if err != nil || quota.UsedBytes != 0 || quota.ReservedBytes != 12000 {
+		t.Fatalf("failed settlement changed quota: %#v err=%v", quota, err)
+	}
+	if err := store.ReadyMoveExternal(region.Key, 12000, testHash, compressedHash, "tier3-region", 12000, 0, settledAt); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.CommitMove(region.Key, Drive, now); err != nil {
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
 		t.Fatal(err)
+	}
+	if err := store.CommitMove(region.Key, Drive, settledAt); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Tier 3 commit without matching Tier 2 usage = %v, want ErrConflict", err)
+	}
+	pending, err = store.Get(region.Key)
+	if err != nil || pending.State != MigratingT3 || !pending.PendingReady {
+		t.Fatalf("failed Tier 3 commit changed region state: %#v err=%v", pending, err)
+	}
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 32768); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CommitMove(region.Key, Drive, settledAt); err != nil {
+		t.Fatal(err)
+	}
+	warmQuota, err := store.GetQuota(USA)
+	if err != nil || warmQuota.UsedBytes != 0 {
+		t.Fatalf("Tier 2 usage after committed Tier 3 move = %#v err=%v", warmQuota, err)
 	}
 	got, err := store.Get(region.Key)
 	if err != nil {
@@ -372,6 +407,13 @@ func TestColdArchiveTracksCompressedHashAndRecallRestoresRawHash(t *testing.T) {
 	}
 	if got.Tier != Drive || got.State != Cold || got.SHA256 != testHash || got.StoredSHA256 != compressedHash {
 		t.Fatalf("cold record = %#v", got)
+	}
+	quota, err = store.GetQuota(Drive)
+	if err != nil || quota.UsedBytes != 12000 || quota.ExternalBytes != 0 || quota.ReservedBytes != 0 || !quota.ExternalMeasuredAt.Equal(settledAt) {
+		t.Fatalf("settled Drive quota = %#v err=%v", quota, err)
+	}
+	if _, err := store.GetReservation("tier3-region"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Tier 3 reservation after settlement = %v, want not found", err)
 	}
 	if err := store.BeginRecall(region.Key, now); err != nil {
 		t.Fatal(err)

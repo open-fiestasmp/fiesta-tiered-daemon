@@ -1,0 +1,16 @@
+{
+  "tier2": {
+    "hard_limit_bytes": 200000000000,
+    "high_water_bytes": 185000000000
+  },
+  "tier3": {
+    "enabled": false,
+    "runtime_ready": false,
+    "hard_limit_bytes": 3000000000000,
+    "tps_limit": 3,
+    "transfers": 2,
+    "remote_prefix": "gdrive:fiesta-tier3",
+    "rclone_binary": "/usr/bin/rclone",
+    "rclone_config": "/etc/fiesta-tiered/rclone.conf"
+  }
+}
