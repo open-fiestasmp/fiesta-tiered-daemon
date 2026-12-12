@@ -819,6 +819,80 @@ func (s *Store) ReconcileExternalUsage(tier Tier, externalBytes int64, at time.T
 	return nil
 }
 
+// ReconcileTierUsage records the tier's own files and other usage sharing the
+// provider quota in one transaction. Drive measurements can use the remote
+// region prefix for usedBytes and the rest of the account for externalBytes.
+func (s *Store) ReconcileTierUsage(tier Tier, usedBytes, externalBytes int64, at time.Time) error {
+	if tier < India || tier > Drive || usedBytes < 0 || externalBytes < 0 || at.IsZero() {
+		return errors.New("invalid tier usage measurement")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`UPDATE tier_quota SET used_bytes=?,external_bytes=?,external_measured_at=? WHERE tier=?`, usedBytes, externalBytes, unix(at), int(tier))
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	var hardLimit, reserved int64
+	if err := tx.QueryRow(`SELECT hard_limit,reserved_bytes FROM tier_quota WHERE tier=?`, int(tier)).Scan(&hardLimit, &reserved); err != nil {
+		return err
+	}
+	if usedBytes > hardLimit || externalBytes > hardLimit-usedBytes || reserved > hardLimit-usedBytes-externalBytes {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		return ErrHardLimit
+	}
+	return tx.Commit()
+}
+
+// SettleExternalReservation replaces a remote tier's usage snapshot and
+// releases one completed transfer reservation atomically.
+func (s *Store) SettleExternalReservation(id string, usedBytes, externalBytes int64, at time.Time) error {
+	if id == "" || usedBytes < 0 || externalBytes < 0 || at.IsZero() {
+		return errors.New("invalid external reservation settlement")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var tier int
+	var reservedBytes int64
+	if err := tx.QueryRow(`SELECT tier,bytes FROM quota_reservations WHERE reservation_id=?`, id).Scan(&tier, &reservedBytes); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if tier != int(Drive) {
+		return errors.New("external reservation settlement is only valid for Tier 3")
+	}
+	var hardLimit, totalReserved int64
+	if err := tx.QueryRow(`SELECT hard_limit,reserved_bytes FROM tier_quota WHERE tier=?`, tier).Scan(&hardLimit, &totalReserved); err != nil {
+		return err
+	}
+	if totalReserved < reservedBytes {
+		return ErrConflict
+	}
+	otherReserved := totalReserved - reservedBytes
+	if usedBytes > hardLimit || externalBytes > hardLimit-usedBytes || otherReserved > hardLimit-usedBytes-externalBytes {
+		return ErrHardLimit
+	}
+	result, err := tx.Exec(`UPDATE tier_quota SET used_bytes=?,external_bytes=?,external_measured_at=?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=?`,
+		usedBytes, externalBytes, unix(at), reservedBytes, tier, reservedBytes)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	result, err = tx.Exec(`DELETE FROM quota_reservations WHERE reservation_id=?`, id)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) TryReserve(tier Tier, id string, bytes int64, critical bool, at time.Time) error {
 	if tier < India || tier > Drive || id == "" || bytes <= 0 {
 		return errors.New("invalid quota reservation")
@@ -831,7 +905,7 @@ func (s *Store) TryReserve(tier Tier, id string, bytes int64, critical bool, at 
 		return err
 	}
 	defer tx.Rollback()
-	if tier == USA {
+	if tier == USA || tier == Drive {
 		var measuredAt int64
 		if err := tx.QueryRow(`SELECT external_measured_at FROM tier_quota WHERE tier=?`, int(tier)).Scan(&measuredAt); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {

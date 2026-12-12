@@ -385,6 +385,10 @@ func newManifest(key index.Key, files []index.BundleFile) (objectstore.Manifest,
 	return manifest, nil
 }
 
+func ValidateManifest(manifest objectstore.Manifest, key index.Key) error {
+	return validateManifest(manifest, key)
+}
+
 func validateManifest(manifest objectstore.Manifest, key index.Key) error {
 	if manifest.Version != 1 || manifest.Dimension != key.Dimension || manifest.RegionX != key.RegionX || manifest.RegionZ != key.RegionZ || len(manifest.Files) == 0 || len(manifest.Files) > 4096 || !validHash(manifest.BundleSHA256) {
 		return errors.New("Tier 3 archive manifest identity or member count is invalid")

@@ -1,10 +1,10 @@
 # Implementation status
 
-Updated 2026-12-12 10:40 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-12 10:54 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
-- A SQLite WAL index for region states, manifests, transfer phases, and atomic Tier 2 byte reservations. The prototype uses the RFC's 200,000,000,000-byte ceiling and 185,000,000,000-byte high-water mark. It can account for externally measured bytes such as Git staging; Tier 2 reservations fail closed when that measurement is absent or older than 60 seconds. This application check is not an OS-enforced quota, and the production allocation remains unresolved against the earlier 80–100 GB shared-use limit.
+- A SQLite WAL index for region states, manifests, transfer phases, and atomic byte reservations. Tier 2 uses the RFC's 200,000,000,000-byte ceiling and 185,000,000,000-byte high-water mark. Tier 2 and Tier 3 reservations fail closed without an external usage sample newer than 60 seconds. Tier 3 can atomically settle a transfer against measured bytes for its archive prefix and other account usage; no remote measurement caller exists yet. These application checks are not OS-enforced quotas, and the production Tier 2 allocation remains unresolved against the earlier 80–100 GB shared-use limit.
 - An external-usage scanner helper for configured staging directories. It has no live roots or periodic scheduler yet.
 - A whole-region scanner for terrain, entities, POI, and external `.mcc` chunk files. It checks stable file metadata, hashes, region headers, sidecar references, and canonical names.
 - A local filesystem object store that stages and verifies complete bundles. Per-region fetch/verify/put/delete operations serialize within the daemon process so object cleanup cannot remove a bundle during recall. It does not connect to another host.
@@ -34,4 +34,4 @@ Do not enable production eviction or offload until a full baseline backup succee
 
 ## Checks
 
-At 10:40 IST on 2026-12-12, `go test -count=1 -race ./...`, `go vet ./...`, and `git diff --check` passed. Tests use synthetic files, local Zstd archive round trips, a loopback SSH handshake, and a local filesystem SFTP adapter; they do not establish successful SFTP or Drive transfers, quota enforcement, remote crash durability, stock Paper compatibility, or production readiness. Gitleaks has not yet scanned this new diff.
+At 10:54 IST on 2026-12-12, `go test -count=1 -race ./...`, `go vet ./...`, and `git diff --check` passed. Gitleaks 8.30.1 scanned the worktree and all 13 existing Git commits with no findings. Tests use synthetic files, local Zstd archive round trips, a loopback SSH handshake, and a local filesystem SFTP adapter; they do not establish successful SFTP or Drive transfers, quota enforcement, remote crash durability, stock Paper compatibility, or production readiness.

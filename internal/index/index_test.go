@@ -350,6 +350,9 @@ func TestColdArchiveTracksCompressedHashAndRecallRestoresRawHash(t *testing.T) {
 	if err := store.ConfigureQuota(Drive, Tier3HardLimit, Tier3HardLimit, 0); err != nil {
 		t.Fatal(err)
 	}
+	if err := store.ReconcileExternalUsage(Drive, 0, now); err != nil {
+		t.Fatal(err)
+	}
 	if err := store.BeginMove(region.Key, Drive, now); err != nil {
 		t.Fatal(err)
 	}
@@ -609,6 +612,50 @@ func TestTier2ReservationsRejectStaleGitStagingUsage(t *testing.T) {
 	}
 	if err := store.TryReserve(USA, "stale-staging-sample", 1, false, now); !errors.Is(err, ErrExternalUsageStale) {
 		t.Fatalf("reservation with stale staging sample = %v, want ErrExternalUsageStale", err)
+	}
+}
+
+func TestTier3ReservationRequiresFreshDriveUsage(t *testing.T) {
+	store := openTestStoreWithOptions(t, Options{Tier3Enabled: true})
+	now := time.Now()
+	if err := store.ConfigureQuota(Drive, Tier3HardLimit, Tier3HardLimit, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(Drive, "stale-drive-sample", 1, false, now); !errors.Is(err, ErrExternalUsageStale) {
+		t.Fatalf("reservation without Drive usage sample = %v, want ErrExternalUsageStale", err)
+	}
+	if err := store.ReconcileTierUsage(Drive, 0, 17, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(Drive, "fresh-drive-sample", 1, false, now); err != nil {
+		t.Fatalf("reservation with fresh Drive usage sample: %v", err)
+	}
+	if err := store.TryReserve(Drive, "stale-drive-sample", 1, false, now.Add(ExternalUsageFreshness+time.Second)); !errors.Is(err, ErrExternalUsageStale) {
+		t.Fatalf("reservation after Drive sample became stale = %v, want ErrExternalUsageStale", err)
+	}
+}
+
+func TestTier3ReservationSettlementAtomicallyReconcilesUsage(t *testing.T) {
+	store := openTestStoreWithOptions(t, Options{Tier3Enabled: true})
+	now := time.Now()
+	if err := store.ConfigureQuota(Drive, Tier3HardLimit, Tier3HardLimit, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileTierUsage(Drive, 1024, 4096, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(Drive, "archive-upload", 2048, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SettleExternalReservation("archive-upload", 3072, 4096, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	quota, err := store.GetQuota(Drive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if quota.UsedBytes != 3072 || quota.ExternalBytes != 4096 || quota.ReservedBytes != 0 || !quota.ExternalMeasuredAt.Equal(now.Add(time.Second)) {
+		t.Fatalf("settled Drive quota = %#v", quota)
 	}
 }
 
