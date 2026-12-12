@@ -167,6 +167,48 @@ func TestStartupReconcileBlocksUnsupportedRecallState(t *testing.T) {
 	}
 }
 
+type startupRecallFixture struct {
+	db    *index.Store
+	calls int
+}
+
+func (r *startupRecallFixture) RestoreForStartup(_ context.Context, key index.Key) error {
+	r.calls++
+	region, err := r.db.Get(key)
+	if err != nil {
+		return err
+	}
+	return r.db.CommitRecall(key, region.RawBytes, region.SHA256, time.Now())
+}
+
+func TestStartupReconcileRunsTier2RecallBeforeMount(t *testing.T) {
+	fixture := newMoveFixture(t)
+	fixture.mover.Source = FilesystemSourceRemover{}
+	if _, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key); err != nil {
+		t.Fatal(err)
+	}
+	if err := fixture.db.BeginRecall(fixture.key, fixture.now); err != nil {
+		t.Fatal(err)
+	}
+	recall := &startupRecallFixture{db: fixture.db}
+	reconciler := &StartupReconciler{
+		Index:  fixture.db,
+		Mover:  fixture.mover,
+		Recall: recall,
+		Roots:  map[string]string{"overworld": fixture.root},
+	}
+	if err := reconciler.Reconcile(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	region, err := fixture.db.Get(fixture.key)
+	if err != nil || region.State != index.Active || region.Tier != index.India || region.RemoteReady {
+		t.Fatalf("recovered region = %#v, err=%v", region, err)
+	}
+	if recall.calls != 1 {
+		t.Fatalf("recall calls = %d, want 1", recall.calls)
+	}
+}
+
 func TestMoveDiscardsStagedCopyWhenChunkChanges(t *testing.T) {
 	fixture := newMoveFixture(t)
 	fixture.mover.Tier2 = mutatingStore{store: fixture.store, path: filepath.Join(fixture.root, "region", "r.0.0.mca")}
@@ -274,19 +316,23 @@ func newMoveFixture(t *testing.T) *moveFixture {
 		t.Fatal(err)
 	}
 	evidence := eviction.Evidence{
-		Now:                    now,
-		IdleTTL:                4 * time.Hour,
-		ProximityBarrierAt:     now.Add(-3 * time.Second),
-		PlayerSnapshotAt:       now.Add(-2 * time.Second),
-		PlayerSnapshotVerified: true,
-		ProximityBarrierHeld:   true,
-		Players:                []eviction.Position{{X: 100_000, Z: 100_000}},
-		EvictionGateAt:         now.Add(-3 * time.Second),
-		FDScanAt:               now.Add(-2 * time.Second),
-		FDScanVerified:         true,
-		EvictionGateHeld:       true,
-		ChunkyBarrierAt:        now.Add(-3 * time.Second),
-		ChunkyBarrierHeld:      true,
+		Now:                      now,
+		IdleTTL:                  4 * time.Hour,
+		ProximityBarrierAt:       now.Add(-3 * time.Second),
+		PlayerSnapshotAt:         now.Add(-2 * time.Second),
+		PlayerSnapshotVerified:   true,
+		ProximityBarrierHeld:     true,
+		Players:                  []eviction.Position{{X: 100_000, Z: 100_000}},
+		PaperChunkBarrierAt:      now.Add(-3 * time.Second),
+		PaperLoadedSnapshotAt:    now.Add(-2 * time.Second),
+		PaperLoadedSnapshotValid: true,
+		PaperChunkBarrierHeld:    true,
+		EvictionGateAt:           now.Add(-3 * time.Second),
+		FDScanAt:                 now.Add(-2 * time.Second),
+		FDScanVerified:           true,
+		EvictionGateHeld:         true,
+		ChunkyBarrierAt:          now.Add(-3 * time.Second),
+		ChunkyBarrierHeld:        true,
 	}
 	guard := &testGuard{evidence: evidence}
 	source := &testSourceRemover{}

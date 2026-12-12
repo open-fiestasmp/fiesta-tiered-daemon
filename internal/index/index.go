@@ -42,6 +42,7 @@ var (
 	ErrHardLimit          = errors.New("storage hard limit would be exceeded")
 	ErrHighWater          = errors.New("storage high-water mark blocks noncritical growth")
 	ErrTier3Disabled      = errors.New("Tier 3 is disabled")
+	ErrTier3Settlement    = errors.New("Tier 3 requires atomic quota and remote marker settlement")
 	ErrExternalUsageStale = errors.New("Tier 2 external usage measurement is missing or stale")
 )
 
@@ -271,6 +272,27 @@ func (s *Store) Get(key Key) (Region, error) {
 	return region, err
 }
 
+// GuardedRegions lists regions that are not in a stable local Tier 1 state.
+// It does not join bundle_files: a missing or incomplete remote manifest must
+// still keep Paper's movement guard closed for that coordinate.
+func (s *Store) GuardedRegions() ([]Region, error) {
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at
+		FROM regions WHERE tier<>1 OR state<>'ACTIVE' OR remote_ready=1 OR pending_ready=1 ORDER BY dimension,region_x,region_z`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var regions []Region
+	for rows.Next() {
+		region, err := scanRegion(rows)
+		if err != nil {
+			return nil, err
+		}
+		regions = append(regions, region)
+	}
+	return regions, rows.Err()
+}
+
 func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
 	if err := validateKey(key); err != nil {
 		return err
@@ -424,7 +446,7 @@ func (s *Store) SetLastAccessed(key Key, at time.Time) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	result, err := s.db.Exec(`UPDATE regions SET last_accessed=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state IN ('ACTIVE','MIGRATING_T2') AND pending_ready=0`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
+	result, err := s.db.Exec(`UPDATE regions SET last_accessed=MAX(last_accessed,?) WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state IN ('ACTIVE','MIGRATING_T2') AND pending_ready=0`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
 	return requireOne(result, err)
 }
 
@@ -553,7 +575,7 @@ func (s *Store) readyMove(key Key, destination Tier, storedBytes int64, sha256, 
 		if !s.tier3Enabled {
 			return ErrTier3Disabled
 		}
-		tier, state = int(USA), string(MigratingT3)
+		return ErrTier3Settlement
 	default:
 		return errors.New("invalid move destination")
 	}
@@ -597,25 +619,123 @@ func (s *Store) readyMove(key Key, destination Tier, storedBytes int64, sha256, 
 	return tx.Commit()
 }
 
+// ReadyMoveExternal atomically publishes a verified Tier 3 object marker and
+// settles the reservation against a fresh post-upload measurement of the
+// Drive archive prefix and the rest of the account. It leaves the Tier 2
+// source authoritative until CommitMove is called after source cleanup.
+func (s *Store) ReadyMoveExternal(key Key, storedBytes int64, sha256, storedSHA256, reservationID string, usedBytes, externalBytes int64, at time.Time) error {
+	if err := validateKey(key); err != nil {
+		return err
+	}
+	if !s.tier3Enabled {
+		return ErrTier3Disabled
+	}
+	now := time.Now()
+	if storedBytes <= 0 || usedBytes < storedBytes || externalBytes < 0 || !validHash(sha256) || !validHash(storedSHA256) || reservationID == "" || at.IsZero() {
+		return errors.New("verified Tier 3 object, measured usage, reservation, and timestamp are required")
+	}
+	if at.After(now.Add(time.Second)) || now.Sub(at) > ExternalUsageFreshness {
+		return ErrExternalUsageStale
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var reservedTier int
+	var reservedBytes int64
+	if err := tx.QueryRow(`SELECT tier,bytes FROM quota_reservations WHERE reservation_id=?`, reservationID).Scan(&reservedTier, &reservedBytes); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if reservedTier != int(Drive) || storedBytes > reservedBytes {
+		return ErrHardLimit
+	}
+	result, err := tx.Exec(`UPDATE regions SET pending_ready=1,pending_bytes=?,pending_stored_sha256=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND remote_ready=1 AND pending_ready=0 AND pending_bytes=0 AND lower(sha256)=lower(?)`,
+		storedBytes, strings.ToLower(storedSHA256), key.Dimension, key.RegionX, key.RegionZ, int(USA), string(MigratingT3), strings.ToLower(sha256))
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	var hardLimit, totalReserved int64
+	if err := tx.QueryRow(`SELECT hard_limit,reserved_bytes FROM tier_quota WHERE tier=?`, int(Drive)).Scan(&hardLimit, &totalReserved); err != nil {
+		return err
+	}
+	if hardLimit != Tier3HardLimit {
+		return ErrHardLimit
+	}
+	if totalReserved < reservedBytes {
+		return ErrConflict
+	}
+	otherReserved := totalReserved - reservedBytes
+	if usedBytes > hardLimit || externalBytes > hardLimit-usedBytes || otherReserved > hardLimit-usedBytes-externalBytes {
+		return ErrHardLimit
+	}
+	result, err = tx.Exec(`UPDATE tier_quota SET used_bytes=?,external_bytes=?,external_measured_at=?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=?`,
+		usedBytes, externalBytes, unix(at), reservedBytes, int(Drive), reservedBytes)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	result, err = tx.Exec(`DELETE FROM quota_reservations WHERE reservation_id=?`, reservationID)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // CommitMove is called only after the verified destination marker is durable,
 // Paper handles are clear, and the source path has been unlinked.
 func (s *Store) CommitMove(key Key, destination Tier, at time.Time) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
+	if destination == Drive {
+		return s.commitDriveMove(key, at)
+	}
 	var from int
 	var migrating, stable string
 	switch destination {
 	case USA:
 		from, migrating, stable = int(India), string(MigratingT2), string(Warm)
-	case Drive:
-		from, migrating, stable = int(USA), string(MigratingT3), string(Cold)
 	default:
 		return errors.New("invalid move destination")
 	}
 	result, err := s.db.Exec(`UPDATE regions SET tier=?,state=?,remote_ready=1,pending_ready=0,stored_bytes=pending_bytes,stored_sha256=pending_stored_sha256,pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND pending_ready=1 AND pending_bytes>0 AND length(pending_stored_sha256)=64`,
 		int(destination), stable, unix(at), key.Dimension, key.RegionX, key.RegionZ, from, migrating)
 	return requireOne(result, err)
+}
+
+func (s *Store) commitDriveMove(key Key, at time.Time) error {
+	if at.IsZero() {
+		return errors.New("Tier 3 commit timestamp is required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var sourceBytes int64
+	if err := tx.QueryRow(`SELECT stored_bytes FROM regions WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND remote_ready=1 AND pending_ready=1 AND pending_bytes>0 AND length(pending_stored_sha256)=64`,
+		key.Dimension, key.RegionX, key.RegionZ, int(USA), string(MigratingT3)).Scan(&sourceBytes); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrConflict
+		}
+		return err
+	}
+	if sourceBytes <= 0 {
+		return ErrConflict
+	}
+	result, err := tx.Exec(`UPDATE regions SET tier=?,state=?,remote_ready=1,pending_ready=0,stored_bytes=pending_bytes,stored_sha256=pending_stored_sha256,pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND pending_ready=1 AND pending_bytes>0 AND length(pending_stored_sha256)=64`,
+		int(Drive), string(Cold), unix(at), key.Dimension, key.RegionX, key.RegionZ, int(USA), string(MigratingT3))
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	result, err = tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes-? WHERE tier=? AND used_bytes>=?`, sourceBytes, int(USA), sourceBytes)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) AbortMove(key Key, destination Tier, at time.Time) error {
@@ -681,7 +801,18 @@ func (s *Store) BeginRecall(key Key, at time.Time) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	result, err := s.db.Exec(`UPDATE regions SET state='RECALLING_T1',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND remote_ready=1 AND pending_ready=0 AND ((tier=2 AND state='WARM') OR (tier=3 AND state='COLD'))`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
+	region, err := s.Get(key)
+	if err != nil {
+		return err
+	}
+	if region.Tier == Drive && !s.tier3Enabled {
+		return ErrTier3Disabled
+	}
+	condition := `(tier=2 AND state='WARM')`
+	if s.tier3Enabled {
+		condition += ` OR (tier=3 AND state='COLD')`
+	}
+	result, err := s.db.Exec(`UPDATE regions SET state='RECALLING_T1',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND remote_ready=1 AND pending_ready=0 AND (`+condition+`)`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
 	return requireOne(result, err)
 }
 
@@ -692,8 +823,8 @@ func (s *Store) CommitRecall(key Key, rawBytes int64, sha256 string, at time.Tim
 	if rawBytes < 8192 || !validHash(sha256) {
 		return errors.New("raw size and SHA-256 are required")
 	}
-	result, err := s.db.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
-		rawBytes, rawBytes, strings.ToLower(sha256), strings.ToLower(sha256), unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
+	result, err := s.db.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,last_accessed=MAX(last_accessed,?),pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
+		rawBytes, rawBytes, strings.ToLower(sha256), strings.ToLower(sha256), unix(at), unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
 	return requireOne(result, err)
 }
 

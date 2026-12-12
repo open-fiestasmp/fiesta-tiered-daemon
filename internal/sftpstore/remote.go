@@ -245,13 +245,120 @@ func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.K
 	return manifest, nil
 }
 
+// inspectRemoteForRemoval validates the manifest and every remaining member,
+// while allowing expected members to be absent after an interrupted cleanup.
+func inspectRemoteForRemoval(ctx context.Context, remote remoteFS, root string, key index.Key) (objectstore.Manifest, map[string]bool, bool, error) {
+	info, err := remote.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return objectstore.Manifest{}, nil, true, nil
+	}
+	if err != nil {
+		return objectstore.Manifest{}, nil, false, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return objectstore.Manifest{}, nil, false, errors.New("Tier 2 region object is not a real directory")
+	}
+	entries, err := remote.ReadDir(root)
+	if err != nil {
+		return objectstore.Manifest{}, nil, false, err
+	}
+	if len(entries) == 0 {
+		return objectstore.Manifest{}, nil, true, nil
+	}
+	manifestInfo, err := remote.Lstat(path.Join(root, "manifest.json"))
+	if err != nil {
+		return objectstore.Manifest{}, nil, false, errors.New("Tier 2 manifest is missing during interrupted cleanup")
+	}
+	if !manifestInfo.Mode().IsRegular() || manifestInfo.Mode()&os.ModeSymlink != 0 || manifestInfo.Size() <= 0 || manifestInfo.Size() > 4<<20 {
+		return objectstore.Manifest{}, nil, false, errors.New("Tier 2 manifest is not a bounded regular file")
+	}
+	manifestFile, err := remote.Open(path.Join(root, "manifest.json"))
+	if err != nil {
+		return objectstore.Manifest{}, nil, false, err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(manifestFile, (4<<20)+1))
+	closeErr := manifestFile.Close()
+	if readErr != nil || closeErr != nil {
+		return objectstore.Manifest{}, nil, false, errors.Join(readErr, closeErr)
+	}
+	if len(data) == 0 || len(data) > 4<<20 {
+		return objectstore.Manifest{}, nil, false, errors.New("Tier 2 manifest exceeds its size limit")
+	}
+	decoder := json.NewDecoder(strings.NewReader(string(data)))
+	decoder.DisallowUnknownFields()
+	var manifest objectstore.Manifest
+	if err := decoder.Decode(&manifest); err != nil {
+		return objectstore.Manifest{}, nil, false, err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return objectstore.Manifest{}, nil, false, errors.New("Tier 2 manifest has trailing JSON")
+		}
+		return objectstore.Manifest{}, nil, false, err
+	}
+	if err := validateManifest(manifest, key); err != nil {
+		return objectstore.Manifest{}, nil, false, err
+	}
+	components := make(map[string]map[string]bool)
+	for _, file := range manifest.Files {
+		if components[file.Component] == nil {
+			components[file.Component] = make(map[string]bool)
+		}
+		components[file.Component][file.Filename] = true
+	}
+	seen := make(map[string]bool, len(manifest.Files)+len(components)+1)
+	for _, entry := range entries {
+		if entry.Name() == "manifest.json" {
+			if !entry.Mode().IsRegular() || entry.Mode()&os.ModeSymlink != 0 {
+				return objectstore.Manifest{}, nil, false, errors.New("Tier 2 manifest is not a regular file")
+			}
+			seen["manifest.json"] = true
+			continue
+		}
+		members, ok := components[entry.Name()]
+		if !ok || !entry.IsDir() || entry.Mode()&os.ModeSymlink != 0 {
+			return objectstore.Manifest{}, nil, false, errors.New("Tier 2 object has an unexpected component directory")
+		}
+		seen[entry.Name()] = true
+		children, err := remote.ReadDir(path.Join(root, entry.Name()))
+		if err != nil {
+			return objectstore.Manifest{}, nil, false, err
+		}
+		for _, child := range children {
+			if !members[child.Name()] || !child.Mode().IsRegular() || child.Mode()&os.ModeSymlink != 0 {
+				return objectstore.Manifest{}, nil, false, errors.New("Tier 2 component contains an unexpected file")
+			}
+			seen[entry.Name()+"/"+child.Name()] = true
+		}
+	}
+	if !seen["manifest.json"] {
+		return objectstore.Manifest{}, nil, false, errors.New("Tier 2 manifest is missing")
+	}
+	present := make(map[string]bool, len(manifest.Files))
+	for _, file := range manifest.Files {
+		name := file.Component + "/" + file.Filename
+		if !seen[name] {
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return objectstore.Manifest{}, nil, false, err
+		}
+		if err := verifyRemoteFile(ctx, remote, path.Join(root, name), file); err != nil {
+			return objectstore.Manifest{}, nil, false, fmt.Errorf("verify remaining %s: %w", name, err)
+		}
+		present[name] = true
+	}
+	return manifest, present, false, nil
+}
+
 func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, expected objectstore.File) error {
 	info, err := remote.Lstat(filename)
 	if err != nil {
 		return err
 	}
-	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() != expected.RawBytes {
-		return errors.New("Tier 2 member is not the expected regular file")
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() != expected.RawBytes || uint32(info.Mode().Perm())&0777 != expected.Mode&0777 || info.ModTime().Unix() != expected.ModTime.Unix() {
+		return errors.New("Tier 2 member metadata differs from the manifest")
 	}
 	file, err := remote.Open(filename)
 	if err != nil {
@@ -262,9 +369,9 @@ func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, exp
 		_ = file.Close()
 		return err
 	}
-	if !opened.Mode().IsRegular() || opened.Size() != expected.RawBytes {
+	if !opened.Mode().IsRegular() || opened.Size() != expected.RawBytes || uint32(opened.Mode().Perm())&0777 != expected.Mode&0777 || opened.ModTime().Unix() != expected.ModTime.Unix() {
 		_ = file.Close()
-		return errors.New("opened Tier 2 member changed type or size")
+		return errors.New("opened Tier 2 member metadata differs from the manifest")
 	}
 	copyErr := copyAndHash(ctx, io.Discard, file, expected.RawBytes, expected.SHA256)
 	after, statErr := file.Stat()
@@ -335,6 +442,9 @@ func downloadFile(ctx context.Context, source remoteFile, destination string, ex
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	if err := os.Chmod(destination, os.FileMode(expected.Mode)&0777); err != nil {
+		return err
 	}
 	return os.Chtimes(destination, expected.ModTime, expected.ModTime)
 }

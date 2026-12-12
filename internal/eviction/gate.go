@@ -33,27 +33,32 @@ type Position struct {
 }
 
 type Evidence struct {
-	Now                    time.Time
-	IdleTTL                time.Duration
-	ProximityBarrierAt     time.Time
-	PlayerSnapshotAt       time.Time
-	PlayerSnapshotVerified bool
-	ProximityBarrierHeld   bool
-	Players                []Position
-	EvictionGateAt         time.Time
-	FDScanAt               time.Time
-	FDScanVerified         bool
-	EvictionGateHeld       bool
-	OpenFDPaths            []string
-	QuotaMeasuredAt        time.Time
-	QuotaVerified          bool
-	Tier2UsedBytes         int64
-	Tier2ReservedBytes     int64
-	GitStagingBytes        int64
-	Tier2HardLimit         int64
-	Tier2HighWater         int64
-	ChunkyBarrierAt        time.Time
-	ChunkyBarrierHeld      bool
+	Now                      time.Time
+	IdleTTL                  time.Duration
+	ProximityBarrierAt       time.Time
+	PlayerSnapshotAt         time.Time
+	PlayerSnapshotVerified   bool
+	ProximityBarrierHeld     bool
+	Players                  []Position
+	PaperChunkBarrierAt      time.Time
+	PaperLoadedSnapshotAt    time.Time
+	PaperLoadedSnapshotValid bool
+	PaperChunkBarrierHeld    bool
+	PaperLoadedRegions       []index.Key
+	EvictionGateAt           time.Time
+	FDScanAt                 time.Time
+	FDScanVerified           bool
+	EvictionGateHeld         bool
+	OpenFDPaths              []string
+	QuotaMeasuredAt          time.Time
+	QuotaVerified            bool
+	Tier2UsedBytes           int64
+	Tier2ReservedBytes       int64
+	GitStagingBytes          int64
+	Tier2HardLimit           int64
+	Tier2HighWater           int64
+	ChunkyBarrierAt          time.Time
+	ChunkyBarrierHeld        bool
 }
 
 type Decision struct {
@@ -78,7 +83,7 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 		reasons = append(reasons, "complete region bundle size or paths are missing")
 	} else if !fresh(evidence.Now, candidate.BundleScanAt) || !candidate.BundleScanned || !allAbsolute(candidate.BundlePaths) {
 		reasons = append(reasons, "complete region bundle scan is missing, stale, or unverified")
-	} else if candidate.BundleScanAt.Before(evidence.FDScanAt) || candidate.BundleScanAt.Before(evidence.EvictionGateAt) {
+	} else if candidate.BundleScanAt.Before(evidence.FDScanAt) || candidate.BundleScanAt.Before(evidence.EvictionGateAt) || candidate.BundleScanAt.Before(evidence.PaperLoadedSnapshotAt) {
 		reasons = append(reasons, "bundle scan predates the held eviction gate or descriptor check")
 	}
 	if candidate.HeaderBytes < 8192 || !candidate.HeaderValid {
@@ -103,6 +108,19 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 	}
 	if !evidence.ProximityBarrierHeld || evidence.ProximityBarrierAt.IsZero() || evidence.PlayerSnapshotAt.Before(evidence.ProximityBarrierAt) {
 		reasons = append(reasons, "player movement barrier is not held")
+	}
+	if !fresh(evidence.Now, evidence.PaperLoadedSnapshotAt) || !evidence.PaperLoadedSnapshotValid {
+		reasons = append(reasons, "Paper loaded-chunk snapshot is missing, stale, or unverified")
+	} else {
+		if !validRegionKeys(evidence.PaperLoadedRegions) {
+			reasons = append(reasons, "Paper loaded-chunk snapshot contains an invalid region")
+		}
+		if containsRegion(evidence.PaperLoadedRegions, candidate.Key) {
+			reasons = append(reasons, "Paper still has chunks loaded for the region")
+		}
+	}
+	if !evidence.PaperChunkBarrierHeld || evidence.PaperChunkBarrierAt.IsZero() || evidence.PaperLoadedSnapshotAt.Before(evidence.PaperChunkBarrierAt) {
+		reasons = append(reasons, "Paper chunk-load barrier is not held")
 	}
 	if !evidence.ChunkyBarrierHeld || evidence.ChunkyBarrierAt.IsZero() || evidence.FDScanAt.Before(evidence.ChunkyBarrierAt) {
 		reasons = append(reasons, "Chunky writer barrier is not held during the descriptor check")
@@ -161,6 +179,19 @@ func EvaluateReadyRemoval(key index.Key, paths []string, evidence Evidence) Deci
 	if !evidence.ProximityBarrierHeld || evidence.ProximityBarrierAt.IsZero() || evidence.PlayerSnapshotAt.Before(evidence.ProximityBarrierAt) {
 		reasons = append(reasons, "player movement barrier is not held")
 	}
+	if !fresh(evidence.Now, evidence.PaperLoadedSnapshotAt) || !evidence.PaperLoadedSnapshotValid {
+		reasons = append(reasons, "Paper loaded-chunk snapshot is missing, stale, or unverified")
+	} else {
+		if !validRegionKeys(evidence.PaperLoadedRegions) {
+			reasons = append(reasons, "Paper loaded-chunk snapshot contains an invalid region")
+		}
+		if containsRegion(evidence.PaperLoadedRegions, key) {
+			reasons = append(reasons, "Paper still has chunks loaded for the region")
+		}
+	}
+	if !evidence.PaperChunkBarrierHeld || evidence.PaperChunkBarrierAt.IsZero() || evidence.PaperLoadedSnapshotAt.Before(evidence.PaperChunkBarrierAt) {
+		reasons = append(reasons, "Paper chunk-load barrier is not held")
+	}
 	if !evidence.ChunkyBarrierHeld || evidence.ChunkyBarrierAt.IsZero() || evidence.FDScanAt.Before(evidence.ChunkyBarrierAt) {
 		reasons = append(reasons, "Chunky writer barrier is not held during the descriptor check")
 	}
@@ -210,6 +241,24 @@ func overlapsOpenFile(bundlePaths, openPaths []string) bool {
 		}
 	}
 	return false
+}
+
+func containsRegion(regions []index.Key, target index.Key) bool {
+	for _, region := range regions {
+		if region == target {
+			return true
+		}
+	}
+	return false
+}
+
+func validRegionKeys(regions []index.Key) bool {
+	for _, region := range regions {
+		if region.Dimension != "overworld" && region.Dimension != "nether" && region.Dimension != "end" {
+			return false
+		}
+	}
+	return true
 }
 
 func allAbsolute(paths []string) bool {

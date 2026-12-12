@@ -532,6 +532,9 @@ func copyStable(ctx context.Context, sourceDir, destinationDir string, expected 
 	if err := os.Chtimes(destinationPath, expected.ModTime, expected.ModTime); err != nil {
 		return err
 	}
+	if err := os.Chmod(destinationPath, os.FileMode(expected.Mode)&0777); err != nil {
+		return err
+	}
 	return syncDirectory(destinationDir)
 }
 
@@ -552,6 +555,9 @@ func verifyFile(ctx context.Context, dir string, expected File) error {
 	}
 	if st.Mode&syscall.S_IFMT != syscall.S_IFREG || st.Size != expected.RawBytes {
 		return errors.New("stored file size or type does not match the manifest")
+	}
+	if st.Mode&0777 != expected.Mode&0777 || !time.Unix(st.Mtim.Sec, st.Mtim.Nsec).Equal(expected.ModTime) {
+		return errors.New("stored file metadata does not match the manifest")
 	}
 	if err := copyAndHash(ctx, io.Discard, file, expected); err != nil {
 		return err

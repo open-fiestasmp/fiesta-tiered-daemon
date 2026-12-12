@@ -141,7 +141,7 @@ func writeTestKey(t *testing.T, name string) (string, ssh.Signer) {
 func testSSHServer(t *testing.T, hostKey ssh.Signer, clientKey ssh.PublicKey) (string, func()) {
 	t.Helper()
 	root := t.TempDir()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	listener, err := net.Listen("tcp", "localhost:0")
 	if err != nil {
 		t.Fatal(err)
 	}

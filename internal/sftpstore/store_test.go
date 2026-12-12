@@ -18,6 +18,22 @@ type localRemote struct {
 	root string
 }
 
+type failRemoveRemote struct {
+	remoteFS
+	calls     int
+	failAfter int
+	failed    bool
+}
+
+func (r *failRemoveRemote) Remove(name string) error {
+	if !r.failed && r.calls == r.failAfter {
+		r.failed = true
+		return errors.New("simulated disconnect during remove")
+	}
+	r.calls++
+	return r.remoteFS.Remove(name)
+}
+
 func (r *localRemote) local(name string) string {
 	return filepath.Join(r.root, filepath.FromSlash(strings.TrimPrefix(path.Clean(name), "/")))
 }
@@ -128,6 +144,58 @@ func TestPutVerifyFetchAndRemoveBundle(t *testing.T) {
 	}
 	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("verify after removal = %v", err)
+	}
+}
+
+func TestRemoveVerifiedResumesInterruptedPartialRemoval(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	base := &localRemote{root: remoteRoot}
+	remote := &failRemoveRemote{remoteFS: base, failAfter: 2}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("RemoveVerified did not report the simulated interrupted deletion")
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("retry after partial removal: %v", err)
+	}
+	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Tier 2 object remains after resumed removal: %v", err)
+	}
+}
+
+func TestRemoveVerifiedPreservesChangedMemberAfterPartialRemoval(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	base := &localRemote{root: remoteRoot}
+	remote := &failRemoveRemote{remoteFS: base, failAfter: 2}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("RemoveVerified did not report the simulated interrupted deletion")
+	}
+	filename := base.local("/tier2/objects/overworld/r.-1.-1/entities/r.-1.-1.mca")
+	if err := os.WriteFile(filename, []byte("changed after interruption"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("retry removed a changed remote member")
+	}
+	if got, err := os.ReadFile(filename); err != nil || string(got) != "changed after interruption" {
+		t.Fatalf("changed member was not preserved: %q, %v", got, err)
 	}
 }
 
