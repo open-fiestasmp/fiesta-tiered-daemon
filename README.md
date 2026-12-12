@@ -56,4 +56,6 @@ python3 -m pip install pre-commit
 pre-commit install
 ```
 
+GitHub Actions runs the race tests and `go vet` on pushes and pull requests.
+
 Tests use temporary synthetic files and SQLite databases. A passing test does not prove compatibility with Paper, remote restore latency, quota enforcement on the USA host, or production readiness.
