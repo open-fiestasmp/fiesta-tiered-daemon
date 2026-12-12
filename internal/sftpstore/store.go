@@ -294,15 +294,34 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected stri
 	}
 	defer remote.Close()
 	root := s.objectPath(key)
-	manifest, err := verifyRemote(ctx, remote, root, key)
+	manifest, present, empty, err := inspectRemoteForRemoval(ctx, remote, root, key)
 	if err != nil {
 		return err
+	}
+	if empty {
+		if _, err := remote.Lstat(root); errors.Is(err, os.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		return remote.RemoveDirectory(root)
 	}
 	if manifest.BundleSHA256 != strings.ToLower(expected) {
 		return errors.New("Tier 2 bundle hash does not match the trusted index")
 	}
 	for _, file := range manifest.Files {
-		if err := remote.Remove(path.Join(root, file.Component, file.Filename)); err != nil {
+		name := file.Component + "/" + file.Filename
+		if !present[name] {
+			continue
+		}
+		filename := path.Join(root, name)
+		if err := verifyRemoteFile(ctx, remote, filename, file); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return err
+		}
+		if err := remote.Remove(filename); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
@@ -311,14 +330,18 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected stri
 		components[file.Component] = true
 	}
 	for component := range components {
-		if err := remote.RemoveDirectory(path.Join(root, component)); err != nil {
+		if err := remote.RemoveDirectory(path.Join(root, component)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-	if err := remote.Remove(path.Join(root, "manifest.json")); err != nil {
+	if err := remote.Remove(path.Join(root, "manifest.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	return remote.RemoveDirectory(root)
+	if err := remote.RemoveDirectory(root); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else {
+		return err
+	}
 }
 
 func (s *Store) connect(ctx context.Context) (remoteFS, error) {

@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
@@ -106,6 +107,7 @@ type Usage struct {
 	AccountBytes      int64
 	AccountQuotaBytes int64
 	OtherBytes        int64
+	MeasuredAt        time.Time
 }
 
 var remoteNamePattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
@@ -194,7 +196,7 @@ func (s *Store) MeasureUsage(ctx context.Context) (Usage, error) {
 	if *prefix.Bytes > accountBytes {
 		return Usage{}, errors.New("Tier 3 prefix usage exceeds the account usage measurement")
 	}
-	return Usage{PrefixBytes: *prefix.Bytes, AccountBytes: accountBytes, AccountQuotaBytes: *account.Total, OtherBytes: accountBytes - *prefix.Bytes}, nil
+	return Usage{PrefixBytes: *prefix.Bytes, AccountBytes: accountBytes, AccountQuotaBytes: *account.Total, OtherBytes: accountBytes - *prefix.Bytes, MeasuredAt: time.Now()}, nil
 }
 
 // Put publishes a content-addressed archive and reads it back before success.
@@ -309,6 +311,27 @@ func (s *Store) Fetch(ctx context.Context, ref Reference, stagingDir string) (Fe
 	}
 	keep = true
 	return Fetched{path: name}, nil
+}
+
+// Verify checks the content-addressed archive used by an in-flight index row.
+func (s *Store) Verify(ctx context.Context, key index.Key, bundleHash, archiveHash string, size int64) error {
+	if err := s.enabled(); err != nil {
+		return err
+	}
+	if !validKey(key) || !validHash(bundleHash) || !validHash(archiveHash) || size <= 0 {
+		return errors.New("Tier 3 archive identity, hashes, and size are required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	name := s.objectPath(key, strings.ToLower(archiveHash))
+	files, err := s.listFiles(ctx, path.Dir(name))
+	if err != nil {
+		return err
+	}
+	if countNamed(files, path.Base(name)) != 1 {
+		return errors.New("Tier 3 content-addressed archive is missing or duplicated")
+	}
+	return s.verifyRemote(ctx, name, size, strings.ToLower(archiveHash))
 }
 
 func (s *Store) verifyRemote(ctx context.Context, name string, size int64, expectedHash string) error {

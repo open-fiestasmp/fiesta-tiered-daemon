@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
@@ -338,6 +339,30 @@ func TestMeasureUsageSeparatesPrefixFromOtherDriveUsage(t *testing.T) {
 	}
 	if usage.PrefixBytes != archive.CompressedSize || usage.AccountBytes != archive.CompressedSize+900 || usage.OtherBytes != 900 || usage.AccountQuotaBytes != 3_000_000_000_000 {
 		t.Fatalf("usage = %+v", usage)
+	}
+	if usage.MeasuredAt.IsZero() || time.Since(usage.MeasuredAt) > time.Second {
+		t.Fatalf("usage timestamp is missing or stale: %v", usage.MeasuredAt)
+	}
+}
+
+func TestVerifyChecksContentAddressedArchive(t *testing.T) {
+	store, runner := testStore(t)
+	archive := testArchive(t)
+	ref, err := store.Put(context.Background(), testKey(), archive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Verify(context.Background(), testKey(), ref.BundleSHA256, ref.ArchiveSHA256, ref.ArchiveBytes); err != nil {
+		t.Fatalf("Verify = %v", err)
+	}
+	if err := store.Verify(context.Background(), testKey(), ref.BundleSHA256, ref.ArchiveSHA256, ref.ArchiveBytes+1); err == nil {
+		t.Fatal("Verify accepted a mismatched archive size")
+	}
+	if err := store.Verify(context.Background(), testKey(), "bad", ref.ArchiveSHA256, ref.ArchiveBytes); err == nil {
+		t.Fatal("Verify accepted an invalid bundle hash")
+	}
+	if runner.calls == 0 {
+		t.Fatal("Verify did not inspect the remote archive")
 	}
 }
 
