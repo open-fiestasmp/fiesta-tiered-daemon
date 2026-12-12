@@ -1,0 +1,197 @@
+package sftptransport
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pkg/sftp"
+	"golang.org/x/crypto/ssh"
+)
+
+type Config struct {
+	Address        string
+	Username       string
+	IdentityFile   string
+	HostKeySHA256  string
+	Root           string
+	ConnectTimeout time.Duration
+}
+
+type Session struct {
+	SSH       *ssh.Client
+	SFTP      *sftp.Client
+	Root      string
+	closed    chan struct{}
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func (s *Session) Close() error {
+	if s == nil {
+		return nil
+	}
+	s.closeOnce.Do(func() {
+		if s.closed != nil {
+			close(s.closed)
+		}
+		if s.SFTP != nil {
+			s.closeErr = s.SFTP.Close()
+		}
+		if s.SSH != nil {
+			if err := s.SSH.Close(); s.closeErr == nil {
+				s.closeErr = err
+			}
+		}
+	})
+	return s.closeErr
+}
+
+func (c Config) Validate() error {
+	host, port, err := net.SplitHostPort(c.Address)
+	if err != nil || host == "" {
+		return errors.New("SFTP address must be host:port")
+	}
+	portNumber, err := strconv.Atoi(port)
+	if err != nil || portNumber < 1 || portNumber > 65535 {
+		return errors.New("SFTP port must be between 1 and 65535")
+	}
+	if strings.TrimSpace(c.Username) == "" || !path.IsAbs(c.IdentityFile) {
+		return errors.New("SFTP username and absolute identity-file path are required")
+	}
+	if !validFingerprint(c.HostKeySHA256) {
+		return errors.New("a pinned SHA-256 host-key fingerprint is required")
+	}
+	if !path.IsAbs(c.Root) || path.Clean(c.Root) != c.Root || c.Root == "/" || strings.Contains(c.Root, "//") {
+		return errors.New("SFTP root must be a clean absolute path below the filesystem root")
+	}
+	for _, component := range strings.Split(strings.TrimPrefix(c.Root, "/"), "/") {
+		if component == "" || component == "." || component == ".." {
+			return errors.New("SFTP root contains an unsafe path component")
+		}
+	}
+	if c.ConnectTimeout <= 0 {
+		return errors.New("SFTP connect timeout must be positive")
+	}
+	return nil
+}
+
+func Dial(ctx context.Context, config Config) (*Session, error) {
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	signer, err := readSigner(config.IdentityFile)
+	if err != nil {
+		return nil, err
+	}
+	dialer := net.Dialer{Timeout: config.ConnectTimeout}
+	conn, err := dialer.DialContext(ctx, "tcp", config.Address)
+	if err != nil {
+		return nil, fmt.Errorf("connect to Tier 2: %w", err)
+	}
+	stopHandshakeCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopHandshakeCancel()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(config.ConnectTimeout))
+	}
+	sshConfig := &ssh.ClientConfig{
+		User: config.Username,
+		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
+			return VerifyHostKey(config.HostKeySHA256, key)
+		},
+		Timeout: config.ConnectTimeout,
+	}
+	clientConn, channels, requests, err := ssh.NewClientConn(conn, config.Address, sshConfig)
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("authenticate to Tier 2: %w", err)
+	}
+	sshClient := ssh.NewClient(clientConn, channels, requests)
+	if err := ctx.Err(); err != nil {
+		_ = sshClient.Close()
+		return nil, err
+	}
+	_ = conn.SetDeadline(time.Time{})
+	sftpClient, err := sftp.NewClient(sshClient, sftp.MaxPacket(32<<10), sftp.MaxConcurrentRequestsPerFile(8))
+	if err != nil {
+		_ = sshClient.Close()
+		return nil, fmt.Errorf("start Tier 2 SFTP: %w", err)
+	}
+	if _, ok := sftpClient.HasExtension("fsync@openssh.com"); !ok {
+		_ = sftpClient.Close()
+		_ = sshClient.Close()
+		return nil, errors.New("Tier 2 SFTP server lacks fsync@openssh.com")
+	}
+	if _, ok := sftpClient.HasExtension("posix-rename@openssh.com"); !ok {
+		_ = sftpClient.Close()
+		_ = sshClient.Close()
+		return nil, errors.New("Tier 2 SFTP server lacks posix-rename@openssh.com")
+	}
+	if err := ctx.Err(); err != nil {
+		_ = sftpClient.Close()
+		_ = sshClient.Close()
+		return nil, err
+	}
+	session := &Session{SSH: sshClient, SFTP: sftpClient, Root: config.Root, closed: make(chan struct{})}
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = session.Close()
+			case <-session.closed:
+			}
+		}()
+	}
+	return session, nil
+}
+
+func VerifyHostKey(expected string, key ssh.PublicKey) error {
+	if key == nil || !validFingerprint(expected) {
+		return errors.New("pinned SHA-256 host-key fingerprint is required")
+	}
+	digest := sha256.Sum256(key.Marshal())
+	fingerprint := "SHA256:" + base64.RawStdEncoding.EncodeToString(digest[:])
+	if fingerprint != expected {
+		return errors.New("Tier 2 SSH host key does not match the pinned fingerprint")
+	}
+	return nil
+}
+
+func readSigner(filename string) (ssh.Signer, error) {
+	info, err := os.Lstat(filename)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+		return nil, errors.New("SSH identity must be a private regular file with permissions 0600 or stricter")
+	}
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		return nil, err
+	}
+	signer, err := ssh.ParsePrivateKey(data)
+	if err != nil {
+		return nil, errors.New("SSH identity could not be parsed")
+	}
+	return signer, nil
+}
+
+func validFingerprint(value string) bool {
+	if !strings.HasPrefix(value, "SHA256:") {
+		return false
+	}
+	decoded, err := base64.RawStdEncoding.DecodeString(strings.TrimPrefix(value, "SHA256:"))
+	return err == nil && len(decoded) == sha256.Size
+}
