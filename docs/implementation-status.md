@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-12 10:54 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-12 10:57 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -34,4 +34,4 @@ Do not enable production eviction or offload until a full baseline backup succee
 
 ## Checks
 
-At 10:54 IST on 2026-12-12, `go test -count=1 -race ./...`, `go vet ./...`, and `git diff --check` passed. Gitleaks 8.30.1 scanned the worktree and all 13 existing Git commits with no findings. Tests use synthetic files, local Zstd archive round trips, a loopback SSH handshake, and a local filesystem SFTP adapter; they do not establish successful SFTP or Drive transfers, quota enforcement, remote crash durability, stock Paper compatibility, or production readiness.
+At 10:57 IST on 2026-12-12, `go test -count=1 -race ./...`, `go vet ./...`, and `git diff --check` passed. Gitleaks 8.30.1 scanned the worktree and all 14 existing Git commits with no findings. Tests use synthetic files, local Zstd archive round trips, quota settlement cases, a loopback SSH handshake, and a local filesystem SFTP adapter; they do not establish successful SFTP or Drive transfers, quota enforcement, remote crash durability, stock Paper compatibility, or production readiness.

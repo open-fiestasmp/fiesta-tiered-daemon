@@ -659,6 +659,32 @@ func TestTier3ReservationSettlementAtomicallyReconcilesUsage(t *testing.T) {
 	}
 }
 
+func TestTier3SettlementKeepsReservationWhenObservedUsageExceedsLimit(t *testing.T) {
+	store := openTestStoreWithOptions(t, Options{Tier3Enabled: true})
+	now := time.Now()
+	if err := store.ConfigureQuota(Drive, Tier3HardLimit, Tier3HardLimit, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileTierUsage(Drive, 0, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(Drive, "near-limit", 1024, false, now); err != nil {
+		t.Fatal(err)
+	}
+	err := store.SettleExternalReservation("near-limit", Tier3HardLimit+1, 0, now.Add(time.Second))
+	if !errors.Is(err, ErrHardLimit) {
+		t.Fatalf("over-limit settlement = %v, want ErrHardLimit", err)
+	}
+	quota, err := store.GetQuota(Drive)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservation, reservationErr := store.GetReservation("near-limit")
+	if reservationErr != nil || reservation.Bytes != 1024 || quota.ReservedBytes != 1024 || quota.UsedBytes != 0 {
+		t.Fatalf("failed settlement changed quota: quota=%#v reservation=%#v err=%v", quota, reservation, reservationErr)
+	}
+}
+
 func TestTier2CommitKeepsOtherReservationsInsideHardLimit(t *testing.T) {
 	store := openTestStore(t)
 	now := time.Now()
