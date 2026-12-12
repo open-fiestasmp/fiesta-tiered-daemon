@@ -28,9 +28,11 @@ type FileMeta struct {
 
 var errInvalidMeta = errors.New("invalid remote file metadata")
 
-// Catalog reads durable local remote-file markers and can restore the full
-// region bundle containing a file. Lookup must not depend on remote storage.
+// Catalog checks startup recovery, reads durable local markers, and restores
+// the full region bundle containing a file. Lookup must not depend on remote storage.
 type Catalog interface {
+	// PrepareMount must reconcile incomplete restores and verify the index before FUSE is exposed.
+	PrepareMount(context.Context) error
 	Lookup(context.Context, string) (FileMeta, bool, error)
 	List(context.Context) ([]FileMeta, error)
 	Restore(context.Context, string) error
@@ -74,6 +76,9 @@ func (r *Root) LockEviction() func() {
 }
 
 func Mount(mountpoint string, root *Root) (*fuse.Server, error) {
+	if err := root.catalog.PrepareMount(context.Background()); err != nil {
+		return nil, fmt.Errorf("catalog pre-mount recovery check failed: %w", err)
+	}
 	zero := time.Duration(0)
 	return fs.Mount(mountpoint, root, &fs.Options{
 		EntryTimeout:    &zero,

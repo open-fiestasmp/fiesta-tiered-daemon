@@ -22,7 +22,14 @@ type fakeCatalog struct {
 	fail      error
 	lookupErr error
 	listErr   error
+	readyErr  error
 	restores  int
+}
+
+func (f *fakeCatalog) PrepareMount(context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readyErr
 }
 
 func (f *fakeCatalog) Lookup(_ context.Context, name string) (FileMeta, bool, error) {
@@ -493,5 +500,14 @@ func TestFuseMountKeepsRemotePathVisibleUntilRestore(t *testing.T) {
 	}
 	if catalog.restores != 1 {
 		t.Fatalf("restore count = %d, want 1", catalog.restores)
+	}
+}
+
+func TestMountFailsBeforeExposeWhenStartupRecoveryIsNotReady(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	catalog.readyErr = errors.New("pending restore reconciliation")
+	server, err := Mount(t.TempDir(), root)
+	if err == nil || server != nil {
+		t.Fatalf("mount server=%v error=%v, want preflight failure", server, err)
 	}
 }
