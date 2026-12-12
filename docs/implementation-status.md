@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-12 13:02 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-12 13:11 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -37,4 +37,4 @@ Do not enable production eviction or offload until a full baseline backup succee
 
 ## Checks
 
-At 13:02 IST on 2026-12-12, `go test -count=1 -race ./...`, `go vet ./...`, and the Paper helper's `test pluginJar` tasks passed. The Go tests cover projected-region guard results, recall coalescing/retry, pin restrictions, and monotonic access times. The Paper helper was not reloaded against a daemon in this check. Gitleaks 8.30.1 previously found no secrets in the daemon working tree or the 16 committed revisions scanned. The enable-script gate accepted an exact-cap fake quota and refused a below-cap fake quota. No Google Drive account or remote SFTP endpoint was contacted. These checks do not establish remote transfer reliability, production quota enforcement, crash recovery, end-to-end Paper/daemon integration, or readiness to enable offload.
+At 13:11 IST on 2026-12-12, `go test -count=1 -race ./...` and `go vet ./...` passed; the Paper helper's `test pluginJar` tasks passed at 13:02 IST. The Go tests cover projected-region guard results, recall coalescing/retry, pin restrictions, monotonic access times, and encoding the maximum blocked-region response under the IPC limit. The Paper helper was not reloaded against a daemon in this check. Gitleaks 8.30.1 scans at 13:11 IST found no secrets in the current daemon and plugin working trees or their histories. The enable-script gate accepted an exact-cap fake quota and refused a below-cap fake quota. No Google Drive account or remote SFTP endpoint was contacted. These checks do not establish remote transfer reliability, production quota enforcement, crash recovery, end-to-end Paper/daemon integration, or readiness to enable offload.

@@ -2,6 +2,7 @@ package helperipc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,20 @@ import (
 	"testing"
 	"time"
 )
+
+func TestResponseFitsMaximumBlockedRegionSet(t *testing.T) {
+	regions := make([]Region, MaxBlocked)
+	for i := range regions {
+		regions[i] = Region{Dimension: "overworld", RegionX: i - MaxBlocked/2, RegionZ: MaxBlocked/2 - i}
+	}
+	var output bytes.Buffer
+	if err := writeResponse(&output, response{Version: ProtocolVersion, OK: true, BlockedRegions: regions}); err != nil {
+		t.Fatal(err)
+	}
+	if output.Len() > MaxMessageBytes {
+		t.Fatalf("response size = %d, exceeds %d-byte protocol limit", output.Len(), MaxMessageBytes)
+	}
+}
 
 type testBackend struct {
 	mu       sync.Mutex
