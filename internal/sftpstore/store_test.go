@@ -20,6 +20,33 @@ type localRemote struct {
 	freeBytes uint64
 }
 
+type countingRemote struct {
+	*localRemote
+	readBytes int64
+}
+
+type countingRemoteFile struct {
+	remoteFile
+	remote *countingRemote
+}
+
+func (r *countingRemote) Open(name string) (remoteFile, error) {
+	file, err := r.localRemote.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasSuffix(name, "/manifest.json") {
+		return file, nil
+	}
+	return &countingRemoteFile{remoteFile: file, remote: r}, nil
+}
+
+func (f *countingRemoteFile) Read(data []byte) (int, error) {
+	n, err := f.remoteFile.Read(data)
+	f.remote.readBytes += int64(n)
+	return n, err
+}
+
 func (r *localRemote) local(name string) string {
 	return filepath.Join(r.root, filepath.FromSlash(strings.TrimPrefix(path.Clean(name), "/")))
 }
@@ -139,6 +166,29 @@ func TestPutVerifyFetchAndRemoveBundle(t *testing.T) {
 	}
 }
 
+func TestFetchReadsEachRemoteMemberOnce(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &countingRemote{localRemote: &localRemote{root: remoteRoot}}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.readBytes = 0
+	prepared, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = prepared.Cleanup() })
+	if remote.readBytes != manifest.RawBytes {
+		t.Fatalf("Fetch read %d remote member bytes, want one pass of %d", remote.readBytes, manifest.RawBytes)
+	}
+}
+
 func TestVerifyRejectsCorruptRemoteMember(t *testing.T) {
 	source, key, _ := fixture(t)
 	remoteRoot := t.TempDir()
@@ -157,6 +207,76 @@ func TestVerifyRejectsCorruptRemoteMember(t *testing.T) {
 	}
 	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); err == nil {
 		t.Fatal("verified corrupted remote member")
+	}
+}
+
+func TestFetchRejectsCorruptRemoteMember(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := remote.local("/tier2/objects/overworld/r.-1.-1/region/r.-1.-1.mca")
+	corrupt, err := os.ReadFile(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt[0] ^= 0xff
+	if err := os.WriteFile(name, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	staging := t.TempDir()
+	if _, err := store.Fetch(context.Background(), key, staging, manifest.BundleSHA256); err == nil {
+		t.Fatal("fetched corrupted remote member")
+	}
+	entries, err := os.ReadDir(staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed fetch left staging entries: %#v", entries)
+	}
+}
+
+func TestFetchRejectsSymlinkRemoteMember(t *testing.T) {
+	source, key, want := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := remote.local("/tier2/objects/overworld/r.-1.-1/region/r.-1.-1.mca")
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "outside.mca")
+	if err := os.WriteFile(target, want["region/r.-1.-1.mca"], 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, name); err != nil {
+		t.Fatal(err)
+	}
+	staging := t.TempDir()
+	if _, err := store.Fetch(context.Background(), key, staging, manifest.BundleSHA256); err == nil {
+		t.Fatal("fetched symlinked remote member")
+	}
+	entries, err := os.ReadDir(staging)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed fetch left staging entries: %#v", entries)
 	}
 }
 

@@ -191,11 +191,7 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 		return objectstore.Manifest{}, err
 	}
 	keepStage = true
-	committed, err := verifyRemote(ctx, remote, final, key)
-	if err != nil {
-		return objectstore.Manifest{}, err
-	}
-	return committed, nil
+	return checked, nil
 }
 
 func (s *Store) Verify(ctx context.Context, key index.Key, expected string) (objectstore.Manifest, error) {
@@ -243,10 +239,11 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 	}
 	defer remote.Close()
 	remoteDir := s.objectPath(key)
-	manifest, err := verifyRemote(ctx, remote, remoteDir, key)
+	layout, err := readRemoteLayout(ctx, remote, remoteDir, key)
 	if err != nil {
 		return objectstore.Prepared{}, err
 	}
+	manifest := layout.manifest
 	if manifest.BundleSHA256 != strings.ToLower(expected) {
 		return objectstore.Prepared{}, errors.New("Tier 2 bundle hash does not match the trusted index")
 	}
@@ -279,16 +276,38 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 		if err := os.Mkdir(componentDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return objectstore.Prepared{}, err
 		}
-		remoteFile, err := remote.Open(path.Join(remoteDir, file.Component, file.Filename))
+		remotePath := path.Join(remoteDir, file.Component, file.Filename)
+		info, ok := layout.members[path.Join(file.Component, file.Filename)]
+		if !ok || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() != file.RawBytes {
+			return objectstore.Prepared{}, errors.New("Tier 2 member is not the expected regular file")
+		}
+		remoteFile, err := remote.Open(remotePath)
 		if err != nil {
 			return objectstore.Prepared{}, err
+		}
+		opened, err := remoteFile.Stat()
+		if err != nil {
+			_ = remoteFile.Close()
+			return objectstore.Prepared{}, err
+		}
+		if !opened.Mode().IsRegular() || opened.Size() != file.RawBytes || !sameUsageFile(info, opened) {
+			_ = remoteFile.Close()
+			return objectstore.Prepared{}, errors.New("opened Tier 2 member changed type or size")
 		}
 		if err := downloadFile(ctx, remoteFile, pathJoinLocal(componentDir, file.Filename), file); err != nil {
 			_ = remoteFile.Close()
 			return objectstore.Prepared{}, err
 		}
+		after, err := remoteFile.Stat()
+		if err != nil {
+			_ = remoteFile.Close()
+			return objectstore.Prepared{}, err
+		}
 		if err := remoteFile.Close(); err != nil {
 			return objectstore.Prepared{}, err
+		}
+		if !sameUsageFile(opened, after) {
+			return objectstore.Prepared{}, errors.New("Tier 2 member changed during fetch")
 		}
 	}
 	if err := writeLocalManifest(stage, manifest); err != nil {

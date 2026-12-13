@@ -82,7 +82,6 @@ func scanAccount(ctx context.Context, remote remoteFS, current, tierRoot string,
 	if !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("usage tree contains a non-directory path %q", current)
 	}
-	*observations = append(*observations, usageObservation{path: current, info: before})
 	entries, err := remote.ReadDir(current)
 	if err != nil {
 		return err
@@ -96,10 +95,7 @@ func scanAccount(ctx context.Context, remote remoteFS, current, tierRoot string,
 			return fmt.Errorf("usage tree has an unsafe entry under %q", current)
 		}
 		filename := path.Join(current, name)
-		info, err := remote.Lstat(filename)
-		if err != nil {
-			return err
-		}
+		info := entry
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("usage tree contains a symlink at %q", filename)
 		}
@@ -112,26 +108,7 @@ func scanAccount(ctx context.Context, remote remoteFS, current, tierRoot string,
 		if !info.Mode().IsRegular() || info.Size() < 0 {
 			return fmt.Errorf("usage tree contains a non-regular file at %q", filename)
 		}
-		file, err := remote.Open(filename)
-		if err != nil {
-			return err
-		}
-		opened, statErr := file.Stat()
-		closeErr := file.Close()
-		if statErr != nil {
-			return statErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		after, err := remote.Lstat(filename)
-		if err != nil {
-			return err
-		}
-		if !sameUsageFile(info, opened) || !sameUsageFile(opened, after) {
-			return fmt.Errorf("usage file changed during measurement: %q", filename)
-		}
-		*observations = append(*observations, usageObservation{path: filename, info: after})
+		*observations = append(*observations, usageObservation{path: filename, info: info})
 		if usage.Files == math.MaxInt64 {
 			return errors.New("usage file count overflows int64")
 		}

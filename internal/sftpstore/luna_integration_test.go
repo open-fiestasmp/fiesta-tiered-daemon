@@ -37,6 +37,7 @@ func TestLunaSFTPRoundTrip(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	phaseStart := time.Now()
 
 	var suffix [16]byte
 	if _, err := rand.Read(suffix[:]); err != nil {
@@ -98,6 +99,7 @@ func TestLunaSFTPRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = session.Close()
+	t.Logf("connection and SFTP probe: %s", time.Since(phaseStart))
 
 	testConfig := config
 	testConfig.Root = testRoot
@@ -109,23 +111,30 @@ func TestLunaSFTPRoundTrip(t *testing.T) {
 	source := t.TempDir()
 	writeIntegrationRegion(t, source, key)
 
+	phaseStart = time.Now()
 	manifest, err := store.Put(ctx, source, key)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("Put: %s", time.Since(phaseStart))
+	phaseStart = time.Now()
 	verified, err := store.Verify(ctx, key, manifest.BundleSHA256)
 	if err != nil || verified.BundleSHA256 != manifest.BundleSHA256 {
 		t.Fatalf("remote verification: manifest=%q err=%v", verified.BundleSHA256, err)
 	}
+	t.Logf("Verify: %s", time.Since(phaseStart))
+	phaseStart = time.Now()
 
 	usage, err := store.MeasureAccountUsage(ctx, testRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("usage scan: %s", time.Since(phaseStart))
 	if usage.Tier2LogicalBytes <= manifest.RawBytes || usage.ExternalLogicalBytes != 0 || usage.Files != int64(len(manifest.Files)+1) || usage.FreeBytes == 0 {
 		t.Fatalf("unexpected remote usage snapshot: %+v", usage)
 	}
 
+	phaseStart = time.Now()
 	store.minFreeBytes = 0 // Local reserve behavior is covered by TestFetchPreservesMinimumLocalReserve.
 	prepared, err := store.Fetch(ctx, key, t.TempDir(), manifest.BundleSHA256)
 	if err != nil {
@@ -143,10 +152,13 @@ func TestLunaSFTPRoundTrip(t *testing.T) {
 	if err != nil || fetchedManifest.BundleSHA256 != manifest.BundleSHA256 {
 		t.Fatalf("fetched bundle hash=%q, want %q; err=%v", fetchedManifest.BundleSHA256, manifest.BundleSHA256, err)
 	}
+	t.Logf("Fetch and local hash check: %s", time.Since(phaseStart))
 
+	phaseStart = time.Now()
 	if err := store.RemoveVerified(ctx, key, manifest.BundleSHA256); err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("RemoveVerified: %s", time.Since(phaseStart))
 	if _, err := store.Verify(ctx, key, manifest.BundleSHA256); err == nil {
 		t.Fatal("remote object remained after verified removal")
 	}

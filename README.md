@@ -21,7 +21,7 @@ It is not connected to either live server. Do not mount it over a world or enabl
 
 The index quota guard only works if every Tier 2 region write, archive staging write, and Git staging write uses the same quota index, and the external-usage scanner reports all existing staging files. No live roots are configured, no scheduled reporter or shared writer is connected, and no OS-enforced Tier 2 quota has been verified, so this code does not yet enforce the USA cap in production.
 
-On 2026-12-13, the tagged Luna integration test used a unique temporary directory and completed a synthetic region-bundle upload, readback verification, usage scan, fetch, hash check, and verified deletion. The roughly 37 KB fixture took about 168 seconds end to end from Oracle; this is a serious cold-transfer latency warning, not production throughput evidence. Cleanup left no integration-test directory. No production world data was used, and no Fiesta-specific OS quota or remote crash durability has been verified.
+On 2026-12-13, the tagged Luna integration test used a unique temporary directory and completed a synthetic region-bundle upload, readback verification, usage scan, fetch, hash check, and verified deletion. The first run took about 168 seconds; a later run of an earlier code iteration took about 134 seconds. Both used a roughly 37 KB fixture and show that round trips are far too slow to justify production cold loads. The current SFTP metadata-read changes have passed local tests but have not been measured against Luna. Cleanup left no integration-test directory in those runs. No production world data was used, and no Fiesta-specific OS quota or remote crash durability has been verified.
 
 ## Transfer ordering
 
