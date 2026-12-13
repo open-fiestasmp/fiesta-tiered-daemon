@@ -8,8 +8,11 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
+
+const usageRecheckWorkers = 8
 
 // Usage contains logical file sizes; FreeBytes is filesystem free space.
 type Usage struct {
@@ -51,17 +54,8 @@ func (s *Store) MeasureAccountUsage(ctx context.Context, accountRoot string) (Us
 	if err := scanAccount(ctx, remote, accountRoot, s.root, &usage, &observations); err != nil {
 		return Usage{}, err
 	}
-	for _, observed := range observations {
-		if err := ctx.Err(); err != nil {
-			return Usage{}, err
-		}
-		current, err := remote.Lstat(observed.path)
-		if err != nil {
-			return Usage{}, err
-		}
-		if !sameUsageFile(observed.info, current) {
-			return Usage{}, fmt.Errorf("usage entry changed before measurement completed: %q", observed.path)
-		}
+	if err := recheckUsageFiles(ctx, remote, observations); err != nil {
+		return Usage{}, err
 	}
 	usage.FreeBytes, err = remote.FreeBytes(accountRoot)
 	if err != nil {
@@ -69,6 +63,57 @@ func (s *Store) MeasureAccountUsage(ctx context.Context, accountRoot string) (Us
 	}
 	usage.MeasuredAt = time.Now().UTC()
 	return usage, nil
+}
+
+func recheckUsageFiles(ctx context.Context, remote remoteFS, observations []usageObservation) error {
+	if len(observations) == 0 {
+		return ctx.Err()
+	}
+	workerCount := min(usageRecheckWorkers, len(observations))
+	jobs := make(chan usageObservation)
+	stopped := make(chan struct{})
+	var workers sync.WaitGroup
+	var firstErr error
+	var errOnce sync.Once
+	for range workerCount {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for observed := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				current, err := remote.Lstat(observed.path)
+				if err == nil && !sameUsageFile(observed.info, current) {
+					err = fmt.Errorf("usage entry changed before measurement completed: %q", observed.path)
+				}
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						close(stopped)
+					})
+					return
+				}
+			}
+		}()
+	}
+
+send:
+	for _, observed := range observations {
+		select {
+		case jobs <- observed:
+		case <-stopped:
+			break send
+		case <-ctx.Done():
+			break send
+		}
+	}
+	close(jobs)
+	workers.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func scanAccount(ctx context.Context, remote remoteFS, current, tierRoot string, usage *Usage, observations *[]usageObservation) error {

@@ -2,9 +2,12 @@ package sftpstore
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func usageFixture(t *testing.T) (*Store, *localRemote, string) {
@@ -139,5 +142,42 @@ func TestMeasureAccountUsageRechecksEarlierEntries(t *testing.T) {
 	store.open = func(context.Context) (remoteFS, error) { return remote, nil }
 	if _, err := store.MeasureAccountUsage(context.Background(), accountRoot); err == nil {
 		t.Fatal("accepted a file changed after its directory was scanned")
+	}
+}
+
+type concurrentUsageRemote struct {
+	*localRemote
+	active atomic.Int32
+	peak   atomic.Int32
+}
+
+func (r *concurrentUsageRemote) Lstat(name string) (os.FileInfo, error) {
+	info, err := r.localRemote.Lstat(name)
+	if err != nil || !info.Mode().IsRegular() {
+		return info, err
+	}
+	active := r.active.Add(1)
+	defer r.active.Add(-1)
+	for peak := r.peak.Load(); active > peak; peak = r.peak.Load() {
+		if r.peak.CompareAndSwap(peak, active) {
+			break
+		}
+	}
+	time.Sleep(10 * time.Millisecond)
+	return info, nil
+}
+
+func TestMeasureAccountUsageBoundsConcurrentFileRechecks(t *testing.T) {
+	store, base, accountRoot := usageFixture(t)
+	for i := range 32 {
+		writeRemoteFixture(t, base, fmt.Sprintf("/home/fiesta/backups/file-%02d", i), []byte("backup"))
+	}
+	remote := &concurrentUsageRemote{localRemote: base}
+	store.open = func(context.Context) (remoteFS, error) { return remote, nil }
+	if _, err := store.MeasureAccountUsage(context.Background(), accountRoot); err != nil {
+		t.Fatal(err)
+	}
+	if got := remote.peak.Load(); got < 2 || got > usageRecheckWorkers {
+		t.Fatalf("peak concurrent file checks = %d, want between 2 and %d", got, usageRecheckWorkers)
 	}
 }
