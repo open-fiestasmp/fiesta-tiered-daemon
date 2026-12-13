@@ -276,15 +276,6 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 		if err != nil {
 			return objectstore.Prepared{}, err
 		}
-		opened, err := remoteFile.Stat()
-		if err != nil {
-			_ = remoteFile.Close()
-			return objectstore.Prepared{}, err
-		}
-		if !opened.Mode().IsRegular() || opened.Size() != file.RawBytes || !sameUsageFile(info, opened) {
-			_ = remoteFile.Close()
-			return objectstore.Prepared{}, errors.New("opened Tier 2 member changed type or size")
-		}
 		if err := downloadFile(ctx, remoteFile, pathJoinLocal(componentDir, file.Filename), file); err != nil {
 			_ = remoteFile.Close()
 			return objectstore.Prepared{}, err
@@ -297,7 +288,7 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 		if err := remoteFile.Close(); err != nil {
 			return objectstore.Prepared{}, err
 		}
-		if !sameUsageFile(opened, after) {
+		if !sameUsageFile(info, after) {
 			return objectstore.Prepared{}, errors.New("Tier 2 member changed during fetch")
 		}
 	}

@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-13 18:40 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-13 23:00 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -35,4 +35,4 @@ Do not enable production eviction or offload until a full baseline backup succee
 
 ## Checks
 
-The latest tagged Luna round trip used synthetic data and took 124.6 seconds; it included the SFTP metadata-read and session-close changes. On 2026-12-13 at about 06:02 IST, `GOMAXPROCS=2 go test -race -count=1 ./...` and `GOMAXPROCS=2 go vet ./...` passed. Later targeted tests for `internal/sftpstore` (including the race detector) and `internal/sftptransport` passed, and both PR checks passed after the latest push. These checks do not prove an OS-enforced quota, remote crash durability, stock Paper compatibility, or acceptable production cold-load latency. No production world data has been transferred or evicted, and production eviction remains disabled.
+The latest tagged Luna round trip used synthetic data and took 124.6 seconds; it included the earlier metadata-read and session-close changes, but not the new per-member metadata optimization below. On 2026-12-13 at about 06:02 IST, `GOMAXPROCS=2 go test -race -count=1 ./...` and `GOMAXPROCS=2 go vet ./...` passed. Later targeted tests for `internal/sftpstore` (including the race detector) and `internal/sftptransport` passed, and both PR checks passed after the latest push. On 2026-12-13 at 23:00 IST, the updated `internal/sftpstore` passed `GOMAXPROCS=1 go test -p 1 -race -count=1`; `GOMAXPROCS=1 go vet ./...` and `git diff --check` also passed. A new counting test confirms Verify and Fetch use no per-member Lstat and exactly one final handle Stat per member. The Luna integration test has not been rerun after this change, so 124.6 seconds remains the latest measured round-trip time and no speedup is yet verified. These checks do not prove an OS-enforced quota, remote crash durability, stock Paper compatibility, or acceptable production cold-load latency. No production world data has been transferred or evicted, and production eviction remains disabled.

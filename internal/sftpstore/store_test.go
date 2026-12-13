@@ -31,6 +31,17 @@ type countingRemoteFile struct {
 	remote *countingRemote
 }
 
+type memberStatCountingRemote struct {
+	*localRemote
+	memberLstats atomic.Int32
+	memberStats  atomic.Int32
+}
+
+type memberStatCountingFile struct {
+	remoteFile
+	stats *atomic.Int32
+}
+
 type concurrentRemote struct {
 	*localRemote
 	active atomic.Int32
@@ -104,6 +115,30 @@ func (f *countingRemoteFile) Read(data []byte) (int, error) {
 	n, err := f.remoteFile.Read(data)
 	f.remote.readBytes += int64(n)
 	return n, err
+}
+
+func (r *memberStatCountingRemote) Lstat(name string) (os.FileInfo, error) {
+	if isBundleMember(name) {
+		r.memberLstats.Add(1)
+	}
+	return r.localRemote.Lstat(name)
+}
+
+func (r *memberStatCountingRemote) Open(name string) (remoteFile, error) {
+	file, err := r.localRemote.Open(name)
+	if err != nil || !isBundleMember(name) {
+		return file, err
+	}
+	return &memberStatCountingFile{remoteFile: file, stats: &r.memberStats}, nil
+}
+
+func (f *memberStatCountingFile) Stat() (os.FileInfo, error) {
+	f.stats.Add(1)
+	return f.remoteFile.Stat()
+}
+
+func isBundleMember(name string) bool {
+	return strings.HasSuffix(name, ".mca") || strings.HasSuffix(name, ".mcc")
 }
 
 func (r *localRemote) local(name string) string {
@@ -222,6 +257,46 @@ func TestPutVerifyFetchAndRemoveBundle(t *testing.T) {
 	}
 	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("verify after removal = %v", err)
+	}
+}
+
+func TestVerifyAndFetchUseListedMemberMetadataAndOneFinalStat(t *testing.T) {
+	source, key, want := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &memberStatCountingRemote{localRemote: &localRemote{root: remoteRoot}}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.memberLstats.Store(0)
+	remote.memberStats.Store(0)
+	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); err != nil {
+		t.Fatal(err)
+	}
+	if got := remote.memberLstats.Load(); got != 0 {
+		t.Fatalf("verify performed %d per-member Lstat calls, want 0", got)
+	}
+	if got := remote.memberStats.Load(); got != int32(len(want)) {
+		t.Fatalf("verify performed %d per-member Stat calls, want %d", got, len(want))
+	}
+
+	remote.memberLstats.Store(0)
+	remote.memberStats.Store(0)
+	prepared, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = prepared.Cleanup() })
+	if got := remote.memberLstats.Load(); got != 0 {
+		t.Fatalf("fetch performed %d per-member Lstat calls, want 0", got)
+	}
+	if got := remote.memberStats.Load(); got != int32(len(want)) {
+		t.Fatalf("fetch performed %d per-member Stat calls, want %d", got, len(want))
 	}
 }
 

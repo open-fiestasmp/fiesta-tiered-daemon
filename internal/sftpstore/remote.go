@@ -327,42 +327,35 @@ func readRemoteManifest(ctx context.Context, remote remoteFS, root string, key i
 }
 
 func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
-	manifest, err := readRemoteManifest(ctx, remote, root, key)
+	layout, err := readRemoteLayout(ctx, remote, root, key)
 	if err != nil {
 		return objectstore.Manifest{}, err
 	}
+	manifest := layout.manifest
 	for _, expected := range manifest.Files {
 		if err := ctx.Err(); err != nil {
 			return objectstore.Manifest{}, err
 		}
-		filename := path.Join(root, expected.Component, expected.Filename)
-		if err := verifyRemoteFile(ctx, remote, filename, expected); err != nil {
+		member := path.Join(expected.Component, expected.Filename)
+		info, ok := layout.members[member]
+		if !ok {
+			return objectstore.Manifest{}, fmt.Errorf("verify %s/%s: member is missing from the remote layout", expected.Component, expected.Filename)
+		}
+		filename := path.Join(root, member)
+		if err := verifyRemoteFile(ctx, remote, filename, expected, info); err != nil {
 			return objectstore.Manifest{}, fmt.Errorf("verify %s/%s: %w", expected.Component, expected.Filename, err)
 		}
 	}
 	return manifest, nil
 }
 
-func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, expected objectstore.File) error {
-	info, err := remote.Lstat(filename)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() != expected.RawBytes {
+func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, expected objectstore.File, listed os.FileInfo) error {
+	if listed == nil || !listed.Mode().IsRegular() || listed.Mode()&os.ModeSymlink != 0 || listed.Size() != expected.RawBytes {
 		return errors.New("Tier 2 member is not the expected regular file")
 	}
 	file, err := remote.Open(filename)
 	if err != nil {
 		return err
-	}
-	opened, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return err
-	}
-	if !opened.Mode().IsRegular() || opened.Size() != expected.RawBytes {
-		_ = file.Close()
-		return errors.New("opened Tier 2 member changed type or size")
 	}
 	copyErr := copyAndHash(ctx, io.Discard, file, expected.RawBytes, expected.SHA256)
 	after, statErr := file.Stat()
@@ -376,7 +369,7 @@ func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, exp
 	if closeErr != nil {
 		return closeErr
 	}
-	if opened.Size() != after.Size() || !opened.ModTime().Equal(after.ModTime()) {
+	if !sameUsageFile(listed, after) {
 		return errors.New("Tier 2 member changed during verification")
 	}
 	return nil
