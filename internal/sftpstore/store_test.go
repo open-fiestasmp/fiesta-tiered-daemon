@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,64 @@ type countingRemote struct {
 type countingRemoteFile struct {
 	remoteFile
 	remote *countingRemote
+}
+
+type concurrentRemote struct {
+	*localRemote
+	active atomic.Int32
+	max    atomic.Int32
+}
+
+type concurrentRemoteFile struct {
+	remoteFile
+	remote *concurrentRemote
+	closed atomic.Bool
+}
+
+type failUploadRemote struct{ *localRemote }
+
+type failWriteRemoteFile struct{ remoteFile }
+
+func (r *concurrentRemote) Create(name string) (remoteFile, error) {
+	file, err := r.localRemote.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	active := r.active.Add(1)
+	for max := r.max.Load(); active > max; max = r.max.Load() {
+		if r.max.CompareAndSwap(max, active) {
+			break
+		}
+	}
+	return &concurrentRemoteFile{remoteFile: file, remote: r}, nil
+}
+
+func (f *concurrentRemoteFile) Write(data []byte) (int, error) {
+	time.Sleep(20 * time.Millisecond)
+	return f.remoteFile.Write(data)
+}
+
+func (f *concurrentRemoteFile) Close() error {
+	err := f.remoteFile.Close()
+	if f.closed.CompareAndSwap(false, true) {
+		f.remote.active.Add(-1)
+	}
+	return err
+}
+
+func (r *failUploadRemote) Create(name string) (remoteFile, error) {
+	file, err := r.localRemote.Create(name)
+	if err != nil {
+		return nil, err
+	}
+	if strings.HasSuffix(name, ".mca") {
+		return &failWriteRemoteFile{remoteFile: file}, nil
+	}
+	return file, nil
+}
+
+func (f *failWriteRemoteFile) Write([]byte) (int, error) {
+	return 0, errors.New("injected upload failure")
 }
 
 func (r *countingRemote) Open(name string) (remoteFile, error) {
@@ -163,6 +222,42 @@ func TestPutVerifyFetchAndRemoveBundle(t *testing.T) {
 	}
 	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("verify after removal = %v", err)
+	}
+}
+
+func TestPutUploadsMembersConcurrently(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &concurrentRemote{localRemote: &localRemote{root: remoteRoot}}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	if _, err := store.Put(context.Background(), source, key); err != nil {
+		t.Fatal(err)
+	}
+	if got := remote.max.Load(); got < 2 {
+		t.Fatalf("maximum concurrent remote files = %d, want at least 2", got)
+	}
+}
+
+func TestPutCleansStageAfterConcurrentUploadFailure(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &failUploadRemote{localRemote: &localRemote{root: remoteRoot}}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	if _, err := store.Put(context.Background(), source, key); err == nil {
+		t.Fatal("Put succeeded after an injected upload failure")
+	}
+	entries, err := os.ReadDir(filepath.Join(remoteRoot, "tier2", ".staging"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("failed Put left staged uploads: %#v", entries)
 	}
 }
 

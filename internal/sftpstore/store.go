@@ -152,17 +152,8 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 			_ = remote.RemoveAll(stage)
 		}
 	}()
-	for _, file := range manifest.Files {
-		if err := ctx.Err(); err != nil {
-			return objectstore.Manifest{}, err
-		}
-		componentDir := path.Join(stage, file.Component)
-		if err := ensureRemoteDirs(remote, componentDir); err != nil {
-			return objectstore.Manifest{}, err
-		}
-		if err := uploadFile(ctx, remote, pathJoinLocal(dimensionRoot, file.Component, file.Filename), path.Join(componentDir, file.Filename), file); err != nil {
-			return objectstore.Manifest{}, fmt.Errorf("upload %s/%s: %w", file.Component, file.Filename, err)
-		}
+	if err := uploadFiles(ctx, remote, dimensionRoot, stage, manifest.Files); err != nil {
+		return objectstore.Manifest{}, err
 	}
 	if err := writeRemoteManifest(remote, path.Join(stage, "manifest.json"), manifest); err != nil {
 		return objectstore.Manifest{}, err

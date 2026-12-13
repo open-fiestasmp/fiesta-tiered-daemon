@@ -10,12 +10,81 @@ import (
 	"io"
 	"os"
 	"path"
+	"sort"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 )
+
+const maxConcurrentUploads = 3
+
+// The SFTP client supports concurrent operations; each worker owns a distinct member file.
+func uploadFiles(ctx context.Context, remote remoteFS, sourceRoot, stage string, files []objectstore.File) error {
+	components := make(map[string]struct{})
+	for _, file := range files {
+		components[file.Component] = struct{}{}
+	}
+	componentNames := make([]string, 0, len(components))
+	for component := range components {
+		componentNames = append(componentNames, component)
+	}
+	sort.Strings(componentNames)
+	for _, component := range componentNames {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := ensureRemoteDirs(remote, path.Join(stage, component)); err != nil {
+			return err
+		}
+	}
+
+	uploadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan objectstore.File)
+	var workers sync.WaitGroup
+	var firstErr error
+	var setErr sync.Once
+	workerCount := min(maxConcurrentUploads, len(files))
+	workers.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer workers.Done()
+			for file := range jobs {
+				if uploadCtx.Err() != nil {
+					return
+				}
+				destination := path.Join(stage, file.Component, file.Filename)
+				err := uploadFile(uploadCtx, remote,
+					pathJoinLocal(sourceRoot, file.Component, file.Filename), destination, file)
+				if err != nil {
+					setErr.Do(func() {
+						firstErr = fmt.Errorf("upload %s/%s: %w", file.Component, file.Filename, err)
+						cancel()
+					})
+					return
+				}
+			}
+		}()
+	}
+
+dispatch:
+	for _, file := range files {
+		select {
+		case <-uploadCtx.Done():
+			break dispatch
+		case jobs <- file:
+		}
+	}
+	close(jobs)
+	workers.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
 
 func ensureRemoteDirs(remote remoteFS, target string) error {
 	if !path.IsAbs(target) || path.Clean(target) != target {
