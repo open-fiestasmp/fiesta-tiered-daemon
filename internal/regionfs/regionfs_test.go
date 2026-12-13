@@ -452,6 +452,53 @@ func TestRemoteOnlyTerrainUnlinkKeepsRestoredSidecarsAndClearsRegionMarkers(t *t
 	}
 }
 
+func TestConcurrentRemoteOnlyUnlinksRestoreRegionOnce(t *testing.T) {
+	backing := t.TempDir()
+	content := map[string][]byte{
+		"r.0.0.mca": make([]byte, 8192),
+		"c.0.0.mcc": []byte("external chunk data"),
+	}
+	files := make(map[string]FileMeta, len(content))
+	for name, bytes := range content {
+		files[name] = FileMeta{Name: name, Region: "overworld/0/0", Size: uint64(len(bytes)), Mode: 0644}
+	}
+	catalog := &fakeCatalog{backing: backing, files: files, content: content}
+	root, err := NewRoot(backing, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.NewNodeFS(root, &fs.Options{})
+
+	start := make(chan struct{})
+	results := make(chan syscall.Errno, len(content))
+	for _, name := range []string{"r.0.0.mca", "c.0.0.mcc"} {
+		go func(name string) {
+			<-start
+			results <- root.Unlink(context.Background(), name)
+		}(name)
+	}
+	close(start)
+	for range content {
+		if errno := <-results; errno != 0 {
+			t.Fatalf("concurrent unlink failed: %v", errno)
+		}
+	}
+
+	if catalog.restores != 1 {
+		t.Fatalf("restore count = %d, want one region restore", catalog.restores)
+	}
+	for name := range content {
+		if _, err := os.Lstat(filepath.Join(backing, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("requested file %s remains after unlink: %v", name, err)
+		}
+	}
+	catalog.mu.Lock()
+	defer catalog.mu.Unlock()
+	if len(catalog.files) != 0 {
+		t.Fatalf("remote markers remain after concurrent unlink: %#v", catalog.files)
+	}
+}
+
 func TestUnlinkPreservesRemoteOnlyFileWhenRestoreFails(t *testing.T) {
 	root, catalog, _ := fixture(t)
 	catalog.fail = errors.New("remote unavailable")
