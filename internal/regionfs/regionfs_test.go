@@ -23,6 +23,8 @@ type fakeCatalog struct {
 	lookupErr error
 	listErr   error
 	readyErr  error
+	partial   string
+	attempts  int
 	restores  int
 }
 
@@ -58,7 +60,13 @@ func (f *fakeCatalog) List(_ context.Context) ([]FileMeta, error) {
 func (f *fakeCatalog) Restore(_ context.Context, region string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.attempts++
 	if f.fail != nil {
+		if f.partial != "" {
+			if err := os.WriteFile(filepath.Join(f.backing, f.partial), f.content[f.partial], 0600); err != nil {
+				return err
+			}
+		}
 		return f.fail
 	}
 	f.restores++
@@ -449,6 +457,125 @@ func TestRemoteOnlyTerrainUnlinkKeepsRestoredSidecarsAndClearsRegionMarkers(t *t
 	defer catalog.mu.Unlock()
 	if len(catalog.files) != 0 {
 		t.Fatalf("remote region markers remain after restore: %#v", catalog.files)
+	}
+}
+
+func TestConcurrentRemoteOnlyUnlinksRestoreRegionOnce(t *testing.T) {
+	backing := t.TempDir()
+	content := map[string][]byte{
+		"r.0.0.mca": make([]byte, 8192),
+		"c.0.0.mcc": []byte("external chunk data"),
+	}
+	files := make(map[string]FileMeta, len(content))
+	for name, bytes := range content {
+		files[name] = FileMeta{Name: name, Region: "overworld/0/0", Size: uint64(len(bytes)), Mode: 0644}
+	}
+	catalog := &fakeCatalog{backing: backing, files: files, content: content}
+	root, err := NewRoot(backing, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.NewNodeFS(root, &fs.Options{})
+
+	start := make(chan struct{})
+	results := make(chan syscall.Errno, len(content))
+	for _, name := range []string{"r.0.0.mca", "c.0.0.mcc"} {
+		go func(name string) {
+			<-start
+			results <- root.Unlink(context.Background(), name)
+		}(name)
+	}
+	close(start)
+	for range content {
+		if errno := <-results; errno != 0 {
+			t.Fatalf("concurrent unlink failed: %v", errno)
+		}
+	}
+
+	if catalog.restores != 1 {
+		t.Fatalf("restore count = %d, want one region restore", catalog.restores)
+	}
+	for name := range content {
+		if _, err := os.Lstat(filepath.Join(backing, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("requested file %s remains after unlink: %v", name, err)
+		}
+	}
+	catalog.mu.Lock()
+	defer catalog.mu.Unlock()
+	if len(catalog.files) != 0 {
+		t.Fatalf("remote markers remain after concurrent unlink: %#v", catalog.files)
+	}
+}
+
+func TestConcurrentRemoteOnlyUnlinksKeepMarkersWhenPartialRestoreFails(t *testing.T) {
+	backing := t.TempDir()
+	content := map[string][]byte{
+		"r.0.0.mca": make([]byte, 8192),
+		"c.0.0.mcc": []byte("external chunk data"),
+	}
+	files := make(map[string]FileMeta, len(content))
+	for name, bytes := range content {
+		files[name] = FileMeta{Name: name, Region: "overworld/0/0", Size: uint64(len(bytes)), Mode: 0644}
+	}
+	catalog := &fakeCatalog{
+		backing: backing,
+		files:   files,
+		content: content,
+		fail:    errors.New("remote interrupted during restore"),
+		partial: "r.0.0.mca",
+	}
+	root, err := NewRoot(backing, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.NewNodeFS(root, &fs.Options{})
+
+	start := make(chan struct{})
+	results := make(chan syscall.Errno, len(content))
+	for _, name := range []string{"r.0.0.mca", "c.0.0.mcc"} {
+		go func(name string) {
+			<-start
+			results <- root.Unlink(context.Background(), name)
+		}(name)
+	}
+	close(start)
+	for range content {
+		if errno := <-results; errno != syscall.EIO {
+			t.Fatalf("concurrent unlink errno = %v, want EIO", errno)
+		}
+	}
+
+	if !root.isBlocked("r.0.0.mca") || !root.isBlocked("c.0.0.mcc") {
+		t.Fatal("region was not kept blocked after partial restore failure")
+	}
+	partial, err := os.ReadFile(filepath.Join(backing, "r.0.0.mca"))
+	if err != nil || string(partial) != string(content["r.0.0.mca"]) {
+		t.Fatalf("partial restore file was removed or changed: err=%v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(backing, "c.0.0.mcc")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed restore created or deleted the sidecar: %v", err)
+	}
+
+	var out fuse.EntryOut
+	if _, errno := root.Lookup(context.Background(), "r.0.0.mca", &out); errno != 0 {
+		t.Fatalf("lookup should keep the remote entry visible: %v", errno)
+	}
+	if out.Attr.Size != uint64(len(content["r.0.0.mca"])) {
+		t.Fatalf("lookup exposed partial local size %d", out.Attr.Size)
+	}
+	node := lookupFile(t, root, "r.0.0.mca")
+	if _, _, errno := node.Open(context.Background(), syscall.O_RDONLY); errno != syscall.EIO {
+		t.Fatalf("open exposed partial local data after failed restore: %v", errno)
+	}
+
+	catalog.mu.Lock()
+	defer catalog.mu.Unlock()
+	if len(catalog.files) != len(content) {
+		t.Fatalf("remote markers changed after failed concurrent unlinks: %#v", catalog.files)
+	}
+	wantAttempts := len(content) + 1 // The final Open also retries the blocked restore.
+	if catalog.attempts != wantAttempts {
+		t.Fatalf("restore attempts = %d, want %d", catalog.attempts, wantAttempts)
 	}
 }
 

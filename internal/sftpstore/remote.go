@@ -10,12 +10,81 @@ import (
 	"io"
 	"os"
 	"path"
+	"sort"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 )
+
+const maxConcurrentUploads = 3
+
+// The SFTP client supports concurrent operations; each worker owns a distinct member file.
+func uploadFiles(ctx context.Context, remote remoteFS, sourceRoot, stage string, files []objectstore.File) error {
+	components := make(map[string]struct{})
+	for _, file := range files {
+		components[file.Component] = struct{}{}
+	}
+	componentNames := make([]string, 0, len(components))
+	for component := range components {
+		componentNames = append(componentNames, component)
+	}
+	sort.Strings(componentNames)
+	for _, component := range componentNames {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := ensureRemoteDirs(remote, path.Join(stage, component)); err != nil {
+			return err
+		}
+	}
+
+	uploadCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan objectstore.File)
+	var workers sync.WaitGroup
+	var firstErr error
+	var setErr sync.Once
+	workerCount := min(maxConcurrentUploads, len(files))
+	workers.Add(workerCount)
+	for range workerCount {
+		go func() {
+			defer workers.Done()
+			for file := range jobs {
+				if uploadCtx.Err() != nil {
+					return
+				}
+				destination := path.Join(stage, file.Component, file.Filename)
+				err := uploadFile(uploadCtx, remote,
+					pathJoinLocal(sourceRoot, file.Component, file.Filename), destination, file)
+				if err != nil {
+					setErr.Do(func() {
+						firstErr = fmt.Errorf("upload %s/%s: %w", file.Component, file.Filename, err)
+						cancel()
+					})
+					return
+				}
+			}
+		}()
+	}
+
+dispatch:
+	for _, file := range files {
+		select {
+		case <-uploadCtx.Done():
+			break dispatch
+		case jobs <- file:
+		}
+	}
+	close(jobs)
+	workers.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
 
 func ensureRemoteDirs(remote remoteFS, target string) error {
 	if !path.IsAbs(target) || path.Clean(target) != target {
@@ -139,55 +208,60 @@ func writeRemoteManifest(remote remoteFS, destination string, manifest objectsto
 	return closeErr
 }
 
-func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
+type remoteLayout struct {
+	manifest objectstore.Manifest
+	members  map[string]os.FileInfo
+}
+
+func readRemoteLayout(ctx context.Context, remote remoteFS, root string, key index.Key) (remoteLayout, error) {
 	info, err := remote.Lstat(root)
 	if err != nil {
-		return objectstore.Manifest{}, err
+		return remoteLayout{}, err
 	}
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return objectstore.Manifest{}, errors.New("Tier 2 region object is not a real directory")
+		return remoteLayout{}, errors.New("Tier 2 region object is not a real directory")
 	}
 	manifestInfo, err := remote.Lstat(path.Join(root, "manifest.json"))
 	if err != nil {
-		return objectstore.Manifest{}, err
+		return remoteLayout{}, err
 	}
 	if !manifestInfo.Mode().IsRegular() || manifestInfo.Mode()&os.ModeSymlink != 0 || manifestInfo.Size() <= 0 || manifestInfo.Size() > 4<<20 {
-		return objectstore.Manifest{}, errors.New("Tier 2 manifest is not a bounded regular file")
+		return remoteLayout{}, errors.New("Tier 2 manifest is not a bounded regular file")
 	}
 	manifestFile, err := remote.Open(path.Join(root, "manifest.json"))
 	if err != nil {
-		return objectstore.Manifest{}, err
+		return remoteLayout{}, err
 	}
 	data, readErr := io.ReadAll(io.LimitReader(manifestFile, (4<<20)+1))
 	closeErr := manifestFile.Close()
 	if readErr != nil {
-		return objectstore.Manifest{}, readErr
+		return remoteLayout{}, readErr
 	}
 	if closeErr != nil {
-		return objectstore.Manifest{}, closeErr
+		return remoteLayout{}, closeErr
 	}
 	if len(data) == 0 || len(data) > 4<<20 {
-		return objectstore.Manifest{}, errors.New("Tier 2 manifest exceeds its size limit")
+		return remoteLayout{}, errors.New("Tier 2 manifest exceeds its size limit")
 	}
 	decoder := json.NewDecoder(strings.NewReader(string(data)))
 	decoder.DisallowUnknownFields()
 	var manifest objectstore.Manifest
 	if err := decoder.Decode(&manifest); err != nil {
-		return objectstore.Manifest{}, err
+		return remoteLayout{}, err
 	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
 		if err == nil {
-			return objectstore.Manifest{}, errors.New("Tier 2 manifest has trailing JSON")
+			return remoteLayout{}, errors.New("Tier 2 manifest has trailing JSON")
 		}
-		return objectstore.Manifest{}, err
+		return remoteLayout{}, err
 	}
 	if err := validateManifest(manifest, key); err != nil {
-		return objectstore.Manifest{}, err
+		return remoteLayout{}, err
 	}
 	entries, err := remote.ReadDir(root)
 	if err != nil {
-		return objectstore.Manifest{}, err
+		return remoteLayout{}, err
 	}
 	expectedComponents := make(map[string]map[string]bool)
 	for _, file := range manifest.Files {
@@ -197,74 +271,91 @@ func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.K
 		expectedComponents[file.Component][file.Filename] = true
 	}
 	if len(entries) != len(expectedComponents)+1 {
-		return objectstore.Manifest{}, errors.New("Tier 2 object has unexpected top-level entries")
+		return remoteLayout{}, errors.New("Tier 2 object has unexpected top-level entries")
 	}
 	seenManifest := false
+	remoteMembers := make(map[string]os.FileInfo, len(manifest.Files))
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return remoteLayout{}, err
+		}
 		if entry.Name() == "manifest.json" {
 			if !entry.Mode().IsRegular() || entry.Mode()&os.ModeSymlink != 0 {
-				return objectstore.Manifest{}, errors.New("Tier 2 manifest is not a regular file")
+				return remoteLayout{}, errors.New("Tier 2 manifest is not a regular file")
 			}
 			seenManifest = true
 			continue
 		}
 		members, ok := expectedComponents[entry.Name()]
 		if !ok || !entry.IsDir() || entry.Mode()&os.ModeSymlink != 0 {
-			return objectstore.Manifest{}, errors.New("Tier 2 object has an unexpected component directory")
+			return remoteLayout{}, errors.New("Tier 2 object has an unexpected component directory")
 		}
 		componentPath := path.Join(root, entry.Name())
 		children, err := remote.ReadDir(componentPath)
 		if err != nil {
-			return objectstore.Manifest{}, err
+			return remoteLayout{}, err
 		}
 		if len(children) != len(members) {
-			return objectstore.Manifest{}, errors.New("Tier 2 component has unexpected members")
+			return remoteLayout{}, errors.New("Tier 2 component has unexpected members")
 		}
 		for _, child := range children {
-			if !members[child.Name()] || !child.Mode().IsRegular() || child.Mode()&os.ModeSymlink != 0 {
-				return objectstore.Manifest{}, errors.New("Tier 2 component contains an unexpected file")
+			if err := ctx.Err(); err != nil {
+				return remoteLayout{}, err
 			}
+			if !members[child.Name()] || !child.Mode().IsRegular() || child.Mode()&os.ModeSymlink != 0 {
+				return remoteLayout{}, errors.New("Tier 2 component contains an unexpected file")
+			}
+			remoteMembers[path.Join(entry.Name(), child.Name())] = child
 			delete(members, child.Name())
 		}
 		if len(members) != 0 {
-			return objectstore.Manifest{}, errors.New("Tier 2 component is missing a manifest member")
+			return remoteLayout{}, errors.New("Tier 2 component is missing a manifest member")
 		}
 	}
 	if !seenManifest {
-		return objectstore.Manifest{}, errors.New("Tier 2 object manifest is missing")
+		return remoteLayout{}, errors.New("Tier 2 object manifest is missing")
 	}
+	return remoteLayout{manifest: manifest, members: remoteMembers}, nil
+}
+
+func readRemoteManifest(ctx context.Context, remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
+	layout, err := readRemoteLayout(ctx, remote, root, key)
+	if err != nil {
+		return objectstore.Manifest{}, err
+	}
+	return layout.manifest, nil
+}
+
+func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
+	layout, err := readRemoteLayout(ctx, remote, root, key)
+	if err != nil {
+		return objectstore.Manifest{}, err
+	}
+	manifest := layout.manifest
 	for _, expected := range manifest.Files {
 		if err := ctx.Err(); err != nil {
 			return objectstore.Manifest{}, err
 		}
-		filename := path.Join(root, expected.Component, expected.Filename)
-		if err := verifyRemoteFile(ctx, remote, filename, expected); err != nil {
+		member := path.Join(expected.Component, expected.Filename)
+		info, ok := layout.members[member]
+		if !ok {
+			return objectstore.Manifest{}, fmt.Errorf("verify %s/%s: member is missing from the remote layout", expected.Component, expected.Filename)
+		}
+		filename := path.Join(root, member)
+		if err := verifyRemoteFile(ctx, remote, filename, expected, info); err != nil {
 			return objectstore.Manifest{}, fmt.Errorf("verify %s/%s: %w", expected.Component, expected.Filename, err)
 		}
 	}
 	return manifest, nil
 }
 
-func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, expected objectstore.File) error {
-	info, err := remote.Lstat(filename)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() != expected.RawBytes {
+func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, expected objectstore.File, listed os.FileInfo) error {
+	if listed == nil || !listed.Mode().IsRegular() || listed.Mode()&os.ModeSymlink != 0 || listed.Size() != expected.RawBytes {
 		return errors.New("Tier 2 member is not the expected regular file")
 	}
 	file, err := remote.Open(filename)
 	if err != nil {
 		return err
-	}
-	opened, err := file.Stat()
-	if err != nil {
-		_ = file.Close()
-		return err
-	}
-	if !opened.Mode().IsRegular() || opened.Size() != expected.RawBytes {
-		_ = file.Close()
-		return errors.New("opened Tier 2 member changed type or size")
 	}
 	copyErr := copyAndHash(ctx, io.Discard, file, expected.RawBytes, expected.SHA256)
 	after, statErr := file.Stat()
@@ -278,7 +369,7 @@ func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, exp
 	if closeErr != nil {
 		return closeErr
 	}
-	if opened.Size() != after.Size() || !opened.ModTime().Equal(after.ModTime()) {
+	if !sameUsageFile(listed, after) {
 		return errors.New("Tier 2 member changed during verification")
 	}
 	return nil

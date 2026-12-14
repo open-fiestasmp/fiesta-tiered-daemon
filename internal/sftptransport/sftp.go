@@ -44,11 +44,11 @@ func (s *Session) Close() error {
 		if s.closed != nil {
 			close(s.closed)
 		}
-		if s.SFTP != nil {
-			s.closeErr = s.SFTP.Close()
-		}
 		if s.SSH != nil {
-			if err := s.SSH.Close(); s.closeErr == nil {
+			s.closeErr = s.SSH.Close()
+		}
+		if s.SFTP != nil {
+			if err := s.SFTP.Close(); s.closeErr == nil {
 				s.closeErr = err
 			}
 		}

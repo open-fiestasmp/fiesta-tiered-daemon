@@ -8,8 +8,11 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
+
+const usageRecheckWorkers = 8
 
 // Usage contains logical file sizes; FreeBytes is filesystem free space.
 type Usage struct {
@@ -51,17 +54,8 @@ func (s *Store) MeasureAccountUsage(ctx context.Context, accountRoot string) (Us
 	if err := scanAccount(ctx, remote, accountRoot, s.root, &usage, &observations); err != nil {
 		return Usage{}, err
 	}
-	for _, observed := range observations {
-		if err := ctx.Err(); err != nil {
-			return Usage{}, err
-		}
-		current, err := remote.Lstat(observed.path)
-		if err != nil {
-			return Usage{}, err
-		}
-		if !sameUsageFile(observed.info, current) {
-			return Usage{}, fmt.Errorf("usage entry changed before measurement completed: %q", observed.path)
-		}
+	if err := recheckUsageFiles(ctx, remote, observations); err != nil {
+		return Usage{}, err
 	}
 	usage.FreeBytes, err = remote.FreeBytes(accountRoot)
 	if err != nil {
@@ -69,6 +63,57 @@ func (s *Store) MeasureAccountUsage(ctx context.Context, accountRoot string) (Us
 	}
 	usage.MeasuredAt = time.Now().UTC()
 	return usage, nil
+}
+
+func recheckUsageFiles(ctx context.Context, remote remoteFS, observations []usageObservation) error {
+	if len(observations) == 0 {
+		return ctx.Err()
+	}
+	workerCount := min(usageRecheckWorkers, len(observations))
+	jobs := make(chan usageObservation)
+	stopped := make(chan struct{})
+	var workers sync.WaitGroup
+	var firstErr error
+	var errOnce sync.Once
+	for range workerCount {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for observed := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				current, err := remote.Lstat(observed.path)
+				if err == nil && !sameUsageFile(observed.info, current) {
+					err = fmt.Errorf("usage entry changed before measurement completed: %q", observed.path)
+				}
+				if err != nil {
+					errOnce.Do(func() {
+						firstErr = err
+						close(stopped)
+					})
+					return
+				}
+			}
+		}()
+	}
+
+send:
+	for _, observed := range observations {
+		select {
+		case jobs <- observed:
+		case <-stopped:
+			break send
+		case <-ctx.Done():
+			break send
+		}
+	}
+	close(jobs)
+	workers.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 func scanAccount(ctx context.Context, remote remoteFS, current, tierRoot string, usage *Usage, observations *[]usageObservation) error {
@@ -82,7 +127,6 @@ func scanAccount(ctx context.Context, remote remoteFS, current, tierRoot string,
 	if !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("usage tree contains a non-directory path %q", current)
 	}
-	*observations = append(*observations, usageObservation{path: current, info: before})
 	entries, err := remote.ReadDir(current)
 	if err != nil {
 		return err
@@ -96,10 +140,7 @@ func scanAccount(ctx context.Context, remote remoteFS, current, tierRoot string,
 			return fmt.Errorf("usage tree has an unsafe entry under %q", current)
 		}
 		filename := path.Join(current, name)
-		info, err := remote.Lstat(filename)
-		if err != nil {
-			return err
-		}
+		info := entry
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("usage tree contains a symlink at %q", filename)
 		}
@@ -112,26 +153,7 @@ func scanAccount(ctx context.Context, remote remoteFS, current, tierRoot string,
 		if !info.Mode().IsRegular() || info.Size() < 0 {
 			return fmt.Errorf("usage tree contains a non-regular file at %q", filename)
 		}
-		file, err := remote.Open(filename)
-		if err != nil {
-			return err
-		}
-		opened, statErr := file.Stat()
-		closeErr := file.Close()
-		if statErr != nil {
-			return statErr
-		}
-		if closeErr != nil {
-			return closeErr
-		}
-		after, err := remote.Lstat(filename)
-		if err != nil {
-			return err
-		}
-		if !sameUsageFile(info, opened) || !sameUsageFile(opened, after) {
-			return fmt.Errorf("usage file changed during measurement: %q", filename)
-		}
-		*observations = append(*observations, usageObservation{path: filename, info: after})
+		*observations = append(*observations, usageObservation{path: filename, info: info})
 		if usage.Files == math.MaxInt64 {
 			return errors.New("usage file count overflows int64")
 		}
