@@ -49,6 +49,7 @@ func TestParseBtrfsSimpleQuotaFailsClosed(t *testing.T) {
 		limit  int64
 	}{
 		{name: "disabled", status: strings.Replace(validStatus, "Enabled: yes", "Enabled: no", 1), groups: validQgroups, id: 256, limit: 80_000_000_000},
+		{name: "wrong status path", status: strings.Replace(validStatus, "/srv/fiesta", "/srv/other", 1), groups: validQgroups, id: 256, limit: 80_000_000_000},
 		{name: "full qgroups", status: strings.Replace(validStatus, "Mode: squota", "Mode: qgroup (full accounting)", 1), groups: validQgroups, id: 256, limit: 80_000_000_000},
 		{name: "inconsistent", status: strings.Replace(validStatus, "Inconsistent: no", "Inconsistent: yes", 1), groups: validQgroups, id: 256, limit: 80_000_000_000},
 		{name: "overridden", status: strings.Replace(validStatus, "Override limits: no", "Override limits: yes", 1), groups: validQgroups, id: 256, limit: 80_000_000_000},

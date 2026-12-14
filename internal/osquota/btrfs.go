@@ -76,7 +76,7 @@ func ParseBtrfsSimpleQuota(statusOutput, qgroupOutput string, subvolume Subvolum
 	if subvolume.id == 0 || subvolume.path == "" || expectedLimit <= 0 || measuredAt.IsZero() {
 		return Proof{}, errors.New("Btrfs subvolume, positive quota limit, and measurement time are required")
 	}
-	status, err := parseStatus(statusOutput)
+	status, err := parseStatus(statusOutput, subvolume.path)
 	if err != nil {
 		return Proof{}, err
 	}
@@ -134,10 +134,23 @@ func ParseBtrfsSimpleQuota(statusOutput, qgroupOutput string, subvolume Subvolum
 	return proof, nil
 }
 
-func parseStatus(output string) (map[string]string, error) {
+func parseStatus(output, expectedPath string) (map[string]string, error) {
 	values := make(map[string]string)
+	header := "Quotas on " + expectedPath + ":"
+	headerFound := false
 	for _, line := range strings.Split(output, "\n") {
-		key, value, ok := strings.Cut(strings.TrimSpace(line), ":")
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if !headerFound {
+			if line != header {
+				return nil, errors.New("Btrfs quota status path does not match the Tier 2 subvolume")
+			}
+			headerFound = true
+			continue
+		}
+		key, value, ok := strings.Cut(line, ":")
 		if !ok {
 			continue
 		}
@@ -149,6 +162,9 @@ func parseStatus(output string) (map[string]string, error) {
 			return nil, errors.New("Btrfs quota status contains duplicate fields")
 		}
 		values[key] = value
+	}
+	if !headerFound {
+		return nil, errors.New("Btrfs quota status path is missing")
 	}
 	for _, key := range []string{"Enabled", "Mode", "Inconsistent", "Override limits"} {
 		if values[key] == "" {
