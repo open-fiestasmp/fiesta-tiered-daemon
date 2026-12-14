@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -49,15 +50,18 @@ type remoteFS interface {
 type openRemote func(context.Context) (remoteFS, error)
 
 const uploadHeadroomBytes uint64 = 1 << 20
+const fetchHeadroomBytes uint64 = 1 << 20
 
 type Store struct {
-	root         string
-	open         openRemote
-	minFreeBytes int64
-	freeBytes    func(string) (uint64, error)
-	putMu        sync.Mutex
-	mu           sync.Mutex
-	locks        map[index.Key]chan struct{}
+	root          string
+	open          openRemote
+	minFreeBytes  int64
+	freeBytes     func(string) (uint64, error)
+	putMu         sync.Mutex
+	fetchMu       sync.Mutex
+	fetchReserved map[uint64]uint64
+	mu            sync.Mutex
+	locks         map[index.Key]chan struct{}
 }
 
 func New(config sftptransport.Config) (*Store, error) {
@@ -76,7 +80,7 @@ func New(config sftptransport.Config) (*Store, error) {
 }
 
 func newStore(root string, open openRemote) *Store {
-	return &Store{root: root, open: open, locks: make(map[index.Key]chan struct{}), freeBytes: availableBytes}
+	return &Store{root: root, open: open, locks: make(map[index.Key]chan struct{}), fetchReserved: make(map[uint64]uint64), freeBytes: availableBytes}
 }
 
 func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (objectstore.Manifest, error) {
@@ -241,13 +245,22 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 	if err := ensureLocalDir(stagingRoot); err != nil {
 		return objectstore.Prepared{}, err
 	}
+	device, err := localFilesystem(stagingRoot)
+	if err != nil {
+		return objectstore.Prepared{}, fmt.Errorf("identify local recall filesystem: %w", err)
+	}
 	free, err := s.freeBytes(stagingRoot)
 	if err != nil {
 		return objectstore.Prepared{}, fmt.Errorf("check local recall space: %w", err)
 	}
-	if manifest.RawBytes > int64(^uint64(0)>>1)-s.minFreeBytes || free < uint64(manifest.RawBytes+s.minFreeBytes) {
-		return objectstore.Prepared{}, errors.New("local disk reserve blocks Tier 2 recall")
+	if s.minFreeBytes < 0 || manifest.RawBytes < 0 || uint64(manifest.RawBytes) > ^uint64(0)-fetchHeadroomBytes {
+		return objectstore.Prepared{}, errors.New("local recall space requirement is invalid")
 	}
+	releaseFetch, err := s.reserveFetchSpace(device, free, uint64(manifest.RawBytes)+fetchHeadroomBytes)
+	if err != nil {
+		return objectstore.Prepared{}, fmt.Errorf("reserve local recall space: %w", err)
+	}
+	defer releaseFetch()
 	stage, err := os.MkdirTemp(stagingRoot, ".fiesta-tier2-fetch-")
 	if err != nil {
 		return objectstore.Prepared{}, err
@@ -297,6 +310,46 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 	}
 	failed = false
 	return prepared, nil
+}
+
+func (s *Store) reserveFetchSpace(device uint64, free, bytes uint64) (func(), error) {
+	reserve := uint64(s.minFreeBytes)
+	if bytes > ^uint64(0)-reserve {
+		return nil, errors.New("local recall space requirement overflows")
+	}
+	needed := bytes + reserve
+
+	s.fetchMu.Lock()
+	reserved := s.fetchReserved[device]
+	if needed > ^uint64(0)-reserved || free < needed+reserved {
+		s.fetchMu.Unlock()
+		return nil, errors.New("local disk reserve blocks Tier 2 recall")
+	}
+	s.fetchReserved[device] = reserved + bytes
+	s.fetchMu.Unlock()
+
+	return func() {
+		s.fetchMu.Lock()
+		remaining := s.fetchReserved[device] - bytes
+		if remaining == 0 {
+			delete(s.fetchReserved, device)
+		} else {
+			s.fetchReserved[device] = remaining
+		}
+		s.fetchMu.Unlock()
+	}, nil
+}
+
+func localFilesystem(root string) (uint64, error) {
+	info, err := os.Stat(root)
+	if err != nil {
+		return 0, err
+	}
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, errors.New("local filesystem device is unavailable")
+	}
+	return uint64(stat.Dev), nil
 }
 
 func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected string) error {

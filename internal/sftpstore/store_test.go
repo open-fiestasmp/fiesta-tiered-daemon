@@ -14,6 +14,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 )
 
 type localRemote struct {
@@ -58,6 +59,14 @@ type failUploadRemote struct{ *localRemote }
 
 type failWriteRemoteFile struct{ remoteFile }
 
+type fetchBlockingRemote struct {
+	*localRemote
+	blocked atomic.Bool
+	started atomic.Bool
+	entered chan struct{}
+	release chan struct{}
+}
+
 func (r *concurrentRemote) Create(name string) (remoteFile, error) {
 	file, err := r.localRemote.Create(name)
 	if err != nil {
@@ -98,6 +107,14 @@ func (r *failUploadRemote) Create(name string) (remoteFile, error) {
 
 func (f *failWriteRemoteFile) Write([]byte) (int, error) {
 	return 0, errors.New("injected upload failure")
+}
+
+func (r *fetchBlockingRemote) Open(name string) (remoteFile, error) {
+	if r.blocked.Load() && isBundleMember(name) && r.started.CompareAndSwap(false, true) {
+		close(r.entered)
+		<-r.release
+	}
+	return r.localRemote.Open(name)
 }
 
 func (r *countingRemote) Open(name string) (remoteFile, error) {
@@ -466,6 +483,78 @@ func TestFetchPreservesMinimumLocalReserve(t *testing.T) {
 	store.freeBytes = func(string) (uint64, error) { return uint64(manifest.RawBytes + 99), nil }
 	if _, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256); err == nil || !strings.Contains(err.Error(), "reserve") {
 		t.Fatalf("Fetch error = %v", err)
+	}
+}
+
+func TestFetchReservesSpaceAcrossConcurrentRegions(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &fetchBlockingRemote{
+		localRemote: &localRemote{root: remoteRoot},
+		entered:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	first, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondKey := key
+	secondKey.Dimension = "nether"
+	second, err := store.Put(context.Background(), source, secondKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	store.minFreeBytes = 100
+	var freeChecks atomic.Int32
+	store.freeBytes = func(string) (uint64, error) {
+		freeChecks.Add(1)
+		return uint64(first.RawBytes + store.minFreeBytes + int64(fetchHeadroomBytes)), nil
+	}
+	remote.blocked.Store(true)
+
+	type fetchResult struct {
+		prepared objectstore.Prepared
+		err      error
+	}
+	firstDone := make(chan fetchResult, 1)
+	firstStaging := t.TempDir()
+	go func() {
+		prepared, err := store.Fetch(context.Background(), key, firstStaging, first.BundleSHA256)
+		firstDone <- fetchResult{prepared: prepared, err: err}
+	}()
+	select {
+	case <-remote.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first fetch did not reach the blocked member read")
+	}
+
+	secondDone := make(chan error, 1)
+	secondStaging := t.TempDir()
+	go func() {
+		_, err := store.Fetch(context.Background(), secondKey, secondStaging, second.BundleSHA256)
+		secondDone <- err
+	}()
+	secondErr := <-secondDone
+	if secondErr == nil || !strings.Contains(secondErr.Error(), "reserve") {
+		t.Fatalf("second fetch error = %v, want aggregate local reserve rejection", secondErr)
+	}
+	if got := freeChecks.Load(); got != 2 {
+		t.Fatalf("reserve checks = %d, want both concurrent fetches to check", got)
+	}
+
+	close(remote.release)
+	firstResult := <-firstDone
+	if firstResult.err != nil {
+		t.Fatal(firstResult.err)
+	}
+	defer firstResult.prepared.Cleanup()
+	if entries, err := os.ReadDir(secondStaging); err != nil || len(entries) != 0 {
+		t.Fatalf("rejected fetch left staging data: entries=%v err=%v", entries, err)
 	}
 }
 
