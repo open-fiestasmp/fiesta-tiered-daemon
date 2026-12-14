@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-14 16:55 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-14 17:11 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -36,3 +36,5 @@ Do not enable production eviction or offload until a full baseline backup succee
 ## Checks
 
 At 18:55 IST on 2026-12-12, `go test -race -count=1 ./...`, `go vet ./...`, and `git diff --check` passed, including the synthetic account-usage scan and quota-reporter fixtures. Gitleaks 8.30.1 scanned the current worktree and all 16 commits at 18:55 IST with no findings. Read-only capacity checks at 18:34–18:36 IST found limited headroom on Luna's shared filesystem after the 15 GiB reserve; they do not verify a Fiesta-specific quota. Tests use synthetic files, local Zstd archive round trips, quota settlement cases, a loopback SSH handshake, and local filesystem adapters; they do not establish successful SFTP bundle transfers, quota enforcement, remote crash durability, stock Paper compatibility, or production readiness. No production world data has been transferred or evicted.
+
+On 2026-12-14 at 17:11 IST, `GOMAXPROCS=1 go test -p 1 -race -count=1 ./...`, `go vet ./...`, and `git diff --check` passed after adding an SFTP-store fetch/delete serialization regression. The specific race test also passed 25 repeated race-enabled runs. The SFTP test uses a local filesystem adapter; it does not establish behavior during a Luna network outage or on the live host. Production eviction remains disabled, and the shared Luna filesystem still has no verified Fiesta-specific OS quota.

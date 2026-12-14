@@ -13,6 +13,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 )
 
 type localRemote struct {
@@ -136,6 +137,73 @@ func TestPutVerifyFetchAndRemoveBundle(t *testing.T) {
 	}
 	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("verify after removal = %v", err)
+	}
+}
+
+func TestFetchAndDeleteSerializeForRemoteOnlyObject(t *testing.T) {
+	source, key, want := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hold, err := store.lock(context.Background(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			hold()
+		}
+	}
+	defer release()
+	type fetchResult struct {
+		prepared objectstore.Prepared
+		err      error
+	}
+	fetched := make(chan fetchResult, 1)
+	stagingRoot := t.TempDir()
+	go func() {
+		prepared, err := store.Fetch(context.Background(), key, stagingRoot, manifest.BundleSHA256)
+		fetched <- fetchResult{prepared: prepared, err: err}
+	}()
+	deleted := make(chan error, 1)
+	go func() {
+		deleted <- store.RemoveVerified(context.Background(), key, manifest.BundleSHA256)
+	}()
+	select {
+	case <-fetched:
+		t.Fatal("fetch crossed the held object lock")
+	case <-deleted:
+		t.Fatal("delete crossed the held object lock")
+	case <-time.After(20 * time.Millisecond):
+	}
+	release()
+	fetch := <-fetched
+	if deleteErr := <-deleted; deleteErr != nil {
+		t.Fatalf("verified delete failed: %v", deleteErr)
+	}
+	if fetch.err == nil {
+		defer fetch.prepared.Cleanup()
+		for relative, expected := range want {
+			got, err := os.ReadFile(filepath.Join(fetch.prepared.Path, filepath.FromSlash(relative)))
+			if err != nil || string(got) != string(expected) {
+				t.Fatalf("serialized fetch returned incomplete %s: %v", relative, err)
+			}
+		}
+	} else if !errors.Is(fetch.err, os.ErrNotExist) {
+		t.Fatalf("fetch/delete race returned unexpected error: %v", fetch.err)
+	}
+	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("object remains after serialized delete: %v", err)
 	}
 }
 
