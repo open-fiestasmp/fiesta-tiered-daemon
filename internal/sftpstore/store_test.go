@@ -572,6 +572,88 @@ func TestFetchReservesSpaceAcrossConcurrentRegions(t *testing.T) {
 	}
 }
 
+func TestFetchAllowsConcurrentRegionsWithinReserve(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &fetchBlockingRemote{
+		localRemote: &localRemote{root: remoteRoot},
+		entered:     make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	first, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondKey := key
+	secondKey.Dimension = "nether"
+	second, err := store.Put(context.Background(), source, secondKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.minFreeBytes = 100
+	var freeChecks atomic.Int32
+	store.freeBytes = func(string) (uint64, error) {
+		freeChecks.Add(1)
+		return uint64(2*first.RawBytes + 2*store.minFreeBytes + 2*int64(fetchHeadroomBytes)), nil
+	}
+	remote.blocked.Store(true)
+
+	type fetchResult struct {
+		prepared objectstore.Prepared
+		err      error
+	}
+	firstDone := make(chan fetchResult, 1)
+	firstStaging := t.TempDir()
+	go func() {
+		prepared, err := store.Fetch(context.Background(), key, firstStaging, first.BundleSHA256)
+		firstDone <- fetchResult{prepared: prepared, err: err}
+	}()
+	select {
+	case <-remote.entered:
+	case <-time.After(time.Second):
+		t.Fatal("first fetch did not reach the blocked member read")
+	}
+
+	secondDone := make(chan fetchResult, 1)
+	secondStaging := t.TempDir()
+	go func() {
+		prepared, err := store.Fetch(context.Background(), secondKey, secondStaging, second.BundleSHA256)
+		secondDone <- fetchResult{prepared: prepared, err: err}
+	}()
+	var secondResult fetchResult
+	select {
+	case secondResult = <-secondDone:
+	case <-time.After(time.Second):
+		close(remote.release)
+		<-firstDone
+		t.Fatal("second fetch did not proceed while the first remote read was blocked")
+	}
+	if secondResult.err != nil {
+		close(remote.release)
+		<-firstDone
+		t.Fatal(secondResult.err)
+	}
+	if err := secondResult.prepared.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+
+	close(remote.release)
+	firstResult := <-firstDone
+	if firstResult.err != nil {
+		t.Fatal(firstResult.err)
+	}
+	if err := firstResult.prepared.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if got := freeChecks.Load(); got != 2 {
+		t.Fatalf("reserve checks = %d, want 2", got)
+	}
+}
+
 func TestPutPreservesMinimumRemoteReserve(t *testing.T) {
 	source, key, _ := fixture(t)
 	files, err := bundle.ScanRegion(context.Background(), source, key)
