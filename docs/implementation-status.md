@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-12 18:55 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-14 16:55 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -14,7 +14,7 @@ Updated 2026-12-12 18:55 IST. This repository is an isolated prototype. It is no
 - A FUSE prototype that favors durable remote markers over partial local restores, serializes operations by region, and requires a startup-recovery preflight before mounting. Remote-only unlinks restore the complete region before deleting the requested local member, then sync the parent directory; failed restores preserve the remote marker.
 - An isolated Tier 1-to-Tier 2 transfer coordinator with retry paths for interrupted copies and removals. It revalidates the bundle under the guard, checks the access timestamp atomically when publishing the ready marker, verifies the complete Tier 2 bundle, and leaves the source authoritative until that marker is durable. Synthetic tests cover denied gates, staged-copy source changes, access races, and recovery after a partial unlink.
 - A Chunky lock adapter that uses the same whole-file POSIX record lock as FiestaChunky's Java `FileChannel` task lock. `ChunkyGuard` holds this lock together with the player/FUSE guard through source removal. The Go lock was tested across processes and against a Java `FileChannel` probe.
-- A side-effect-free eviction gate evaluator. It trusts caller-supplied snapshots; the caller must hold player movement, FUSE/Paper file-access, and Chunky-writer barriers while final validation and removal run.
+- A side-effect-free eviction gate evaluator. It trusts caller-supplied snapshots; the caller must hold player movement, FUSE/Paper file-access, and Chunky-writer barriers while final validation and removal run. It now requires a fresh verified OS quota equal to the 80 GB hard cap with capacity for the candidate; no live quota collector exists, so missing evidence blocks eviction.
 - An index query that enumerates unfinished moves and a startup reconciler that can finish interrupted Tier 1-to-Tier 2 operations before the FUSE mount preflight. The mount-catalog wrapper fails closed on reconciliation errors, and the reconciler deliberately blocks unresolved Tier 3 and recall states because those recovery paths are not implemented.
 - Tier 3 has no credentials or transport and is disabled in the index.
 

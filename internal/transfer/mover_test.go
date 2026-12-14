@@ -64,6 +64,27 @@ func TestMoveGateDenialKeepsSourceAndCleansStaging(t *testing.T) {
 	}
 }
 
+func TestMoveRequiresOSQuotaEvidence(t *testing.T) {
+	fixture := newMoveFixture(t)
+	fixture.guard.evidence.OSQuotaVerified = false
+	if _, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key); !errors.Is(err, ErrNotIdle) || !strings.Contains(err.Error(), "OS-enforced Tier 2 quota measurement is missing, stale, or unverified") {
+		t.Fatalf("move error = %v, want missing OS quota denial", err)
+	}
+	region, err := fixture.db.Get(fixture.key)
+	if err != nil || region.Tier != index.India || region.State != index.Active || region.RemoteReady || region.PendingReady {
+		t.Fatalf("source region = %#v, err=%v", region, err)
+	}
+	if _, err := os.Stat(filepath.Join(fixture.root, "region", "r.0.0.mca")); err != nil {
+		t.Fatalf("OS quota denial removed source: %v", err)
+	}
+	if _, err := fixture.db.GetReservation(reservationID(fixture.key)); !errors.Is(err, index.ErrNotFound) {
+		t.Fatalf("reservation lookup error = %v, want not-found", err)
+	}
+	if _, err := fixture.store.Verify(context.Background(), fixture.key, region.SHA256); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unreferenced Tier 2 object verify error = %v, want not-exist", err)
+	}
+}
+
 func TestMoveRecoversAfterInterruptedSourceRemoval(t *testing.T) {
 	fixture := newMoveFixture(t)
 	fixture.source.failAfterFirstRemoval = true
@@ -285,6 +306,10 @@ func newMoveFixture(t *testing.T) *moveFixture {
 		FDScanAt:               now.Add(-2 * time.Second),
 		FDScanVerified:         true,
 		EvictionGateHeld:       true,
+		OSQuotaMeasuredAt:      now.Add(-time.Second),
+		OSQuotaVerified:        true,
+		OSQuotaLimitBytes:      index.Tier2HardLimit,
+		OSQuotaUsedBytes:       50_000_000_000,
 		ChunkyBarrierAt:        now.Add(-3 * time.Second),
 		ChunkyBarrierHeld:      true,
 	}

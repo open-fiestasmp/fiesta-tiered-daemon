@@ -52,6 +52,10 @@ type Evidence struct {
 	GitStagingBytes        int64
 	Tier2HardLimit         int64
 	Tier2HighWater         int64
+	OSQuotaMeasuredAt      time.Time
+	OSQuotaVerified        bool
+	OSQuotaLimitBytes      int64
+	OSQuotaUsedBytes       int64
 	ChunkyBarrierAt        time.Time
 	ChunkyBarrierHeld      bool
 }
@@ -126,6 +130,13 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 		if exceeds(evidence.Tier2HighWater, usage...) {
 			reasons = append(reasons, "Tier 2 high-water mark would be exceeded, including Git staging")
 		}
+	}
+	if !fresh(evidence.Now, evidence.OSQuotaMeasuredAt) || !evidence.OSQuotaVerified {
+		reasons = append(reasons, "OS-enforced Tier 2 quota measurement is missing, stale, or unverified")
+	} else if evidence.OSQuotaLimitBytes != index.Tier2HardLimit || evidence.OSQuotaUsedBytes < 0 {
+		reasons = append(reasons, "OS-enforced Tier 2 quota does not match the hard limit or has invalid usage")
+	} else if exceeds(evidence.OSQuotaLimitBytes, evidence.OSQuotaUsedBytes, candidate.BundleBytes) {
+		reasons = append(reasons, "OS-enforced Tier 2 quota would be exceeded")
 	}
 	sort.Strings(reasons)
 	return Decision{Eligible: len(reasons) == 0, Reasons: reasons}

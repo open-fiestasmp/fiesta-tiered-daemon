@@ -38,6 +38,10 @@ func validInputs() (Candidate, Evidence) {
 		GitStagingBytes:        24_000_000_000,
 		Tier2HardLimit:         index.Tier2HardLimit,
 		Tier2HighWater:         index.Tier2HighWater,
+		OSQuotaMeasuredAt:      now.Add(-time.Second),
+		OSQuotaVerified:        true,
+		OSQuotaLimitBytes:      index.Tier2HardLimit,
+		OSQuotaUsedBytes:       50_000_000_000,
 		ChunkyBarrierAt:        now.Add(-3 * time.Second),
 		ChunkyBarrierHeld:      true,
 	}
@@ -49,6 +53,38 @@ func TestEvaluateAllowsCandidateExactlyAtHighWater(t *testing.T) {
 	decision := Evaluate(candidate, evidence)
 	if !decision.Eligible || len(decision.Reasons) != 0 {
 		t.Fatalf("decision = %#v, want eligible at exact high-water usage", decision)
+	}
+}
+
+func TestEvaluateRequiresFreshVerifiedOSQuota(t *testing.T) {
+	candidate, evidence := validInputs()
+	evidence.OSQuotaVerified = false
+	decision := Evaluate(candidate, evidence)
+	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota measurement is missing, stale, or unverified") {
+		t.Fatalf("decision = %#v, want unverified OS quota block", decision)
+	}
+
+	evidence.OSQuotaVerified = true
+	evidence.OSQuotaMeasuredAt = evidence.Now.Add(-FreshEvidenceAge - time.Nanosecond)
+	decision = Evaluate(candidate, evidence)
+	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota measurement is missing, stale, or unverified") {
+		t.Fatalf("decision = %#v, want stale OS quota block", decision)
+	}
+}
+
+func TestEvaluateRequiresMatchingOSQuotaAndAvailableCapacity(t *testing.T) {
+	candidate, evidence := validInputs()
+	evidence.OSQuotaLimitBytes++
+	decision := Evaluate(candidate, evidence)
+	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota does not match the hard limit or has invalid usage") {
+		t.Fatalf("decision = %#v, want mismatched OS quota block", decision)
+	}
+
+	evidence.OSQuotaLimitBytes = index.Tier2HardLimit
+	evidence.OSQuotaUsedBytes = index.Tier2HardLimit - candidate.BundleBytes + 1
+	decision = Evaluate(candidate, evidence)
+	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota would be exceeded") {
+		t.Fatalf("decision = %#v, want OS quota capacity block", decision)
 	}
 }
 
