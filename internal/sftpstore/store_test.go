@@ -59,6 +59,16 @@ type failUploadRemote struct{ *localRemote }
 
 type failWriteRemoteFile struct{ remoteFile }
 
+type interruptedReadRemote struct {
+	*localRemote
+	interrupt atomic.Bool
+}
+
+type interruptedRemoteFile struct {
+	remoteFile
+	remaining int
+}
+
 type fetchBlockingRemote struct {
 	*localRemote
 	blocked atomic.Bool
@@ -107,6 +117,29 @@ func (r *failUploadRemote) Create(name string) (remoteFile, error) {
 
 func (f *failWriteRemoteFile) Write([]byte) (int, error) {
 	return 0, errors.New("injected upload failure")
+}
+
+func (r *interruptedReadRemote) Open(name string) (remoteFile, error) {
+	file, err := r.localRemote.Open(name)
+	if err != nil || !isBundleMember(name) || !r.interrupt.CompareAndSwap(true, false) {
+		return file, err
+	}
+	return &interruptedRemoteFile{remoteFile: file, remaining: 1024}, nil
+}
+
+func (f *interruptedRemoteFile) Read(data []byte) (int, error) {
+	if f.remaining <= 0 {
+		return 0, errors.New("injected remote outage")
+	}
+	if len(data) > f.remaining {
+		data = data[:f.remaining]
+	}
+	n, err := f.remoteFile.Read(data)
+	f.remaining -= n
+	if f.remaining == 0 && err == nil {
+		return n, errors.New("injected remote outage")
+	}
+	return n, err
 }
 
 func (r *fetchBlockingRemote) Open(name string) (remoteFile, error) {
@@ -439,6 +472,40 @@ func TestFetchRejectsCorruptRemoteMember(t *testing.T) {
 	prepared, err := store.Fetch(context.Background(), key, staging, manifest.BundleSHA256)
 	if err != nil {
 		t.Fatalf("fetch after repairing the remote member: %v", err)
+	}
+	if err := prepared.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFetchCleansPartialStageAndRetriesAfterRemoteOutage(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &interruptedReadRemote{localRemote: &localRemote{root: remoteRoot}}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.minFreeBytes = 100
+	store.freeBytes = func(string) (uint64, error) {
+		return uint64(manifest.RawBytes + store.minFreeBytes + int64(fetchHeadroomBytes)), nil
+	}
+	staging := t.TempDir()
+	remote.interrupt.Store(true)
+	if _, err := store.Fetch(context.Background(), key, staging, manifest.BundleSHA256); err == nil || !strings.Contains(err.Error(), "injected remote outage") {
+		t.Fatalf("fetch during injected outage = %v", err)
+	}
+	entries, err := os.ReadDir(staging)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("interrupted fetch left staged data: entries=%v err=%v", entries, err)
+	}
+	prepared, err := store.Fetch(context.Background(), key, staging, manifest.BundleSHA256)
+	if err != nil {
+		t.Fatalf("fetch after outage cleared: %v", err)
 	}
 	if err := prepared.Cleanup(); err != nil {
 		t.Fatal(err)
