@@ -145,7 +145,7 @@ func parseStatus(output, expectedPath string) (map[string]string, error) {
 		}
 		if !headerFound {
 			if line != header {
-				return nil, errors.New("Btrfs quota status path does not match the Tier 2 subvolume")
+				return nil, errors.New("Btrfs quota status path does not match the configured subvolume")
 			}
 			headerFound = true
 			continue
