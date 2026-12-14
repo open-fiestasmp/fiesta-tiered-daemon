@@ -398,7 +398,7 @@ func TestVerifyRejectsCorruptRemoteMember(t *testing.T) {
 }
 
 func TestFetchRejectsCorruptRemoteMember(t *testing.T) {
-	source, key, _ := fixture(t)
+	source, key, want := fixture(t)
 	remoteRoot := t.TempDir()
 	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
 		t.Fatal(err)
@@ -408,6 +408,10 @@ func TestFetchRejectsCorruptRemoteMember(t *testing.T) {
 	manifest, err := store.Put(context.Background(), source, key)
 	if err != nil {
 		t.Fatal(err)
+	}
+	store.minFreeBytes = 100
+	store.freeBytes = func(string) (uint64, error) {
+		return uint64(manifest.RawBytes + store.minFreeBytes + int64(fetchHeadroomBytes)), nil
 	}
 	name := remote.local("/tier2/objects/overworld/r.-1.-1/region/r.-1.-1.mca")
 	corrupt, err := os.ReadFile(name)
@@ -428,6 +432,16 @@ func TestFetchRejectsCorruptRemoteMember(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("failed fetch left staging entries: %#v", entries)
+	}
+	if err := os.WriteFile(name, want["region/r.-1.-1.mca"], 0600); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := store.Fetch(context.Background(), key, staging, manifest.BundleSHA256)
+	if err != nil {
+		t.Fatalf("fetch after repairing the remote member: %v", err)
+	}
+	if err := prepared.Cleanup(); err != nil {
+		t.Fatal(err)
 	}
 }
 
