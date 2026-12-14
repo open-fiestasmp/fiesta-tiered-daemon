@@ -6,7 +6,23 @@ import (
 	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 )
+
+const quotaStatusFixture = "Quotas on /srv/fiesta:\n  Enabled: yes\n  Mode: squota\n  Inconsistent: no\n  Override limits: no\n"
+
+func quotaProof(at time.Time, used string) osquota.Proof {
+	output := "qgroupid rfer excl max_rfer max_excl path\n0/256 " + used + " " + used + " 80000000000 none /srv/fiesta\n"
+	subvolume, err := osquota.ParseBtrfsSubvolume("/srv/fiesta", "256", "Subvolume ID: 256\n", "256")
+	if err != nil {
+		panic(err)
+	}
+	proof, err := osquota.ParseBtrfsSimpleQuota(quotaStatusFixture, output, subvolume, index.Tier2HardLimit, at)
+	if err != nil {
+		panic(err)
+	}
+	return proof
+}
 
 func validInputs() (Candidate, Evidence) {
 	now := time.Date(2026, 12, 12, 8, 0, 0, 0, time.UTC)
@@ -38,10 +54,8 @@ func validInputs() (Candidate, Evidence) {
 		GitStagingBytes:        24_000_000_000,
 		Tier2HardLimit:         index.Tier2HardLimit,
 		Tier2HighWater:         index.Tier2HighWater,
-		OSQuotaMeasuredAt:      now.Add(-time.Second),
-		OSQuotaVerified:        true,
-		OSQuotaLimitBytes:      index.Tier2HardLimit,
-		OSQuotaUsedBytes:       50_000_000_000,
+		OSQuota:                quotaProof(now.Add(-time.Second), "50000000000"),
+		OSQuotaPath:            "/srv/fiesta",
 		ChunkyBarrierAt:        now.Add(-3 * time.Second),
 		ChunkyBarrierHeld:      true,
 	}
@@ -58,14 +72,13 @@ func TestEvaluateAllowsCandidateExactlyAtHighWater(t *testing.T) {
 
 func TestEvaluateRequiresFreshVerifiedOSQuota(t *testing.T) {
 	candidate, evidence := validInputs()
-	evidence.OSQuotaVerified = false
+	evidence.OSQuota = osquota.Proof{}
 	decision := Evaluate(candidate, evidence)
 	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota measurement is missing, stale, or unverified") {
 		t.Fatalf("decision = %#v, want unverified OS quota block", decision)
 	}
 
-	evidence.OSQuotaVerified = true
-	evidence.OSQuotaMeasuredAt = evidence.Now.Add(-FreshEvidenceAge - time.Nanosecond)
+	evidence.OSQuota = quotaProof(evidence.Now.Add(-FreshEvidenceAge-time.Nanosecond), "50000000000")
 	decision = Evaluate(candidate, evidence)
 	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota measurement is missing, stale, or unverified") {
 		t.Fatalf("decision = %#v, want stale OS quota block", decision)
@@ -74,14 +87,21 @@ func TestEvaluateRequiresFreshVerifiedOSQuota(t *testing.T) {
 
 func TestEvaluateRequiresMatchingOSQuotaAndAvailableCapacity(t *testing.T) {
 	candidate, evidence := validInputs()
-	evidence.OSQuotaLimitBytes++
+	evidence.OSQuota = osquota.Proof{}
 	decision := Evaluate(candidate, evidence)
-	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota does not match the hard limit or has invalid usage") {
-		t.Fatalf("decision = %#v, want mismatched OS quota block", decision)
+	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota measurement is missing, stale, or unverified") {
+		t.Fatalf("decision = %#v, want missing OS quota block", decision)
 	}
 
-	evidence.OSQuotaLimitBytes = index.Tier2HardLimit
-	evidence.OSQuotaUsedBytes = index.Tier2HardLimit - candidate.BundleBytes + 1
+	evidence.OSQuota = quotaProof(evidence.Now.Add(-time.Second), "50000000000")
+	evidence.OSQuotaPath = "/srv/other"
+	decision = Evaluate(candidate, evidence)
+	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota does not match the configured subvolume path") {
+		t.Fatalf("decision = %#v, want mismatched OS quota path block", decision)
+	}
+
+	evidence.OSQuotaPath = "/srv/fiesta"
+	evidence.OSQuota = quotaProof(evidence.Now.Add(-time.Second), "79000000001")
 	decision = Evaluate(candidate, evidence)
 	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota would be exceeded") {
 		t.Fatalf("decision = %#v, want OS quota capacity block", decision)

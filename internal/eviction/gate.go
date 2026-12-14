@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 )
 
 const (
@@ -52,10 +53,8 @@ type Evidence struct {
 	GitStagingBytes        int64
 	Tier2HardLimit         int64
 	Tier2HighWater         int64
-	OSQuotaMeasuredAt      time.Time
-	OSQuotaVerified        bool
-	OSQuotaLimitBytes      int64
-	OSQuotaUsedBytes       int64
+	OSQuota                osquota.Proof
+	OSQuotaPath            string
 	ChunkyBarrierAt        time.Time
 	ChunkyBarrierHeld      bool
 }
@@ -131,11 +130,13 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 			reasons = append(reasons, "Tier 2 high-water mark would be exceeded, including Git staging")
 		}
 	}
-	if !fresh(evidence.Now, evidence.OSQuotaMeasuredAt) || !evidence.OSQuotaVerified {
+	if !fresh(evidence.Now, evidence.OSQuota.MeasuredAt()) {
 		reasons = append(reasons, "OS-enforced Tier 2 quota measurement is missing, stale, or unverified")
-	} else if evidence.OSQuotaLimitBytes != index.Tier2HardLimit || evidence.OSQuotaUsedBytes < 0 {
+	} else if evidence.OSQuota.Path() != evidence.OSQuotaPath {
+		reasons = append(reasons, "OS-enforced Tier 2 quota does not match the configured subvolume path")
+	} else if evidence.OSQuota.LimitBytes() != index.Tier2HardLimit || evidence.OSQuota.UsedBytes() < 0 {
 		reasons = append(reasons, "OS-enforced Tier 2 quota does not match the hard limit or has invalid usage")
-	} else if exceeds(evidence.OSQuotaLimitBytes, evidence.OSQuotaUsedBytes, candidate.BundleBytes) {
+	} else if exceeds(evidence.OSQuota.LimitBytes(), evidence.OSQuota.UsedBytes(), candidate.BundleBytes) {
 		reasons = append(reasons, "OS-enforced Tier 2 quota would be exceeded")
 	}
 	sort.Strings(reasons)

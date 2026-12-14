@@ -15,7 +15,22 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/eviction"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 )
+
+func moverQuotaProof(at time.Time) osquota.Proof {
+	status := "Quotas on /srv/fiesta:\n  Enabled: yes\n  Mode: squota\n  Inconsistent: no\n  Override limits: no\n"
+	groups := "qgroupid rfer excl max_rfer max_excl path\n0/256 50000000000 50000000000 80000000000 none /srv/fiesta\n"
+	subvolume, err := osquota.ParseBtrfsSubvolume("/srv/fiesta", "256", "Subvolume ID: 256\n", "256")
+	if err != nil {
+		panic(err)
+	}
+	proof, err := osquota.ParseBtrfsSimpleQuota(status, groups, subvolume, index.Tier2HardLimit, at)
+	if err != nil {
+		panic(err)
+	}
+	return proof
+}
 
 func TestMovePublishesVerifiedMarkerBeforeRemovingSource(t *testing.T) {
 	fixture := newMoveFixture(t)
@@ -66,7 +81,7 @@ func TestMoveGateDenialKeepsSourceAndCleansStaging(t *testing.T) {
 
 func TestMoveRequiresOSQuotaEvidence(t *testing.T) {
 	fixture := newMoveFixture(t)
-	fixture.guard.evidence.OSQuotaVerified = false
+	fixture.guard.evidence.OSQuota = osquota.Proof{}
 	if _, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key); !errors.Is(err, ErrNotIdle) || !strings.Contains(err.Error(), "OS-enforced Tier 2 quota measurement is missing, stale, or unverified") {
 		t.Fatalf("move error = %v, want missing OS quota denial", err)
 	}
@@ -306,10 +321,8 @@ func newMoveFixture(t *testing.T) *moveFixture {
 		FDScanAt:               now.Add(-2 * time.Second),
 		FDScanVerified:         true,
 		EvictionGateHeld:       true,
-		OSQuotaMeasuredAt:      now.Add(-time.Second),
-		OSQuotaVerified:        true,
-		OSQuotaLimitBytes:      index.Tier2HardLimit,
-		OSQuotaUsedBytes:       50_000_000_000,
+		OSQuota:                moverQuotaProof(now.Add(-time.Second)),
+		OSQuotaPath:            "/srv/fiesta",
 		ChunkyBarrierAt:        now.Add(-3 * time.Second),
 		ChunkyBarrierHeld:      true,
 	}
