@@ -139,7 +139,7 @@ func writeRemoteManifest(remote remoteFS, destination string, manifest objectsto
 	return closeErr
 }
 
-func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
+func readRemoteManifest(remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
 	info, err := remote.Lstat(root)
 	if err != nil {
 		return objectstore.Manifest{}, err
@@ -183,6 +183,14 @@ func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.K
 		return objectstore.Manifest{}, err
 	}
 	if err := validateManifest(manifest, key); err != nil {
+		return objectstore.Manifest{}, err
+	}
+	return manifest, nil
+}
+
+func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
+	manifest, err := readRemoteManifest(remote, root, key)
+	if err != nil {
 		return objectstore.Manifest{}, err
 	}
 	entries, err := remote.ReadDir(root)
@@ -243,6 +251,99 @@ func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.K
 		}
 	}
 	return manifest, nil
+}
+
+type removalInspection struct {
+	manifest objectstore.Manifest
+	exists   bool
+	empty    bool
+	missing  bool
+}
+
+func inspectRemoteForRemoval(ctx context.Context, remote remoteFS, root string, key index.Key, expected string) (removalInspection, error) {
+	info, err := remote.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return removalInspection{}, nil
+	}
+	if err != nil {
+		return removalInspection{}, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return removalInspection{}, errors.New("Tier 2 region object is not a real directory")
+	}
+	entries, err := remote.ReadDir(root)
+	if err != nil {
+		return removalInspection{}, err
+	}
+	if len(entries) == 0 {
+		return removalInspection{exists: true, empty: true}, nil
+	}
+	manifest, err := readRemoteManifest(remote, root, key)
+	if err != nil {
+		return removalInspection{}, err
+	}
+	if manifest.BundleSHA256 != strings.ToLower(expected) {
+		return removalInspection{}, errors.New("Tier 2 bundle hash does not match the trusted index")
+	}
+
+	expectedComponents := make(map[string]map[string]objectstore.File)
+	for _, file := range manifest.Files {
+		if expectedComponents[file.Component] == nil {
+			expectedComponents[file.Component] = make(map[string]objectstore.File)
+		}
+		expectedComponents[file.Component][file.Filename] = file
+	}
+	seenComponents := make(map[string]bool, len(expectedComponents))
+	seenManifest := false
+	inspection := removalInspection{manifest: manifest, exists: true}
+	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return removalInspection{}, err
+		}
+		if entry.Name() == "manifest.json" {
+			if !entry.Mode().IsRegular() || entry.Mode()&os.ModeSymlink != 0 {
+				return removalInspection{}, errors.New("Tier 2 manifest is not a regular file")
+			}
+			seenManifest = true
+			continue
+		}
+		members, ok := expectedComponents[entry.Name()]
+		if !ok || !entry.IsDir() || entry.Mode()&os.ModeSymlink != 0 {
+			return removalInspection{}, errors.New("Tier 2 object has an unexpected component directory")
+		}
+		seenComponents[entry.Name()] = true
+		children, err := remote.ReadDir(path.Join(root, entry.Name()))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				inspection.missing = true
+				continue
+			}
+			return removalInspection{}, err
+		}
+		seenMembers := make(map[string]bool, len(children))
+		for _, child := range children {
+			file, ok := members[child.Name()]
+			if !ok || !child.Mode().IsRegular() || child.Mode()&os.ModeSymlink != 0 || child.Size() != file.RawBytes {
+				return removalInspection{}, errors.New("Tier 2 component contains an unexpected or changed file")
+			}
+			if err := verifyRemoteFile(ctx, remote, path.Join(root, entry.Name(), child.Name()), file); err != nil {
+				return removalInspection{}, fmt.Errorf("verify %s/%s before cleanup: %w", entry.Name(), child.Name(), err)
+			}
+			seenMembers[child.Name()] = true
+		}
+		if len(seenMembers) != len(members) {
+			inspection.missing = true
+		}
+	}
+	if !seenManifest {
+		return removalInspection{}, errors.New("Tier 2 object manifest is missing")
+	}
+	for component := range expectedComponents {
+		if !seenComponents[component] {
+			inspection.missing = true
+		}
+	}
+	return inspection, nil
 }
 
 func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, expected objectstore.File) error {

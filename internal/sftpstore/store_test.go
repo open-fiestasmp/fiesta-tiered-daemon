@@ -17,8 +17,9 @@ import (
 )
 
 type localRemote struct {
-	root      string
-	freeBytes uint64
+	root            string
+	freeBytes       uint64
+	loseRemoveAckOn string
 }
 
 func (r *localRemote) local(name string) string {
@@ -54,7 +55,16 @@ func (r *localRemote) Create(name string) (remoteFile, error) {
 func (r *localRemote) Rename(oldname, newname string) error {
 	return os.Rename(r.local(oldname), r.local(newname))
 }
-func (r *localRemote) Remove(name string) error          { return os.Remove(r.local(name)) }
+func (r *localRemote) Remove(name string) error {
+	if err := os.Remove(r.local(name)); err != nil {
+		return err
+	}
+	if name == r.loseRemoveAckOn {
+		r.loseRemoveAckOn = ""
+		return errors.New("injected lost SFTP remove acknowledgement")
+	}
+	return nil
+}
 func (r *localRemote) RemoveDirectory(name string) error { return os.Remove(r.local(name)) }
 func (r *localRemote) RemoveAll(name string) error       { return os.RemoveAll(r.local(name)) }
 func (r *localRemote) Chmod(name string, mode os.FileMode) error {
@@ -204,6 +214,122 @@ func TestFetchAndDeleteSerializeForRemoteOnlyObject(t *testing.T) {
 	}
 	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("object remains after serialized delete: %v", err)
+	}
+}
+
+func TestRemoveVerifiedResumesAfterLostMemberAcknowledgement(t *testing.T) {
+	source, key, want := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objectRoot := store.objectPath(key)
+	first := manifest.Files[0]
+	remote.loseRemoveAckOn = path.Join(objectRoot, first.Component, first.Filename)
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("first removal hid the lost acknowledgement")
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("retry did not finish partial cleanup: %v", err)
+	}
+	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("verify after resumed removal = %v, want not-exist", err)
+	}
+	for relative, expected := range want {
+		got, err := os.ReadFile(filepath.Join(source, filepath.FromSlash(relative)))
+		if err != nil || string(got) != string(expected) {
+			t.Fatalf("source changed while remote cleanup ran for %s: %v", relative, err)
+		}
+	}
+}
+
+func TestRemoveVerifiedResumesAfterLostManifestAcknowledgement(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote.loseRemoveAckOn = path.Join(store.objectPath(key), "manifest.json")
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("first removal hid the lost manifest acknowledgement")
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("retry did not remove the empty object directory: %v", err)
+	}
+	if _, err := remote.Lstat(store.objectPath(key)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("object directory remains after retry: %v", err)
+	}
+}
+
+func TestRemoveVerifiedRefusesUnexpectedMemberAfterPartialDelete(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objectRoot := store.objectPath(key)
+	first := manifest.Files[0]
+	if err := remote.Remove(path.Join(objectRoot, first.Component, first.Filename)); err != nil {
+		t.Fatal(err)
+	}
+	extra := path.Join(objectRoot, first.Component, "unexpected")
+	if err := os.WriteFile(remote.local(extra), []byte("unexpected"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("partial cleanup removed an object with an unexpected member")
+	}
+	if _, err := remote.Lstat(extra); err != nil {
+		t.Fatalf("unexpected member was removed: %v", err)
+	}
+}
+
+func TestRemoveVerifiedRefusesChangedMemberAfterPartialDelete(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objectRoot := store.objectPath(key)
+	missing := manifest.Files[0]
+	changed := manifest.Files[1]
+	if err := remote.Remove(path.Join(objectRoot, missing.Component, missing.Filename)); err != nil {
+		t.Fatal(err)
+	}
+	changedPath := path.Join(objectRoot, changed.Component, changed.Filename)
+	changedBytes := []byte(strings.Repeat("x", int(changed.RawBytes)))
+	if err := os.WriteFile(remote.local(changedPath), changedBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("partial cleanup removed an object with a changed member")
+	}
+	if _, err := remote.Lstat(changedPath); err != nil {
+		t.Fatalf("changed member was removed: %v", err)
 	}
 }
 

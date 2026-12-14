@@ -318,13 +318,26 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected stri
 	root := s.objectPath(key)
 	manifest, err := verifyRemote(ctx, remote, root, key)
 	if err != nil {
-		return err
+		inspection, inspectErr := inspectRemoteForRemoval(ctx, remote, root, key, expected)
+		if inspectErr != nil {
+			return errors.Join(err, inspectErr)
+		}
+		if !inspection.exists {
+			return nil
+		}
+		if inspection.empty {
+			return removeRemoteIfPresent(remote, root, true)
+		}
+		if !inspection.missing {
+			return err
+		}
+		manifest = inspection.manifest
 	}
 	if manifest.BundleSHA256 != strings.ToLower(expected) {
 		return errors.New("Tier 2 bundle hash does not match the trusted index")
 	}
 	for _, file := range manifest.Files {
-		if err := remote.Remove(path.Join(root, file.Component, file.Filename)); err != nil {
+		if err := removeRemoteIfPresent(remote, path.Join(root, file.Component, file.Filename), false); err != nil {
 			return err
 		}
 	}
@@ -333,14 +346,39 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected stri
 		components[file.Component] = true
 	}
 	for component := range components {
-		if err := remote.RemoveDirectory(path.Join(root, component)); err != nil {
+		if err := removeRemoteIfPresent(remote, path.Join(root, component), true); err != nil {
 			return err
 		}
 	}
-	if err := remote.Remove(path.Join(root, "manifest.json")); err != nil {
+	if err := removeRemoteIfPresent(remote, path.Join(root, "manifest.json"), false); err != nil {
 		return err
 	}
-	return remote.RemoveDirectory(root)
+	return removeRemoteIfPresent(remote, root, true)
+}
+
+func removeRemoteIfPresent(remote remoteFS, name string, directory bool) error {
+	info, err := remote.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if directory {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("refusing to remove a non-directory or symlink")
+		}
+		err = remote.RemoveDirectory(name)
+	} else {
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("refusing to remove a non-regular file or symlink")
+		}
+		err = remote.Remove(name)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func (s *Store) connect(ctx context.Context) (remoteFS, error) {
