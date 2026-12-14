@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-14 16:24 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-14 16:27 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -42,3 +42,5 @@ On 2026-12-14 at 16:04 IST, `GOMAXPROCS=1 go test -p 1 -race -count=1 ./...` pas
 On 2026-12-14, the full `GOMAXPROCS=1 go test -p 1 -race -count=1 ./...`, `GOMAXPROCS=1 go vet ./...`, and `git diff --check` passed after adding an in-process aggregate local-space reservation per filesystem for SFTP fetches. The insufficient-space rejection and sufficient-space overlapping-fetch tests each passed 50 race-enabled repetitions. A corrupt-member retry test confirms failed fetches release their reservation and a later fetch can succeed after the remote member is repaired. These tests do not cover other Store processes, OS quota enforcement, or unrelated filesystem writers. Production eviction and offload remain disabled.
 
 Also on 2026-12-14, the full race-enabled daemon suite, `go vet`, and `git diff --check` passed with a partial SFTP-read outage test. The test interrupts a member read after 1 KiB, verifies the failed fetch leaves no staged files, and confirms a retry succeeds after the fixture clears the outage. Twenty race-enabled repetitions passed. This is an in-process fixture, not a real Luna network outage/restart test; durable reservation and production eviction remain disabled.
+
+On 2026-12-14 at 16:27 IST, the WorldTier durable-owner-pin PR's 179-test Python suite passed (one opt-in SSH class skipped in that run). Its separate loopback OpenSSH integration suite then passed all five tests, including competing pin/delete, remote-only deletion protection, restore, and SSH outage recovery. This used disposable local data and a temporary loopback sshd; it did not contact Luna, use Paper, or touch production world data. Production eviction and offload remain disabled.
