@@ -34,19 +34,8 @@ func CollectBtrfsSimpleQuota(ctx context.Context, runner CommandRunner, subvolum
 	if err := ctx.Err(); err != nil {
 		return Proof{}, err
 	}
-	resolved, err := filepath.EvalSymlinks(subvolumePath)
-	if err != nil {
-		return Proof{}, fmt.Errorf("resolve quota subvolume: %w", err)
-	}
-	if resolved != subvolumePath {
-		return Proof{}, errors.New("quota path must not traverse symlinks")
-	}
-	info, err := os.Stat(subvolumePath)
-	if err != nil {
-		return Proof{}, fmt.Errorf("stat quota subvolume: %w", err)
-	}
-	if !info.IsDir() {
-		return Proof{}, errors.New("quota path is not a directory")
+	if err := verifySubvolumePath(subvolumePath); err != nil {
+		return Proof{}, err
 	}
 
 	before, beforeDevice, err := collectSubvolume(ctx, runner, subvolumePath)
@@ -61,6 +50,9 @@ func CollectBtrfsSimpleQuota(ctx context.Context, runner CommandRunner, subvolum
 	if err != nil {
 		return Proof{}, fmt.Errorf("read Btrfs quota groups: %w", err)
 	}
+	if err := verifySubvolumePath(subvolumePath); err != nil {
+		return Proof{}, err
+	}
 	after, afterDevice, err := collectSubvolume(ctx, runner, subvolumePath)
 	if err != nil {
 		return Proof{}, err
@@ -72,6 +64,28 @@ func CollectBtrfsSimpleQuota(ctx context.Context, runner CommandRunner, subvolum
 		return Proof{}, err
 	}
 	return ParseBtrfsSimpleQuota(string(status), string(qgroups), before, expectedLimit, time.Now().UTC())
+}
+
+func verifySubvolumePath(subvolumePath string) error {
+	current := string(os.PathSeparator)
+	parts := strings.Split(strings.TrimPrefix(subvolumePath, current), current)
+	for i, part := range parts {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil {
+			return fmt.Errorf("inspect quota path component: %w", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("quota path must not traverse symlinks")
+		}
+		if i < len(parts)-1 && !info.IsDir() {
+			return errors.New("quota path parent is not a directory")
+		}
+		if i == len(parts)-1 && !info.IsDir() {
+			return errors.New("quota path is not a directory")
+		}
+	}
+	return nil
 }
 
 func collectSubvolume(ctx context.Context, runner CommandRunner, subvolumePath string) (Subvolume, string, error) {

@@ -23,6 +23,25 @@ type sequenceRunner struct {
 	index   int
 }
 
+type symlinkSwapRunner struct {
+	sequenceRunner
+	path string
+}
+
+func (r *symlinkSwapRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	output, err := r.sequenceRunner.Run(ctx, name, args...)
+	if name == btrfsCommand && len(args) > 0 && args[0] == "qgroup" {
+		moved := r.path + ".moved"
+		if renameErr := os.Rename(r.path, moved); renameErr != nil {
+			r.t.Fatalf("move quota path: %v", renameErr)
+		}
+		if linkErr := os.Symlink(moved, r.path); linkErr != nil {
+			r.t.Fatalf("replace quota path with symlink: %v", linkErr)
+		}
+	}
+	return output, err
+}
+
 func (r *sequenceRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
 	r.t.Helper()
 	if r.index >= len(r.results) {
@@ -95,6 +114,18 @@ func TestCollectBtrfsSimpleQuotaFailsClosed(t *testing.T) {
 		}
 		if runner.index != 0 {
 			t.Fatalf("ran %d commands for a symlink path", runner.index)
+		}
+	})
+
+	t.Run("path replaced with symlink during measurement", func(t *testing.T) {
+		path := makeSubvolumeDir(t)
+		base := collectorRunner(t, path, "256\n", "256\n", "256\n")
+		runner := &symlinkSwapRunner{sequenceRunner: *base, path: path}
+		if proof, err := CollectBtrfsSimpleQuota(context.Background(), runner, path, 80_000_000_000); err == nil || proof != (Proof{}) {
+			t.Fatalf("proof=%#v err=%v, want path-swap rejection", proof, err)
+		}
+		if runner.index != 5 {
+			t.Fatalf("ran %d commands after path swap, want no post-swap identity reads", runner.index)
 		}
 	})
 }
