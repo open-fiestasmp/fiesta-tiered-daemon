@@ -80,7 +80,7 @@ func ParseBtrfsSimpleQuota(statusOutput, qgroupOutput string, subvolume Subvolum
 	if err != nil {
 		return Proof{}, err
 	}
-	if status["Enabled"] != "yes" || status["Mode"] != "squota" || status["Inconsistent"] != "no" || status["Override limits"] != "no" {
+	if status["Enabled"] != "yes" || (status["Mode"] != "squota" && status["Mode"] != "squota (simplified accounting)") || status["Inconsistent"] != "no" || status["Override limits"] != "no" {
 		return Proof{}, errors.New("Btrfs simple quotas are disabled, inconsistent, overridden, or not active")
 	}
 
@@ -89,7 +89,7 @@ func ParseBtrfsSimpleQuota(statusOutput, qgroupOutput string, subvolume Subvolum
 	found := false
 	for _, line := range strings.Split(qgroupOutput, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 0 || fields[0] == "qgroupid" {
+		if len(fields) == 0 || strings.EqualFold(fields[0], "qgroupid") || isTableSeparator(fields) {
 			continue
 		}
 		id, ok := parseQgroupID(fields[0])
@@ -132,6 +132,15 @@ func ParseBtrfsSimpleQuota(statusOutput, qgroupOutput string, subvolume Subvolum
 		return Proof{}, errors.New("Btrfs qgroup for the expected subvolume is missing")
 	}
 	return proof, nil
+}
+
+func isTableSeparator(fields []string) bool {
+	for _, field := range fields {
+		if strings.Trim(field, "-") != "" {
+			return false
+		}
+	}
+	return true
 }
 
 func parseStatus(output, expectedPath string) (map[string]string, error) {

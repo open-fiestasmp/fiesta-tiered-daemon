@@ -40,6 +40,22 @@ func TestParseBtrfsSimpleQuota(t *testing.T) {
 	}
 }
 
+func TestParseBtrfsSimpleQuotaRealOutput(t *testing.T) {
+	subvolume, err := ParseBtrfsSubvolume("/srv/fiesta", "256\n", validSubvolume, "256\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := strings.Replace(validStatus, "Mode: squota", "Mode: squota (simplified accounting)", 1)
+	groups := "Qgroupid    Referenced    Exclusive  Max referenced  Max exclusive   Path \n" +
+		"--------    ----------    ---------  --------------  -------------   ---- \n" +
+		"0/5              16384        16384            none           none   <toplevel>\n" +
+		"0/256            16384        16384     80000000000           none   fiesta\n"
+	proof, err := ParseBtrfsSimpleQuota(status, groups, subvolume, 80_000_000_000, time.Now())
+	if err != nil || proof.UsedBytes() != 16384 {
+		t.Fatalf("proof = %#v, err = %v", proof, err)
+	}
+}
+
 func TestParseBtrfsSimpleQuotaFailsClosed(t *testing.T) {
 	tests := []struct {
 		name   string

@@ -69,3 +69,16 @@ pre-commit install
 GitHub Actions runs the race tests and `go vet` on pushes and pull requests.
 
 Tests use temporary synthetic files and SQLite databases. A passing test does not prove compatibility with Paper, remote restore latency, quota enforcement on the USA host, or production readiness.
+
+### Btrfs quota integration check
+
+The quota parser also has a disposable filesystem check. On Linux, it requires
+root, mount namespaces, loop devices and btrfs-progs with simple quota support.
+It creates a temporary image, checks the collector against real command output,
+and confirms the kernel rejects writes beyond the quota. It does not change
+any existing filesystem quotas.
+
+```sh
+go test -c -o /tmp/fiesta-osquota-test ./internal/osquota
+sudo tests/check-btrfs-quota.sh /tmp/fiesta-osquota-test
+```
