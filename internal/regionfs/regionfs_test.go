@@ -266,30 +266,30 @@ func TestCatalogFailureKeepsRegionFileVisibleAndBlocksOpen(t *testing.T) {
 	}
 }
 
-func TestCatalogFailureDoesNotBlockAnExistingLocalRegion(t *testing.T) {
+func TestCatalogFailureBlocksAnExistingPossiblyPartialRegion(t *testing.T) {
 	root, catalog, _ := fixture(t)
 	catalog.lookupErr = errors.New("marker index unavailable")
 	path := filepath.Join(root.backing, "r.0.0.mca")
-	content := []byte("local region remains readable")
+	content := []byte("partial local restore")
 	if err := os.WriteFile(path, content, 0600); err != nil {
 		t.Fatal(err)
 	}
 	node := lookupFile(t, root, "r.0.0.mca")
-	fh, _, errno := node.Open(context.Background(), syscall.O_RDONLY)
-	if errno != 0 {
-		t.Fatalf("local open with unavailable index failed: %v", errno)
+	for _, flags := range []uint32{syscall.O_RDONLY, syscall.O_WRONLY | syscall.O_TRUNC} {
+		if _, _, errno := node.Open(context.Background(), flags); errno != syscall.EIO {
+			t.Fatalf("open with unavailable index, flags %d: %v, want EIO", flags, errno)
+		}
 	}
-	defer fh.(fs.FileReleaser).Release(context.Background())
-	fd, ok := fh.(fs.FilePassthroughFder).PassthroughFd()
-	if !ok {
-		t.Fatal("local file did not provide a descriptor")
+	var out fuse.EntryOut
+	if _, _, _, errno := root.Create(context.Background(), "r.0.0.mca", syscall.O_CREAT|syscall.O_WRONLY|syscall.O_TRUNC, 0600, &out); errno != syscall.EIO {
+		t.Fatalf("create with unavailable index = %v, want EIO", errno)
 	}
-	got := make([]byte, len(content))
-	if n, err := syscall.Pread(fd, got, 0); err != nil || n != len(got) {
-		t.Fatalf("read local region: n=%d err=%v", n, err)
+	if errno := root.Unlink(context.Background(), "r.0.0.mca"); errno != syscall.EIO {
+		t.Fatalf("unlink with unavailable index = %v, want EIO", errno)
 	}
-	if string(got) != string(content) {
-		t.Fatalf("local content = %q, want %q", got, content)
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(content) {
+		t.Fatalf("partial local file changed: %q, %v", got, err)
 	}
 }
 
@@ -469,30 +469,15 @@ func TestUnlinkPreservesRemoteOnlyFileWhenRestoreFails(t *testing.T) {
 	}
 }
 
-func TestCatalogFailureKeepsLocalDirectoryEntriesVisible(t *testing.T) {
+func TestCatalogFailureBlocksIncompleteDirectoryListing(t *testing.T) {
 	root, catalog, _ := fixture(t)
 	catalog.listErr = errors.New("marker index unavailable")
 	localName := "r.2.3.mca"
 	if err := os.WriteFile(filepath.Join(root.backing, localName), []byte("local"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	stream, errno := root.Readdir(context.Background())
-	if errno != 0 {
-		t.Fatalf("local readdir with unavailable index failed: %v", errno)
-	}
-	defer stream.Close()
-	found := false
-	for stream.HasNext() {
-		entry, errno := stream.Next()
-		if errno != 0 {
-			t.Fatal(errno)
-		}
-		if entry.Name == localName {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("local region file disappeared from directory listing")
+	if _, errno := root.Readdir(context.Background()); errno != syscall.EIO {
+		t.Fatalf("readdir with unavailable index = %v, want EIO", errno)
 	}
 }
 
@@ -549,6 +534,46 @@ func TestFuseMountKeepsRemotePathVisibleUntilRestore(t *testing.T) {
 	}
 	if catalog.restores != 1 {
 		t.Fatalf("restore count = %d, want 1", catalog.restores)
+	}
+}
+
+func TestFuseMountRejectsRegionIOWhenCatalogIsUnavailable(t *testing.T) {
+	root, catalog, _ := fixture(t)
+	name := "r.0.0.mca"
+	partial := []byte("partial local restore")
+	if err := os.WriteFile(filepath.Join(root.backing, name), partial, 0600); err != nil {
+		t.Fatal(err)
+	}
+	catalog.lookupErr = errors.New("marker index unavailable")
+	catalog.listErr = catalog.lookupErr
+	mountpoint := t.TempDir()
+	server, err := Mount(mountpoint, root)
+	if err != nil {
+		t.Skipf("FUSE mount unavailable: %v", err)
+	}
+	defer func() {
+		if err := server.Unmount(); err != nil {
+			t.Errorf("unmount FUSE test: %v", err)
+		}
+		server.Wait()
+	}()
+
+	filename := filepath.Join(mountpoint, name)
+	if _, err := os.ReadFile(filename); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("read with unavailable catalog = %v, want EIO", err)
+	}
+	if err := os.WriteFile(filename, []byte("replacement"), 0600); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("write with unavailable catalog = %v, want EIO", err)
+	}
+	if err := os.Remove(filename); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("unlink with unavailable catalog = %v, want EIO", err)
+	}
+	if _, err := os.ReadDir(mountpoint); !errors.Is(err, syscall.EIO) {
+		t.Fatalf("readdir with unavailable catalog = %v, want EIO", err)
+	}
+	got, err := os.ReadFile(filepath.Join(root.backing, name))
+	if err != nil || string(got) != string(partial) {
+		t.Fatalf("backing file changed: %q, %v", got, err)
 	}
 }
 

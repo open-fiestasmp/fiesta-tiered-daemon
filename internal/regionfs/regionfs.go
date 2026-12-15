@@ -113,6 +113,9 @@ func (r *Root) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	if remote && lookupErr != nil {
 		return unavailableNode(ctx, r, name, out), 0
 	}
+	if lookupErr != nil && regionDataName(name) {
+		return unavailableNode(ctx, r, name, out), 0
+	}
 	if local != nil && !r.isBlocked(name) {
 		node := &fileNode{root: r, name: name}
 		out.Attr.FromStat(local)
@@ -146,14 +149,15 @@ func (r *Root) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 		}
 	}
 	remote, err := r.catalog.List(ctx)
-	if err == nil {
-		for _, item := range remote {
-			if validName(item.Name) {
-				if !validMeta(item.Name, item) {
-					return nil, syscall.EIO
-				}
-				entries[item.Name] = fuse.DirEntry{Name: item.Name, Mode: syscall.S_IFREG}
+	if err != nil {
+		return nil, syscall.EIO
+	}
+	for _, item := range remote {
+		if validName(item.Name) {
+			if !validMeta(item.Name, item) {
+				return nil, syscall.EIO
 			}
+			entries[item.Name] = fuse.DirEntry{Name: item.Name, Mode: syscall.S_IFREG}
 		}
 	}
 	names := make([]string, 0, len(entries))
@@ -176,18 +180,12 @@ func (r *Root) Create(ctx context.Context, name string, flags uint32, mode uint3
 	defer r.gate.RUnlock()
 	unlock := r.lockRegions(name)
 	defer unlock()
-	local, err := r.localFile(name)
-	if err != nil {
+	if _, err := r.localFile(name); err != nil {
 		return nil, nil, 0, fs.ToErrno(err)
 	}
 	_, remote, lookupErr := r.lookup(ctx, name)
 	if lookupErr != nil {
-		if remote || r.isBlocked(name) {
-			return nil, nil, 0, syscall.EIO
-		}
-		if local == nil || r.isBlocked(name) {
-			return nil, nil, 0, syscall.EIO
-		}
+		return nil, nil, 0, syscall.EIO
 	} else if remote {
 		if err := r.restoreFileLocked(ctx, name); err != nil {
 			return nil, nil, 0, syscall.EIO
@@ -329,6 +327,10 @@ func (n *fileNode) Getattr(ctx context.Context, _ fs.FileHandle, out *fuse.AttrO
 		metaAttr(unavailableMeta(n.name), &out.Attr)
 		return 0
 	}
+	if lookupErr != nil && regionDataName(n.name) {
+		metaAttr(unavailableMeta(n.name), &out.Attr)
+		return 0
+	}
 	if local != nil && !r.isBlocked(n.name) {
 		out.Attr.FromStat(local)
 		return 0
@@ -355,10 +357,7 @@ func (n *fileNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint3
 	}
 	_, remote, lookupErr := r.lookup(ctx, n.name)
 	if lookupErr != nil {
-		if remote || r.isBlocked(n.name) {
-			return nil, 0, syscall.EIO
-		}
-		if local == nil || r.isBlocked(n.name) {
+		if remote || regionDataName(n.name) || local == nil || r.isBlocked(n.name) {
 			return nil, 0, syscall.EIO
 		}
 	} else if remote {
