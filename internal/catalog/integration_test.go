@@ -508,6 +508,8 @@ type retirementPermit struct {
 func (p retirementPermit) Snapshot(context.Context) (eviction.Evidence, error) {
 	now := time.Now()
 	return eviction.Evidence{
+		AccessSnapshotAt: now, AccessVerified: true, TrackingStartedAt: now.Add(-6 * time.Hour),
+		RegionAccessAt:     now.Add(-5 * time.Hour),
 		ProximityBarrierAt: p.at, ProximityBarrierHeld: !p.deny,
 		PlayerSnapshotAt: now, PlayerSnapshotVerified: true,
 		EvictionGateAt: p.at, EvictionGateHeld: true, FDScanAt: now, FDScanVerified: true,
@@ -542,7 +544,7 @@ func TestRetirementRequiresGuardAndRecoversLostAcknowledgement(t *testing.T) {
 		t.Fatalf("retirements: %v, %v", records, err)
 	}
 	source := &lostRemovalAck{Store: f.store, fail: true}
-	retirer := &transfer.Retirer{Index: f.db, Store: source, Guard: retirementGuard{deny: true}}
+	retirer := &transfer.Retirer{Index: f.db, Store: source, Guard: retirementGuard{deny: true}, IdleTTL: time.Nanosecond}
 	if err := retirer.Retire(ctx, f.root, records[0]); err == nil {
 		t.Fatal("unguarded retirement succeeded")
 	}
@@ -583,7 +585,7 @@ func TestRetirementPreservesChangedLocalAndRemoteCopies(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.root, "entities", "r.-1.-1.mca"), make([]byte, 9000), 0600); err != nil {
 		t.Fatal(err)
 	}
-	retirer := &transfer.Retirer{Index: f.db, Store: f.store, Guard: retirementGuard{}}
+	retirer := &transfer.Retirer{Index: f.db, Store: f.store, Guard: retirementGuard{}, IdleTTL: time.Nanosecond}
 	if err := retirer.Retire(ctx, f.root, records[0]); err == nil {
 		t.Fatal("changed local copy allowed retirement")
 	}

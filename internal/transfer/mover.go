@@ -291,8 +291,13 @@ func (m *Mover) resumeReady(ctx context.Context, root string, region index.Regio
 	if err := verifyRemoteQuota(m.Tier2, evidence, m.now()); err != nil {
 		return Result{}, err
 	}
+	current, err := m.Index.Get(key)
+	if err != nil {
+		return Result{}, err
+	}
 	evidence.Now = m.now()
-	decision := eviction.EvaluateReadyRemoval(key, paths, evidence)
+	evidence.IdleTTL = m.idleTTL()
+	decision := eviction.EvaluateReadyRemoval(key, paths, current.LastAccessed, evidence)
 	if !decision.Eligible {
 		return Result{}, fmt.Errorf("%w: %s", ErrNotIdle, strings.Join(decision.Reasons, "; "))
 	}
@@ -356,6 +361,19 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 		}
 		return Result{}, cause
 	}
+	latest, err := permit.Snapshot(ctx)
+	if err != nil {
+		if begin {
+			return Result{}, abandon(fmt.Errorf("refresh Paper access history: %w", err))
+		}
+		return Result{}, fmt.Errorf("refresh Paper access history: %w", err)
+	}
+	// Keep the descriptor observation that preceded the source scan. The second
+	// snapshot refreshes access history and can only add open handles.
+	latest.FDScanAt = evidence.FDScanAt
+	latest.FDScanVerified = latest.FDScanVerified && evidence.FDScanVerified
+	latest.OpenFDPaths = append(latest.OpenFDPaths, evidence.OpenFDPaths...)
+	evidence = latest
 	if err := verifyRemoteQuota(m.Tier2, evidence, m.now()); err != nil {
 		if begin {
 			return Result{}, abandon(err)
@@ -393,10 +411,7 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 	evidence.Tier2HardLimit = quota.HardLimit
 	evidence.Tier2HighWater = quota.HighWater
 	candidate := makeCandidate(key, current.LastAccessed, current.Pinned, currentFiles, paths, now)
-	idleTTL := m.IdleTTL
-	if idleTTL <= 0 {
-		idleTTL = 4 * time.Hour
-	}
+	idleTTL := m.idleTTL()
 	evidence.IdleTTL = idleTTL
 	decision := eviction.Evaluate(candidate, evidence)
 	if !decision.Eligible {
@@ -440,6 +455,13 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 		return Result{}, fmt.Errorf("Tier 1 source was removed; durable Tier 2 commit remains pending: %w", err)
 	}
 	return Result{State: index.Warm, StoredBytes: stored.RawBytes, BundleHash: stored.BundleSHA256, Recovered: !begin}, nil
+}
+
+func (m *Mover) idleTTL() time.Duration {
+	if m.IdleTTL > 0 {
+		return m.IdleTTL
+	}
+	return 4 * time.Hour
 }
 
 func makeCandidate(key index.Key, accessed time.Time, pinned bool, files []index.BundleFile, paths []string, scannedAt time.Time) eviction.Candidate {

@@ -23,10 +23,11 @@ type RetirementIndex interface {
 // local copy under the same writer barriers used for eviction. All writers
 // and cleanup calls must share those barriers.
 type Retirer struct {
-	Index RetirementIndex
-	Store Tier2Store
-	Guard Guard
-	mu    sync.Mutex
+	Index   RetirementIndex
+	Store   Tier2Store
+	Guard   Guard
+	IdleTTL time.Duration
+	mu      sync.Mutex
 }
 
 func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retirement) (err error) {
@@ -89,7 +90,11 @@ func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retir
 		return err
 	}
 	evidence.Now = time.Now()
-	decision := eviction.EvaluateReadyRemoval(requested.Key, paths, evidence)
+	evidence.IdleTTL = r.IdleTTL
+	if evidence.IdleTTL <= 0 {
+		evidence.IdleTTL = 4 * time.Hour
+	}
+	decision := eviction.EvaluateReadyRemoval(requested.Key, paths, current.LastAccessed, evidence)
 	if !decision.Eligible {
 		return fmt.Errorf("retirement guard denied: %v", decision.Reasons)
 	}

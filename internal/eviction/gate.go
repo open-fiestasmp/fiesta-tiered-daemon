@@ -36,6 +36,10 @@ type Position struct {
 type Evidence struct {
 	Now                    time.Time
 	IdleTTL                time.Duration
+	AccessSnapshotAt       time.Time
+	AccessVerified         bool
+	TrackingStartedAt      time.Time
+	RegionAccessAt         time.Time
 	ProximityBarrierAt     time.Time
 	PlayerSnapshotAt       time.Time
 	PlayerSnapshotVerified bool
@@ -68,7 +72,7 @@ type Decision struct {
 // passes the dry-run gates. It does not collect evidence or mutate any state.
 func Evaluate(candidate Candidate, evidence Evidence) Decision {
 	var reasons []string
-	if evidence.Now.IsZero() || evidence.IdleTTL <= 0 || candidate.LastAccessed.IsZero() || candidate.LastAccessed.After(evidence.Now) || evidence.Now.Sub(candidate.LastAccessed) < evidence.IdleTTL {
+	if !accessCold(candidate.LastAccessed, evidence) {
 		reasons = append(reasons, "region is not verified idle beyond the configured TTL")
 	}
 	if candidate.Pinned {
@@ -148,8 +152,11 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 // quota growth and source-bundle scanning; the caller must independently
 // verify the remote object and have the source remover validate every file it
 // finds before unlinking it.
-func EvaluateReadyRemoval(key index.Key, paths []string, evidence Evidence) Decision {
+func EvaluateReadyRemoval(key index.Key, paths []string, lastAccessed time.Time, evidence Evidence) Decision {
 	var reasons []string
+	if !accessCold(lastAccessed, evidence) {
+		reasons = append(reasons, "region is not verified idle beyond the configured TTL")
+	}
 	if key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
 		reasons = append(reasons, "region dimension is invalid")
 	}
@@ -185,6 +192,20 @@ func EvaluateReadyRemoval(key index.Key, paths []string, evidence Evidence) Deci
 	}
 	sort.Strings(reasons)
 	return Decision{Eligible: len(reasons) == 0, Reasons: reasons}
+}
+
+func accessCold(indexAccess time.Time, evidence Evidence) bool {
+	if !fresh(evidence.Now, evidence.AccessSnapshotAt) || !evidence.AccessVerified ||
+		evidence.IdleTTL <= 0 || indexAccess.IsZero() || evidence.TrackingStartedAt.IsZero() {
+		return false
+	}
+	latest := indexAccess
+	for _, observed := range []time.Time{evidence.TrackingStartedAt, evidence.RegionAccessAt} {
+		if observed.After(latest) {
+			latest = observed
+		}
+	}
+	return !latest.After(evidence.Now) && evidence.Now.Sub(latest) >= evidence.IdleTTL
 }
 
 func fresh(now, observed time.Time) bool {

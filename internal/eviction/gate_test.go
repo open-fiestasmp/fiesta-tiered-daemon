@@ -39,6 +39,10 @@ func validInputs() (Candidate, Evidence) {
 	evidence := Evidence{
 		Now:                    now,
 		IdleTTL:                4 * time.Hour,
+		AccessSnapshotAt:       now.Add(-time.Second),
+		AccessVerified:         true,
+		TrackingStartedAt:      now.Add(-6 * time.Hour),
+		RegionAccessAt:         now.Add(-5 * time.Hour),
 		ProximityBarrierAt:     now.Add(-3 * time.Second),
 		PlayerSnapshotAt:       now.Add(-2 * time.Second),
 		PlayerSnapshotVerified: true,
@@ -67,6 +71,34 @@ func TestEvaluateAllowsCandidateExactlyAtHighWater(t *testing.T) {
 	decision := Evaluate(candidate, evidence)
 	if !decision.Eligible || len(decision.Reasons) != 0 {
 		t.Fatalf("decision = %#v, want eligible at exact high-water usage", decision)
+	}
+}
+
+func TestEvictionRequiresRecentHealthyPaperAccessHistory(t *testing.T) {
+	candidate, valid := validInputs()
+	for _, tc := range []struct {
+		name string
+		edit func(*Evidence)
+	}{
+		{"unverified", func(e *Evidence) { e.AccessVerified = false }},
+		{"stale", func(e *Evidence) { e.AccessSnapshotAt = e.Now.Add(-FreshEvidenceAge - time.Second) }},
+		{"unknown start", func(e *Evidence) { e.TrackingStartedAt = time.Time{} }},
+		{"recent restart", func(e *Evidence) { e.TrackingStartedAt = e.Now.Add(-time.Hour) }},
+		{"recent cached access", func(e *Evidence) { e.RegionAccessAt = e.Now.Add(-time.Minute) }},
+		{"future access", func(e *Evidence) { e.RegionAccessAt = e.Now.Add(time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			evidence := valid
+			tc.edit(&evidence)
+			for _, decision := range []Decision{
+				Evaluate(candidate, evidence),
+				EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, candidate.LastAccessed, evidence),
+			} {
+				if decision.Eligible || !containsReason(decision, "region is not verified idle beyond the configured TTL") {
+					t.Fatalf("unsafe access history accepted: %#v", decision)
+				}
+			}
+		})
 	}
 }
 
@@ -110,24 +142,24 @@ func TestEvaluateRequiresMatchingOSQuotaAndAvailableCapacity(t *testing.T) {
 
 func TestEvaluateReadyRemovalRequiresFreshBarriersAndClearDescriptors(t *testing.T) {
 	candidate, evidence := validInputs()
-	decision := EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, evidence)
+	decision := EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, candidate.LastAccessed, evidence)
 	if !decision.Eligible {
 		t.Fatalf("ready removal = %#v, want eligible", decision)
 	}
 	evidence.OpenFDPaths = []string{candidate.BundlePaths[0]}
-	decision = EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, evidence)
+	decision = EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, candidate.LastAccessed, evidence)
 	if decision.Eligible || !containsReason(decision, "Paper still has a bundle member open") {
 		t.Fatalf("ready removal with open handle = %#v", decision)
 	}
 	evidence.OpenFDPaths = nil
 	evidence.Players = []Position{{X: 0, Z: 0}}
-	decision = EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, evidence)
+	decision = EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, candidate.LastAccessed, evidence)
 	if decision.Eligible || !containsReason(decision, "a player is within 1000 blocks of the region") {
 		t.Fatalf("ready removal with nearby player = %#v", decision)
 	}
 	evidence.Players = []Position{{X: 100_000, Z: 100_000}}
 	evidence.ChunkyBarrierHeld = false
-	decision = EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, evidence)
+	decision = EvaluateReadyRemoval(candidate.Key, candidate.BundlePaths, candidate.LastAccessed, evidence)
 	if decision.Eligible || !containsReason(decision, "Chunky writer barrier is not held") {
 		t.Fatalf("ready removal without Chunky barrier = %#v", decision)
 	}

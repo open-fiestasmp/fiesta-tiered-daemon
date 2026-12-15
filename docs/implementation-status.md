@@ -106,3 +106,9 @@ This does not establish a historical idle period. Keep all writers stopped
 through reconciliation, bootstrap and verified FUSE mounting, and collect a
 full idle window before considering eviction. The command does not mount,
 transfer or remove world data. It has only been tested on disposable worlds.
+
+The held Paper control lease now supplies fresh region access history and the
+start of continuous healthy tracking. Both normal eviction and interrupted
+removal require a full idle window across Paper and the index. A Paper restart
+or tracking failure resets that window. The mover refreshes access evidence
+after the final source scan. The companion Paper change is required.

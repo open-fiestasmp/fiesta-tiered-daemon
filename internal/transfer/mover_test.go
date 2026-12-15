@@ -378,6 +378,10 @@ func newMoveFixture(t *testing.T) *moveFixture {
 	evidence := eviction.Evidence{
 		Now:                    now,
 		IdleTTL:                4 * time.Hour,
+		AccessSnapshotAt:       now,
+		AccessVerified:         true,
+		TrackingStartedAt:      now.Add(-6 * time.Hour),
+		RegionAccessAt:         now.Add(-5 * time.Hour),
 		ProximityBarrierAt:     now.Add(-3 * time.Second),
 		PlayerSnapshotAt:       now.Add(-2 * time.Second),
 		PlayerSnapshotVerified: true,

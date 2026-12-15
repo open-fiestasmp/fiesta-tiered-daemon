@@ -236,6 +236,15 @@ func (p *paperPermit) Snapshot(ctx context.Context) (eviction.Evidence, error) {
 	if err != nil || line != "HELD" {
 		return eviction.Evidence{}, errors.Join(errors.New("Paper no longer confirms the lease"), err)
 	}
+	line, err = p.exchange(ctx, "ACCESS")
+	if err != nil {
+		return eviction.Evidence{}, fmt.Errorf("read Paper access history: %w", err)
+	}
+	access, started, err := parsePaperAccess(line)
+	if err != nil {
+		return eviction.Evidence{}, err
+	}
+	accessAt := time.Now()
 	var open []string
 	for component, root := range p.roots {
 		var names []string
@@ -252,10 +261,30 @@ func (p *paperPermit) Snapshot(ctx context.Context) (eviction.Evidence, error) {
 	}
 	now := time.Now()
 	return eviction.Evidence{
+		AccessSnapshotAt: accessAt, AccessVerified: true,
+		TrackingStartedAt: started, RegionAccessAt: access,
 		ProximityBarrierAt: p.at, ProximityBarrierHeld: true,
 		PlayerSnapshotAt: now, PlayerSnapshotVerified: true,
 		EvictionGateAt: p.fuseAt, EvictionGateHeld: true, OpenFDPaths: open,
 	}, nil
+}
+
+func parsePaperAccess(line string) (time.Time, time.Time, error) {
+	parts := strings.Fields(line)
+	if len(parts) != 3 || parts[0] != "ACCESS" {
+		return time.Time{}, time.Time{}, errors.New("Paper did not verify access tracking")
+	}
+	access, errAccess := strconv.ParseInt(parts[1], 10, 64)
+	started, errStarted := strconv.ParseInt(parts[2], 10, 64)
+	if errAccess != nil || errStarted != nil || access < 0 || started <= 0 ||
+		access > 253402300799999 || started > 253402300799999 {
+		return time.Time{}, time.Time{}, errors.New("Paper returned invalid access history")
+	}
+	var last time.Time
+	if access != 0 {
+		last = time.UnixMilli(access)
+	}
+	return last, time.UnixMilli(started), nil
 }
 
 func (p *paperPermit) Close() error {

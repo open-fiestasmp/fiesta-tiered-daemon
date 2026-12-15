@@ -87,7 +87,8 @@ func TestGuardStackBlocksOpenRegionAndReleasesBarriers(t *testing.T) {
 		t.Fatal(err)
 	}
 	evidence.Now = time.Now()
-	decision := eviction.EvaluateReadyRemoval(key, []string{path}, evidence)
+	evidence.IdleTTL = 4 * time.Hour
+	decision := eviction.EvaluateReadyRemoval(key, []string{path}, time.Now().Add(-5*time.Hour), evidence)
 	if decision.Eligible || !strings.Contains(strings.Join(decision.Reasons, " "), "bundle member open") {
 		t.Fatalf("open region was not blocked: %#v", decision)
 	}

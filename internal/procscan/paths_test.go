@@ -24,8 +24,9 @@ func TestMountMappingProtectsOpenRegion(t *testing.T) {
 		t.Fatalf("mapped snapshot = %#v", mapped)
 	}
 	decision := eviction.EvaluateReadyRemoval(index.Key{Dimension: "overworld", RegionX: 1, RegionZ: 2},
-		[]string{"/backing/region/r.1.2.mca"}, eviction.Evidence{
-			Now: now, ProximityBarrierAt: now, ProximityBarrierHeld: true,
+		[]string{"/backing/region/r.1.2.mca"}, now.Add(-5*time.Hour), eviction.Evidence{
+			Now: now, IdleTTL: 4 * time.Hour, AccessSnapshotAt: now, AccessVerified: true,
+			TrackingStartedAt: now.Add(-6 * time.Hour), ProximityBarrierAt: now, ProximityBarrierHeld: true,
 			PlayerSnapshotAt: now, PlayerSnapshotVerified: true,
 			ChunkyBarrierAt: now, ChunkyBarrierHeld: true,
 			EvictionGateAt: now, EvictionGateHeld: true,

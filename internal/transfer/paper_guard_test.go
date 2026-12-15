@@ -20,6 +20,22 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/regionfs"
 )
 
+func TestParsePaperAccess(t *testing.T) {
+	for _, line := range []string{"HELD", "ERR access", "ACCESS -1 100", "ACCESS 10 0", "ACCESS 10 invalid", "ACCESS 10 100 extra", "ACCESS 999999999999999999999 100"} {
+		if _, _, err := parsePaperAccess(line); err == nil {
+			t.Errorf("accepted %q", line)
+		}
+	}
+	last, started, err := parsePaperAccess("ACCESS 0 1234567890000")
+	if err != nil || !last.IsZero() || started.UnixMilli() != 1234567890000 {
+		t.Fatalf("unknown access = %v, %v, %v", last, started, err)
+	}
+	last, _, err = parsePaperAccess("ACCESS 1234567890123 1234567890000")
+	if err != nil || last.UnixMilli() != 1234567890123 {
+		t.Fatalf("access = %v, %v", last, err)
+	}
+}
+
 func TestPaperStartupGateRejectsUnsafeFiles(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.Chmod(dir, 0700); err != nil {
@@ -126,7 +142,7 @@ func TestPaperGuardDisposable(t *testing.T) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command("java", "-XX:ActiveProcessorCount=2", "-Xms512M", "-Xmx1G",
-		"-Dfiesta.worldTier.controlDirectory="+control, "-jar", jar, "nogui")
+		"-Dfiesta.worldTier.controlDirectory="+control, "-Dfiesta.worldTier.accessTrackingEnabled=true", "-jar", jar, "nogui")
 	cmd.Dir, cmd.Stdout, cmd.Stderr = serverDir, log, log
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -195,6 +211,9 @@ func TestPaperGuardDisposable(t *testing.T) {
 	evidence, err := permit.Snapshot(ctx)
 	if err != nil || !evidence.ProximityBarrierHeld || !evidence.EvictionGateHeld || len(evidence.OpenFDPaths) != 1 {
 		t.Fatalf("held evidence: %+v, %v", evidence, err)
+	}
+	if !evidence.AccessVerified || evidence.TrackingStartedAt.IsZero() || evidence.TrackingStartedAt.After(time.Now()) {
+		t.Fatalf("missing Paper access evidence: %+v", evidence)
 	}
 	if client := os.Getenv("FIESTA_TEST_ADMISSION_CLIENT"); client != "" {
 		result := filepath.Join(base, "admission-held")
