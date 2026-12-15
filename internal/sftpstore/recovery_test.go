@@ -40,10 +40,16 @@ func TestHeldVerifiedRemoteSourceBlocksRemoval(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	otherStore := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
 	if err := store.RemoveVerified(ctx, key, manifest.BundleSHA256); err == nil {
 		t.Fatal("removed the source while its lease was held")
+	}
+	otherCtx, stop := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer stop()
+	if err := otherStore.RemoveVerified(otherCtx, key, manifest.BundleSHA256); err == nil {
+		t.Fatal("another store removed the leased source")
 	}
 	if err := lease.Close(); err != nil {
 		t.Fatal(err)

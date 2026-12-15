@@ -50,6 +50,24 @@ type openRemote func(context.Context) (remoteFS, error)
 
 const uploadHeadroomBytes uint64 = 1 << 20
 
+type regionLock struct {
+	gate chan struct{}
+	refs int
+}
+
+type regionLockID struct {
+	authority string
+	root      string
+	key       index.Key
+}
+
+var regionLocks = struct {
+	sync.Mutex
+	locks map[regionLockID]*regionLock
+}{locks: make(map[regionLockID]*regionLock)}
+
+var uploadGate = make(chan struct{}, 1)
+
 type Store struct {
 	root         string
 	authority    string
@@ -57,9 +75,6 @@ type Store struct {
 	accountRoot  string
 	open         openRemote
 	minFreeBytes int64
-	putMu        sync.Mutex
-	mu           sync.Mutex
-	locks        map[index.Key]chan struct{}
 }
 
 func New(config sftptransport.Config, accountRoot string) (*Store, error) {
@@ -89,7 +104,7 @@ func (s *Store) RemoteLocation() (string, string, string) {
 }
 
 func newStore(root string, open openRemote) *Store {
-	return &Store{root: root, open: open, locks: make(map[index.Key]chan struct{})}
+	return &Store{root: root, open: open}
 }
 
 func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (objectstore.Manifest, error) {
@@ -114,8 +129,15 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 		return objectstore.Manifest{}, err
 	}
 	defer remote.Close()
-	s.putMu.Lock()
-	defer s.putMu.Unlock()
+	select {
+	case uploadGate <- struct{}{}:
+		defer func() { <-uploadGate }()
+	case <-ctx.Done():
+		return objectstore.Manifest{}, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return objectstore.Manifest{}, err
+	}
 	final := s.objectPath(key)
 	if _, err := s.checkedObjectPath(remote, key); err == nil {
 		existing, verifyErr := verifyRemote(ctx, remote, final, key)
@@ -457,18 +479,42 @@ func (s *Store) checkedObjectPath(remote remoteFS, key index.Key) (string, error
 }
 
 func (s *Store) lock(ctx context.Context, key index.Key) (func(), error) {
-	s.mu.Lock()
-	gate := s.locks[key]
-	if gate == nil {
-		gate = make(chan struct{}, 1)
-		gate <- struct{}{}
-		s.locks[key] = gate
+	if s == nil || s.root == "" {
+		return nil, errors.New("SFTP store is not initialized")
 	}
-	s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	id := regionLockID{authority: s.authority, root: s.root, key: key}
+	regionLocks.Lock()
+	lock := regionLocks.locks[id]
+	if lock == nil {
+		lock = &regionLock{gate: make(chan struct{}, 1)}
+		regionLocks.locks[id] = lock
+	}
+	lock.refs++
+	regionLocks.Unlock()
+	releaseRef := func() {
+		regionLocks.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(regionLocks.locks, id)
+		}
+		regionLocks.Unlock()
+	}
 	select {
-	case <-gate:
-		return func() { gate <- struct{}{} }, nil
+	case lock.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-lock.gate
+			releaseRef()
+			return nil, err
+		}
+		return func() {
+			<-lock.gate
+			releaseRef()
+		}, nil
 	case <-ctx.Done():
+		releaseRef()
 		return nil, ctx.Err()
 	}
 }

@@ -532,6 +532,34 @@ func TestRemoteOperationsRejectSymlinkedParentsAndMissingRoot(t *testing.T) {
 	}
 }
 
+func TestRegionLocksReleaseAfterCancellationAndUse(t *testing.T) {
+	store := newStore("/tier2", nil)
+	ctx := context.Background()
+	for x := int64(0); x < 100; x++ {
+		key := index.Key{Dimension: "overworld", RegionX: x}
+		unlock, err := store.lock(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cancelled, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := store.lock(cancelled, key); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled lock = %v", err)
+		}
+		waiting, stop := context.WithTimeout(ctx, time.Millisecond)
+		if _, err := store.lock(waiting, key); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("blocked lock = %v", err)
+		}
+		stop()
+		unlock()
+	}
+	regionLocks.Lock()
+	defer regionLocks.Unlock()
+	if len(regionLocks.locks) != 0 {
+		t.Fatalf("unused region locks retained: %d", len(regionLocks.locks))
+	}
+}
+
 func TestFetchPreservesMinimumLocalReserve(t *testing.T) {
 	source, key, _ := fixture(t)
 	remoteRoot := t.TempDir()
