@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-14 22:53 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-15 05:54 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -52,3 +52,5 @@ On 2026-12-14 at 17:37 IST, the full race-enabled Go suite and `go vet ./...` pa
 On 2026-12-14 at 18:20 IST, `GOMAXPROCS=1 go test -p 1 -race -count=1 ./...`, `GOMAXPROCS=1 go vet ./...`, and `git diff --check` passed after adding the read-only Btrfs quota collector. Tests cover the success path, quota-disabled failure, command errors, symlink rejection, and subvolume identity change during measurement. This collector is not connected to production eviction and was not run on Luna.
 
 On 2026-12-14 at 22:53 IST, the collector now rechecks each path component with `lstat` after reading quota status and qgroups. A synthetic race fixture swaps the configured path to a symlink during collection and verifies that no proof is returned. The full `GOMAXPROCS=1 go test -p 1 -race -count=1 ./...`, `GOMAXPROCS=1 go vet ./...`, and `git diff --check` passed. This narrows a path-replacement window in the isolated collector; it does not eliminate arbitrary hostile filesystem races and is not a live Luna quota check or production integration.
+
+On 2026-12-15 at 05:54 IST, the full race-enabled Go suite, `go vet ./...`, and `git diff --check` passed after adding lost-acknowledgement retries for deletion of a bundle member, component directory, manifest, and object root. The synthetic tests verify retry cleanup and that Tier 1 source files remain unchanged. They use a local filesystem adapter; no live Luna data was removed and production eviction remains disabled.

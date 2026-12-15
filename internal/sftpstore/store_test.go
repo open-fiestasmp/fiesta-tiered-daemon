@@ -17,9 +17,10 @@ import (
 )
 
 type localRemote struct {
-	root            string
-	freeBytes       uint64
-	loseRemoveAckOn string
+	root                     string
+	freeBytes                uint64
+	loseRemoveAckOn          string
+	loseRemoveDirectoryAckOn string
 }
 
 func (r *localRemote) local(name string) string {
@@ -65,8 +66,17 @@ func (r *localRemote) Remove(name string) error {
 	}
 	return nil
 }
-func (r *localRemote) RemoveDirectory(name string) error { return os.Remove(r.local(name)) }
-func (r *localRemote) RemoveAll(name string) error       { return os.RemoveAll(r.local(name)) }
+func (r *localRemote) RemoveDirectory(name string) error {
+	if err := os.Remove(r.local(name)); err != nil {
+		return err
+	}
+	if name == r.loseRemoveDirectoryAckOn {
+		r.loseRemoveDirectoryAckOn = ""
+		return errors.New("injected lost SFTP remove-directory acknowledgement")
+	}
+	return nil
+}
+func (r *localRemote) RemoveAll(name string) error { return os.RemoveAll(r.local(name)) }
 func (r *localRemote) Chmod(name string, mode os.FileMode) error {
 	return os.Chmod(r.local(name), mode)
 }
@@ -270,6 +280,68 @@ func TestRemoveVerifiedResumesAfterLostManifestAcknowledgement(t *testing.T) {
 	}
 	if _, err := remote.Lstat(store.objectPath(key)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("object directory remains after retry: %v", err)
+	}
+}
+
+func TestRemoveVerifiedResumesAfterLostComponentDirectoryAcknowledgement(t *testing.T) {
+	source, key, want := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objectRoot := store.objectPath(key)
+	remote.loseRemoveDirectoryAckOn = path.Join(objectRoot, manifest.Files[0].Component)
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("first removal hid the lost component-directory acknowledgement")
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("retry did not finish partial cleanup: %v", err)
+	}
+	if _, err := remote.Lstat(objectRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("object directory remains after retry: %v", err)
+	}
+	for relative, expected := range want {
+		got, err := os.ReadFile(filepath.Join(source, filepath.FromSlash(relative)))
+		if err != nil || string(got) != string(expected) {
+			t.Fatalf("source changed while remote cleanup ran for %s: %v", relative, err)
+		}
+	}
+}
+
+func TestRemoveVerifiedIsIdempotentAfterLostRootDirectoryAcknowledgement(t *testing.T) {
+	source, key, want := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	objectRoot := store.objectPath(key)
+	remote.loseRemoveDirectoryAckOn = objectRoot
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("first removal hid the lost root-directory acknowledgement")
+	}
+	if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("retry after the object was removed: %v", err)
+	}
+	if _, err := remote.Lstat(objectRoot); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("object directory remains after retry: %v", err)
+	}
+	for relative, expected := range want {
+		got, err := os.ReadFile(filepath.Join(source, filepath.FromSlash(relative)))
+		if err != nil || string(got) != string(expected) {
+			t.Fatalf("source changed while remote cleanup ran for %s: %v", relative, err)
+		}
 	}
 }
 
