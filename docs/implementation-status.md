@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-15 05:54 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-15 11:11 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -16,7 +16,8 @@ Updated 2026-12-15 05:54 IST. This repository is an isolated prototype. It is no
 - A FUSE prototype that favors durable remote markers over partial local restores, serializes operations by region, and requires a startup-recovery preflight before mounting. Remote-only unlinks restore the complete region before deleting the requested local member, then sync the parent directory; failed restores preserve the remote marker.
 - An isolated Tier 1-to-Tier 2 transfer coordinator with retry paths for interrupted copies and removals. It revalidates the bundle under the guard, checks the access timestamp atomically when publishing the ready marker, verifies the complete Tier 2 bundle, and leaves the source authoritative until that marker is durable. Synthetic tests cover denied gates, staged-copy source changes, access races, and recovery after a partial unlink.
 - A Chunky lock adapter that uses the same whole-file POSIX record lock as FiestaChunky's Java `FileChannel` task lock. `ChunkyGuard` holds this lock together with the player/FUSE guard through source removal. The Go lock was tested across processes and against a Java `FileChannel` probe.
-- A side-effect-free eviction gate evaluator. It trusts caller-supplied snapshots; the caller must hold player movement, FUSE/Paper file-access, and Chunky-writer barriers while final validation and removal run. It now requires a fresh parsed OS-quota proof equal to the 80 GB hard cap with capacity for the candidate; no live quota collector exists, so missing evidence blocks eviction.
+- A Linux descriptor scanner reads both open descriptors and file mappings through a pidfd-protected process check. A guard adapter translates verified Paper-visible mount paths to backing paths while the base Paper permit is held. It fails on scan errors and requires the base guard to verify the process and mount topology. No live Paper guard or mount configuration is supplied.
+- A side-effect-free eviction gate evaluator. It trusts caller-supplied snapshots; the caller must hold player movement, FUSE/Paper file-access, and Chunky-writer barriers while final validation and removal run. It now requires a fresh parsed OS-quota proof equal to the 80 GB hard cap with capacity for the candidate; the quota collector is not connected to a live daemon, so missing evidence blocks eviction.
 - An index query that enumerates unfinished moves and a startup reconciler that can finish interrupted Tier 1-to-Tier 2 operations before the FUSE mount preflight. The mount-catalog wrapper fails closed on reconciliation errors, and the reconciler deliberately blocks unresolved Tier 3 and recall states because those recovery paths are not implemented.
 - Tier 3 has no credentials or transport and is disabled in the index.
 
@@ -24,7 +25,7 @@ Updated 2026-12-15 05:54 IST. This repository is an isolated prototype. It is no
 
 - A production catalog that connects the SQLite index, FUSE, SFTP store, and transfer coordinator. No remote handshake, live host quota, shared staging accounting, or remote crash durability has been tested.
 - Production catalog wiring for startup reconciliation and crash recovery across all transfer and restore phases. The helper currently handles Tier 1-to-Tier 2 moves only; Tier 3 and recall states keep mount blocked.
-- A daemon process, service unit, safe Paper helper plugin, player-movement IPC, live Chunky lock path/configuration, live proximity/file-descriptor collectors, or production catalog wiring for the SFTP store.
+- A daemon process, service unit, safe Paper helper plugin, player-movement IPC, live Chunky lock path/configuration, live proximity collection, verified Paper process/mount wiring, or production catalog wiring for the SFTP store.
 - A production guard, scheduler, and live-root wiring. The local source remover assumes caller-held player/FUSE/Chunky barriers and is only tested against temporary fixtures.
 - Live staging-root configuration and scheduling, integration that makes every writer reserve from the same index, and an operating-system quota on the USA host. Until these pieces are in place, the shared hard cap is not enforced.
 - A durable local-space reservation shared by concurrent region recalls.
@@ -54,3 +55,5 @@ On 2026-12-14 at 18:20 IST, `GOMAXPROCS=1 go test -p 1 -race -count=1 ./...`, `G
 On 2026-12-14 at 22:53 IST, the collector now rechecks each path component with `lstat` after reading quota status and qgroups. A synthetic race fixture swaps the configured path to a symlink during collection and verifies that no proof is returned. The full `GOMAXPROCS=1 go test -p 1 -race -count=1 ./...`, `GOMAXPROCS=1 go vet ./...`, and `git diff --check` passed. This narrows a path-replacement window in the isolated collector; it does not eliminate arbitrary hostile filesystem races and is not a live Luna quota check or production integration.
 
 On 2026-12-15 at 05:54 IST, the full race-enabled Go suite, `go vet ./...`, and `git diff --check` passed after adding lost-acknowledgement retries for deletion of a bundle member, component directory, manifest, and object root. The synthetic tests verify retry cleanup and that Tier 1 source files remain unchanged. They use a local filesystem adapter; no live Luna data was removed and production eviction remains disabled.
+
+On 2026-12-15 at 11:11 IST, the full race-enabled Go suite, `go vet ./...`, and `git diff --check` passed after adding the Linux descriptor scanner and guard adapter. Tests used real local processes and file mappings, including deleted files, and checked path translation and failed process scans. These tests do not establish Paper movement barriers or live FUSE topology. No production eviction was enabled.
