@@ -52,16 +52,10 @@ func (m *Mover) RecoverOffline(ctx context.Context, root string, key index.Key) 
 		if err != nil || !sameBundleFiles(current, files) {
 			return errors.Join(errors.New("unready move source differs from the durable manifest"), err)
 		}
-		stored, err := m.Tier2.Verify(ctx, key, region.SHA256)
-		if err == nil {
-			if !sameObjectFiles(stored, files) || stored.RawBytes != bytes {
-				return errors.New("unready Tier 2 copy differs from the durable manifest")
-			}
-			if err := m.Tier2.RemoveVerified(ctx, key, region.SHA256); err != nil && !errors.Is(err, objectstore.ErrObjectAbsent) {
-				return fmt.Errorf("remove verified unready Tier 2 copy: %w", err)
-			}
-		} else if !errors.Is(err, objectstore.ErrObjectAbsent) {
-			return fmt.Errorf("inspect unready Tier 2 copy: %w", err)
+		// RemoveVerified checks the trusted bundle hash and can finish an
+		// interrupted removal of a previously verified SFTP object.
+		if err := m.Tier2.RemoveVerified(ctx, key, region.SHA256); err != nil && !errors.Is(err, objectstore.ErrObjectAbsent) {
+			return fmt.Errorf("remove verified unready Tier 2 copy: %w", err)
 		}
 		reservation, err := m.Index.GetReservation(reservationID(key))
 		if err == nil {

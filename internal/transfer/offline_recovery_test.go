@@ -98,6 +98,10 @@ func (missingMemberStore) Verify(context.Context, index.Key, string) (objectstor
 	return objectstore.Manifest{}, os.ErrNotExist
 }
 
+func (missingMemberStore) RemoveVerified(context.Context, index.Key, string) error {
+	return os.ErrNotExist
+}
+
 func TestOfflineRecoveryRequiresGuard(t *testing.T) {
 	f := newMoveFixture(t)
 	beginUnreadyMove(t, f, true)
