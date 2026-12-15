@@ -80,17 +80,16 @@ type trackedFile struct {
 
 func (f *trackedFile) Release(ctx context.Context) syscall.Errno {
 	f.once.Do(func() {
-		// Keep the handle visible to eviction until the final access time is
-		// durable. A failed update blocks eviction of this region.
-		f.root.gate.RLock()
-		defer f.root.gate.RUnlock()
+		// Releases must not wait on the eviction gate. Keep the handle visible
+		// until its final access time is recorded or marked as failed.
+		f.root.handleMu.Lock()
+		defer f.root.handleMu.Unlock()
 		if err := f.root.recordAccess(context.Background(), f.name); err != nil {
 			f.err = syscall.EIO
 		}
 		if errno := f.file.(fs.FileReleaser).Release(ctx); errno != 0 {
 			f.err = errno
 		}
-		f.root.handleMu.Lock()
 		if f.root.handleNames[f.name] <= 1 {
 			delete(f.root.handleNames, f.name)
 		} else {
@@ -101,7 +100,6 @@ func (f *trackedFile) Release(ctx context.Context) syscall.Errno {
 		} else {
 			f.root.handles[f.id]--
 		}
-		f.root.handleMu.Unlock()
 	})
 	return f.err
 }
