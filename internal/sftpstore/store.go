@@ -133,6 +133,15 @@ func newStore(root string, open openRemote) *Store {
 }
 
 func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (result objectstore.Manifest, err error) {
+	return s.PutBounded(ctx, dimensionRoot, key, 0)
+}
+
+// PutBounded rejects a bundle over maxBytes before creating remote staging.
+// A zero limit leaves the ordinary quota checks in charge.
+func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.Key, maxBytes int64) (result objectstore.Manifest, err error) {
+	if maxBytes < 0 {
+		return objectstore.Manifest{}, errors.New("negative bundle limit")
+	}
 	if err := validKey(key); err != nil {
 		return objectstore.Manifest{}, err
 	}
@@ -148,6 +157,9 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (r
 	manifest, err := makeManifest(key, files)
 	if err != nil {
 		return objectstore.Manifest{}, err
+	}
+	if maxBytes > 0 && manifest.RawBytes > maxBytes {
+		return objectstore.Manifest{}, errors.New("region bundle exceeds the requested limit")
 	}
 	remote, err := s.connect(ctx)
 	if err != nil {

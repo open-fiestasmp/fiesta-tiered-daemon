@@ -11,10 +11,10 @@ It is not connected to either live server. Do not mount it over a world or enabl
 - `internal/bundle` scans terrain, entity, POI, and oversized-chunk files for one region. It rejects symlinks, changing files, invalid region headers, missing `.mcc` files referenced by a region header, and non-canonical filenames.
 - `internal/osquota` validates that `btrfs inspect-internal rootid`, `btrfs subvolume show`, the subvolume-root inode, and the `btrfs quota status` path identify the same isolated target, then parses Btrfs simple-quota status and qgroup output for it. Its read-only collector uses fixed absolute command paths and checks subvolume identity before and after measurement. It rejects disabled or inconsistent quotas, other accounting modes, mismatched limits, and malformed data. It is not called by a live daemon. The quota proof must come from a dedicated subvolume containing all Fiesta-managed data, not only the world-region object directory.
 - `internal/eviction` is a side-effect-free, deny-by-default gate evaluator for idle time, pins, fresh player/descriptor/quota evidence, held movement/FUSE and Chunky-writer barriers, validated bundles and headers, and Tier 2 high-water accounting including Git staging. Eviction also requires a fresh OS quota proof matching the configured hard limit and enough measured capacity for the candidate bundle. The caller must supply a proof for the dedicated subvolume that covers all Fiesta-managed storage.
-- `internal/transfer` contains an isolated Tier 1-to-Tier 2 coordinator. It stages and verifies a complete bundle, rechecks the source under held safety barriers, conditionally publishes a durable ready marker against the last-access timestamp, removes source files through an idempotent filesystem adapter, and resumes interrupted cleanup. Its startup reconciler recovers interrupted Tier 2 moves and, when configured with the shared restorer, interrupted Tier 2 recalls before mount. Unsupported states fail closed. `internal/chunkylock` and `ChunkyGuard` hold a cross-process lock compatible with FiestaChunky's Java `FileChannel` lock across the transfer guard. They are not wired to a production guard, scheduler, remote transport, or service.
+- `internal/transfer` contains an isolated Tier 1-to-Tier 2 coordinator. It stages and verifies a complete bundle, rechecks the source under held safety barriers, conditionally publishes a durable ready marker against the last-access timestamp, removes source files through an idempotent filesystem adapter, and resumes interrupted cleanup. Its startup reconciler recovers interrupted Tier 2 moves and, when configured with the shared restorer, interrupted Tier 2 recalls before mount. Unsupported states fail closed. `internal/chunkylock` and `ChunkyGuard` hold a cross-process lock compatible with FiestaChunky's Java `FileChannel` lock across the transfer guard. The runtime assembles these guards for explicit pilots. No production service or scheduler is configured.
 - `internal/catalog` connects the durable index to each FUSE component. It validates remote markers and manifests before mount, records access on open and release, and recalls a whole region before creating a new member. `internal/recall` verifies the staged bundle and installs files without overwriting existing files, syncing file data and directories before publishing the local state. All component catalogs must share one restorer.
 - `internal/objectstore` stages and verifies complete region bundles on a local filesystem, then publishes them by directory rename. Fetch returns a verified temporary bundle for a later installer. Fetch, verify, put, and delete serialize by region within the daemon process, preventing cleanup from removing an object while a recall copies it. It is not connected to SSH/SFTP or a remote host, and it does not independently enforce the shared Tier 2 quota.
-- `internal/sftptransport` authenticates with a local SSH identity and a required pinned SHA-256 host-key fingerprint. It refuses servers without `fsync@openssh.com` and `posix-rename@openssh.com`. `internal/sftpstore` implements Tier 2 bundle put, verification, fetch, and verified removal over SFTP; uploads are read back and hashed before returning, and fetch rechecks the manifest and every member. Fetch uses the local-space ledger described below. Uncoordinated filesystem writers can still consume the reserve. These adapters are not wired to a daemon or live host.
+- `internal/sftptransport` authenticates with a local SSH identity and a required pinned SHA-256 host-key fingerprint. It refuses servers without `fsync@openssh.com` and `posix-rename@openssh.com`. `internal/sftpstore` implements Tier 2 bundle put, verification, fetch, and verified removal over SFTP; uploads are read back and hashed before returning, and fetch rechecks the manifest and every member. Fetch uses the local-space ledger described below. Uncoordinated filesystem writers can still consume the reserve. The runtime can use the SFTP adapter after verifying the remote quota. It is not configured on a live host.
 - `internal/tier3archive` packs and restores complete region bundles as Zstd level-19 archives with a checked manifest. It includes terrain, entities, POI, and referenced `.mcc` files, rejects unexpected archive paths and member hashes, and checks the local disk reserve before extraction. It only creates or reads local archive files; it has no rclone uploader, Google Drive authentication, remote quota reconciliation, or Tier 3 enable script.
 - The index includes byte reservations with an 30,000,000,000-byte Tier 2 hard limit and a 28,000,000,000-byte high-water mark. It tracks externally measured bytes such as Git staging in the same arithmetic, and Tier 2 and Tier 3 reservations fail closed if that measurement is absent or more than 60 seconds old. Tier 3 can atomically settle a reservation with measured bytes for the Fiesta archive prefix and the rest of the Drive account; no remote measurement caller is wired yet. Noncritical reservations stop at high water; critical recalls may use the remaining hard-limit space.
 - `internal/quota` can measure configured staging roots and refresh the Tier 2 external-usage snapshot. The walk rejects symlinks, overlapping roots, filesystem-boundary crossings, and files that change during the scan.
@@ -34,7 +34,7 @@ it with `DescriptorGuard`, then the Chunky and quota guards. Supply the actual
 mounted `regionfs.Root` instances and a private control directory shared with
 the opt-in Paper control. Mount identity checks require Linux support for
 unique mount IDs. The older `FUSEGuard` is a lower-level adapter.
-No production caller uses these guards.
+The runtime assembles these guards for explicit pilots. No production service uses them.
 
 For a move to a remote tier, the caller must:
 
@@ -50,11 +50,47 @@ For recall, reserve local space first, fetch the entire bundle to a temporary di
 
 Offline recovery requires the daemon lifecycle lock, the Paper startup lock, the Chunky writer lock, a stopped managed Paper service, and backing roots without FUSE mounts. All other writers must be excluded by the operator. Hold the lifecycle lock through the entire daemon and mount lifetime. These checks are not configured for production.
 
+### Guarded runtime and explicit pilot
+
+`cmd/fiesta-tier-runtime` assembles the recovery, catalog, FUSE mounts and
+guards. It has no automatic eviction scheduler. `serve -config /absolute/private.json
+-execute` requires a stopped managed Paper service, a bootstrapped index,
+empty visible component directories, and a verified dedicated 30 GB remote
+quota. Prepare and independently review the world layout and all writer
+barriers before starting it. It does not move or reconfigure live worlds.
+The backing and staging directories must share a filesystem. The state,
+staging and control directories must be private. See the bootstrap command
+and Paper integration instructions before preparing an isolated world.
+
+The private JSON config takes `state_directory`, `staging_root`,
+`control_directory`, `chunky_lock`, `paper_service`, `backing`, `visible`,
+`min_free_bytes`, `allow_pilot`, and `remote`. Both directory maps contain
+`overworld`, `nether`, and `end`. Each dimension has `region`, `entities`,
+and `poi` directories. The remote object takes `address`, `username`,
+`identity_file`, `host_key_sha256`, `host_key_algorithm`, `tier_root`, and
+`account_root`. Keep the owned config file at mode 0600 outside Git. Use a
+trusted host fingerprint and a minimum local reserve of 15 GiB.
+
+After all mounts are ready, start the managed Paper service through its
+patched startup gate. Keep `allow_pilot` false until a reviewed pilot is
+approved. When explicitly enabled, the private same-user socket accepts
+`pilot -state /absolute/state -dimension overworld -x REGION_X -z REGION_Z
+-execute`. One request can move at most one 64 MiB bundle. It requires four
+hours of idle evidence, a fresh quota proof, and the live Paper, descriptor,
+FUSE and Chunky barriers. New regions are indexed during the next offline
+startup. Local access timestamps are reset conservatively on startup. Failed staged moves require guarded recovery before mounting again.
+The runtime has no automatic retirement or scheduling.
+
+Stop Paper and other writers before stopping the runtime. If unmounting fails
+or Paper is still running, the process retains its mounts and retries cleanup.
+Do not forcibly terminate it or start a second runtime. The command is not
+installed or enabled on the production server.
+
 `startup.StartMounts` holds a lifecycle lease while any of its mounts remain active. It checks all paths before mounting and unwinds partial startup in reverse order. If an unmount fails, retain the returned `MountSet` and retry `Close` after resolving the failure. Closing the owner waits for the mounts to close. This helper has no production caller.
 
 FUSE handle releases can finish while the eviction gate is held. A handle remains visible to the gate until its final access timestamp is recorded; a failed record blocks eviction. SFTP region operations share a process-wide lock for the same pinned account and root. Other processes still require an independent writer barrier.
 
-The coordinator requires a quota proof bound to the same pinned host, account, and Tier 2 root as the store before removing source files. The remote quota guard collects the proof before taking the Paper and Chunky barriers, and rejects it if it expires. The coordinator is only an isolated prototype: its production guard, remote transport, scheduler, and startup reconciler are not wired to a production catalog. The source remover requires caller-held barriers and has only been exercised against temporary fixtures. The Chunky lock adapter is tested against separate Go processes and Java `FileChannel`, but has no live lock path or production caller. These tests do not establish that transfers run today or that Paper, quota, player, and FUSE barriers can be safely acquired in production.
+The coordinator requires a quota proof bound to the same pinned host, account, and Tier 2 root as the store before removing source files. The remote quota guard collects the proof before taking the Paper and Chunky barriers, and rejects it if it expires. The runtime connects the coordinator, remote transport, startup reconciler and catalog. It has no scheduler or production service configuration. The source remover requires caller-held barriers and has only been exercised against temporary fixtures. The Chunky lock adapter is tested against separate Go processes and Java `FileChannel`. These tests do not establish that transfers run today or that Paper, quota, player, and FUSE barriers can be safely acquired in production.
 
 ## Blockers before a production trial
 

@@ -19,6 +19,23 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
 
+func TestPutBoundedRejectsBeforeConnecting(t *testing.T) {
+	source, key, _ := fixture(t)
+	connected := false
+	store := newStore("/test", func(context.Context) (remoteFS, error) {
+		connected = true
+		return nil, errors.New("unexpected connection")
+	})
+	for _, limit := range []int64{-1, 1} {
+		if _, err := store.PutBounded(context.Background(), source, key, limit); err == nil {
+			t.Fatalf("accepted limit %d", limit)
+		}
+	}
+	if connected {
+		t.Fatal("oversized bundle connected to remote storage")
+	}
+}
+
 func TestPutRequiresMatchingRemoteQuotaBeforeCreatingStage(t *testing.T) {
 	source, key, _ := fixture(t)
 	account := "/srv/fiesta"

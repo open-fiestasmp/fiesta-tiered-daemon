@@ -554,6 +554,18 @@ func (s *Store) SetLastAccessed(key Key, at time.Time) error {
 	return requireOne(result, err)
 }
 
+// MarkLocalObserved resets idle evidence after an offline inventory. A world
+// may have been used without the tier mounts before this startup.
+func (s *Store) MarkLocalObserved(dimension string, at time.Time) error {
+	if err := validateKey(Key{Dimension: dimension}); err != nil || at.IsZero() {
+		return errors.New("valid dimension and observation time are required")
+	}
+	_, err := s.db.Exec(`UPDATE regions SET last_accessed=MAX(last_accessed,?)
+		WHERE dimension=? AND tier=1 AND state='ACTIVE' AND remote_ready=0 AND pending_ready=0`,
+		unix(at), dimension)
+	return err
+}
+
 func (s *Store) SetPinned(key Key, pinned bool) error {
 	if err := validateKey(key); err != nil {
 		return err

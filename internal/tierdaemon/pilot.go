@@ -1,0 +1,112 @@
+//go:build linux
+
+package tierdaemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"time"
+
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/procscan"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/quota"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
+)
+
+// PilotMaxBytes bounds an individual explicitly requested transfer.
+const PilotMaxBytes int64 = 64 << 20
+
+// Pilot moves at most one region bundle. There is no automatic candidate
+// selection or scheduling. Paper and all other world writers must use the
+// verified integration and barriers, even when AllowPilot is enabled.
+func (r *Runtime) Pilot(ctx context.Context, key index.Key) (transfer.Result, error) {
+	if r == nil {
+		return transfer.Result{}, errors.New("runtime is required")
+	}
+	r.lifetime.RLock()
+	defer r.lifetime.RUnlock()
+	r.pilot.Lock()
+	defer r.pilot.Unlock()
+	if r.closing || !r.cfg.AllowPilot || r.mounts == nil || r.offline != nil {
+		return transfer.Result{}, errors.New("explicit pilot is disabled or runtime is not ready")
+	}
+	if err := ctx.Err(); err != nil {
+		return transfer.Result{}, err
+	}
+	roots, ok := r.roots[key.Dimension]
+	if !ok {
+		return transfer.Result{}, errors.New("invalid pilot dimension")
+	}
+	region, err := r.index.Get(key)
+	if err != nil {
+		return transfer.Result{}, err
+	}
+	if region.Tier != index.India || region.State != index.Active || region.Pinned ||
+		region.RemoteReady || region.PendingReady || region.LastAccessed.IsZero() ||
+		time.Since(region.LastAccessed) < 4*time.Hour {
+		return transfer.Result{}, errors.New("pilot requires an unpinned local region idle for at least four hours")
+	}
+	files, err := bundle.ScanRegion(ctx, r.cfg.Backing[key.Dimension], key)
+	if err != nil {
+		return transfer.Result{}, err
+	}
+	var size int64
+	for _, file := range files {
+		if file.RawBytes <= 0 || file.RawBytes > PilotMaxBytes-size {
+			return transfer.Result{}, errors.New("pilot bundle exceeds the 64 MiB limit")
+		}
+		size += file.RawBytes
+	}
+	if size == 0 {
+		return transfer.Result{}, errors.New("pilot bundle is empty")
+	}
+	if _, err := r.index.GetQuota(index.USA); errors.Is(err, index.ErrNotFound) {
+		if err := r.index.ConfigureQuota(index.USA, index.Tier2HardLimit, index.Tier2HighWater, 0); err != nil {
+			return transfer.Result{}, err
+		}
+	} else if err != nil {
+		return transfer.Result{}, err
+	}
+	if _, err := quota.RefreshTier2AccountUsage(ctx, r.store, r.index, r.cfg.AccountRoot); err != nil {
+		return transfer.Result{}, fmt.Errorf("refresh remote usage: %w", err)
+	}
+	var mounts []procscan.Mount
+	for _, component := range components {
+		mounts = append(mounts, procscan.Mount{
+			Visible: filepath.Join(r.cfg.Visible[key.Dimension], component),
+			Backing: filepath.Join(r.cfg.Backing[key.Dimension], component),
+		})
+	}
+	paper := &transfer.PaperGuard{ControlDirectory: r.cfg.ControlDirectory, Dimension: key.Dimension,
+		VisibleRoot: r.cfg.Visible[key.Dimension], BackingRoot: r.cfg.Backing[key.Dimension], Roots: roots}
+	guard := &transfer.RemoteQuotaGuard{Transport: r.cfg.Remote, AccountRoot: r.cfg.AccountRoot,
+		Base: &transfer.ChunkyGuard{Lock: r.chunky, Base: &transfer.DescriptorGuard{Base: paper, Mounts: mounts}}}
+	var paths []string
+	for _, file := range files {
+		paths = append(paths, filepath.Join(r.cfg.Backing[key.Dimension], file.Component, file.Filename))
+	}
+	// Avoid staging a copy if the live guard cannot be acquired at all.
+	// The mover acquires it again and checks fresh evidence before removal.
+	permit, err := guard.Acquire(ctx, key, paths)
+	if err != nil {
+		return transfer.Result{}, fmt.Errorf("preflight pilot guard: %w", err)
+	}
+	if permit == nil {
+		return transfer.Result{}, errors.New("pilot guard returned no permit")
+	}
+	if err := permit.Close(); err != nil {
+		return transfer.Result{}, fmt.Errorf("release pilot preflight guard: %w", err)
+	}
+	mover := &transfer.Mover{Index: r.index, Tier2: boundedStore{r.store}, Guard: guard, Source: transfer.FilesystemSourceRemover{}}
+	return mover.Move(ctx, r.cfg.Backing[key.Dimension], key)
+}
+
+type boundedStore struct{ remoteStore }
+
+func (s boundedStore) Put(ctx context.Context, root string, key index.Key) (objectstore.Manifest, error) {
+	return s.PutBounded(ctx, root, key, PilotMaxBytes)
+}

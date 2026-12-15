@@ -6,11 +6,95 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/chunkylock"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/startup"
 )
+
+func TestOfflineSessionRetainsBarriersAcrossDimensions(t *testing.T) {
+	base := t.TempDir()
+	if err := os.Chmod(base, 0700); err != nil {
+		t.Fatal(err)
+	}
+	control := filepath.Join(base, "control")
+	if err := os.Mkdir(control, 0700); err != nil {
+		t.Fatal(err)
+	}
+	roots := make(map[string]string)
+	for _, dimension := range []string{"overworld", "nether", "end"} {
+		root := filepath.Join(base, dimension)
+		if err := os.MkdirAll(filepath.Join(root, "region"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		roots[dimension] = root
+	}
+	for _, path := range []string{filepath.Join(control, "control.lock"), filepath.Join(base, "chunky.lock")} {
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner, err := startup.AcquireOwner(filepath.Join(base, "owner.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	lock, err := chunkylock.Open(filepath.Join(base, "chunky.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := &OfflinePaperGuard{Owner: owner, ControlDirectory: control, Roots: roots, Chunky: lock}
+	session, err := guard.begin(context.Background(), func(context.Context, string) error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for dimension, root := range roots {
+		lease, err := session.AcquireOffline(context.Background(), root, index.Key{Dimension: dimension})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := lease.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := session.AcquireOffline(context.Background(), roots["end"], index.Key{Dimension: "nether"}); err == nil {
+		t.Fatal("accepted a different dimension root")
+	}
+	if gate, err := lockPaperStartup(context.Background(), control); err == nil {
+		gate.Close()
+		t.Fatal("Paper startup gate was not held")
+	}
+	if lease, err := lock.TryAcquire(); !errors.Is(err, chunkylock.ErrBusy) {
+		if lease != nil {
+			_ = lease.Close()
+		}
+		t.Fatalf("Chunky lock = %v", err)
+	}
+	lease, err := session.AcquireOffline(context.Background(), roots["end"], index.Key{Dimension: "end"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- session.Close() }()
+	select {
+	case <-closed:
+		t.Fatal("session closed while a nested lease was held")
+	case <-time.After(20 * time.Millisecond):
+	}
+	_ = lease.Close()
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.AcquireOffline(context.Background(), roots["end"], index.Key{Dimension: "end"}); err == nil {
+		t.Fatal("closed session accepted a lease")
+	}
+	gate, err := lockPaperStartup(context.Background(), control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = gate.Close()
+}
 
 func TestOfflineGuardHoldsStartupAndChunkyLocks(t *testing.T) {
 	base := t.TempDir()
