@@ -185,3 +185,24 @@ No production offload is enabled by this check.
 
 The disposable Btrfs integration script also tests the remote collector over
 an ephemeral loopback SSH connection. It does not modify Luna.
+
+### Disposable Paper, SFTP and quota check
+
+On Linux, build the transfer test binary and run the following as root with
+FUSE, OpenSSH server, Btrfs tools and Java installed. Use the patched Paper
+bundler from the companion project. The script creates a sparse test disk,
+an isolated mount namespace, a 30 GB Btrfs quota and a loopback-only SSH
+server with temporary keys. The local filesystem needs at least 15 GiB of
+free space for the recall reserve. Set `FIESTA_TEST_LOCAL_ROOT` to a suitable
+directory if the repository parent is unsuitable.
+
+```sh
+go test -race -c -o /tmp/fiesta-transfer.test ./internal/transfer
+sudo tests/check-paper-sftp-quota.sh /tmp/fiesta-transfer.test /path/to/paper-bundler.jar
+```
+
+The test moves and recalls a synthetic region through the real SFTP store,
+checks that an SFTP outage preserves its remote marker, and retries concurrent
+reads after recovery. The optional client variables described above also
+exercise a local protocol login. This is a disposable integration test and
+does not establish connectivity, capacity or latency on the live host.

@@ -123,3 +123,10 @@ run passed at 19:02 IST. The Paper teleport/block check took 207 ms and the
 client received the chunk 3.899 seconds after login in that local run. The
 object store was local and the quota collector was simulated. These timings
 exclude Luna and internet latency and do not authorize production eviction.
+
+At 19:19 IST the race-enabled disposable Paper/FUSE check also passed with a
+real loopback OpenSSH SFTP store and a 30 GB Btrfs simple quota. An unavailable
+SFTP endpoint left the remote marker intact, and six concurrent reads recovered
+after the endpoint returned. A loopback client received the saved chunk 3.758 s
+after login. This measured local test infrastructure, including the SSH server,
+and does not establish real Luna latency or production readiness.

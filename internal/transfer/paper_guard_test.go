@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,6 +29,8 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/procscan"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/recall"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/regionfs"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftpstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
 
@@ -94,7 +97,16 @@ func TestPaperGuardDisposable(t *testing.T) {
 	if !filepath.IsAbs(jar) {
 		t.Fatal("Paper jar must be absolute")
 	}
-	base, err := os.MkdirTemp("", "ft-paper-")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	localRoot := os.Getenv("FIESTA_TEST_LOCAL_ROOT")
+	base, err := os.MkdirTemp(localRoot, "ft-paper-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +125,7 @@ func TestPaperGuardDisposable(t *testing.T) {
 	}
 	for name, contents := range map[string]string{
 		"eula.txt":          "eula=true\n",
-		"server.properties": "server-ip=127.0.0.1\nserver-port=25784\nonline-mode=false\nlevel-name=world\nview-distance=3\nsimulation-distance=3\nenable-query=false\nenable-rcon=false\n",
+		"server.properties": fmt.Sprintf("server-ip=127.0.0.1\nserver-port=%d\nonline-mode=false\nlevel-name=world\nview-distance=3\nsimulation-distance=3\nenable-query=false\nenable-rcon=false\n", port),
 	} {
 		if err := os.WriteFile(filepath.Join(serverDir, name), []byte(contents), 0600); err != nil {
 			t.Fatal(err)
@@ -194,20 +206,54 @@ func TestPaperGuardDisposable(t *testing.T) {
 	if err := db.ConfigureQuota(index.USA, index.Tier2HardLimit, index.Tier2HighWater, 0); err != nil {
 		t.Fatal(err)
 	}
-	store, err := objectstore.New(filepath.Join(base, "tier2"))
-	if err != nil {
-		t.Fatal(err)
+	var store interface {
+		Tier2Store
+		recall.Fetcher
+	}
+	var tier2 Tier2Store
+	var config sftptransport.Config
+	var account string
+	if os.Getenv("FIESTA_TEST_QUOTA_SFTP") == "1" {
+		config = sftptransport.Config{
+			Address: os.Getenv("FIESTA_TEST_SFTP_ADDRESS"), Username: os.Getenv("FIESTA_TEST_SFTP_USER"),
+			IdentityFile: os.Getenv("FIESTA_TEST_SFTP_IDENTITY"), HostKeySHA256: os.Getenv("FIESTA_TEST_SFTP_FINGERPRINT"),
+			Root: os.Getenv("FIESTA_TEST_SFTP_ROOT"), ConnectTimeout: 5 * time.Second,
+		}
+		account = os.Getenv("FIESTA_TEST_SFTP_ACCOUNT")
+		host, _, err := net.SplitHostPort(config.Address)
+		if err != nil || host != "127.0.0.1" || !strings.HasPrefix(account, "/tmp/fiesta-tier-e2e.") || config.Root != filepath.Join(account, "regions") {
+			t.Fatal("SFTP test requires a disposable loopback account and region root")
+		}
+		remote, err := sftpstore.New(config, account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, tier2 = remote, remote
+	} else {
+		local, err := objectstore.New(filepath.Join(base, "tier2"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		store = local
+		config = testutil.QuotaServer(t, "/srv/fiesta", index.Tier2HardLimit)
+		account = "/srv/fiesta"
+		tier2 = &fixtureStore{Store: local, config: config}
 	}
 	stage := filepath.Join(base, "stage")
 	if err := os.Mkdir(stage, 0700); err != nil {
 		t.Fatal(err)
 	}
-	ledger, err := localspace.Open(filepath.Join(base, "space.db"), 1)
+	minFree := uint64(1)
+	if os.Getenv("FIESTA_TEST_QUOTA_SFTP") == "1" {
+		minFree = 15 << 30
+	}
+	ledger, err := localspace.Open(filepath.Join(base, "space.db"), minFree)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ledger.Close() })
-	restorer := &recall.Restorer{Index: db, Source: store, Ledger: ledger, StagingRoot: stage,
+	fetcher := &switchingFetcher{source: store}
+	restorer := &recall.Restorer{Index: db, Source: fetcher, Ledger: ledger, StagingRoot: stage,
 		Roots: map[string]string{"overworld": backing}}
 	roots := make(map[string]*regionfs.Root)
 	for _, component := range []string{"region", "entities", "poi"} {
@@ -328,7 +374,7 @@ func TestPaperGuardDisposable(t *testing.T) {
 	if client := os.Getenv("FIESTA_TEST_ADMISSION_CLIENT"); client != "" {
 		result := filepath.Join(base, "admission-held")
 		probe := exec.CommandContext(ctx, "node", client, result, "HELD")
-		probe.Env = append(os.Environ(), "FIESTA_TEST_PORT=25784")
+		probe.Env = append(os.Environ(), "FIESTA_TEST_PORT="+strconv.Itoa(port))
 		if output, err := probe.CombinedOutput(); err != nil {
 			t.Fatalf("admission probe while held: %v, %s", err, output)
 		}
@@ -434,9 +480,8 @@ func TestPaperGuardDisposable(t *testing.T) {
 		time.Sleep(100 * time.Millisecond)
 	}
 
-	// The quota collector is a loopback fixture and the object store is local.
-	// Paper, FUSE, the index, barriers and the move/recall operations are real.
-	config := testutil.QuotaServer(t, "/srv/fiesta", index.Tier2HardLimit)
+	// The default uses a simulated quota and local objects. The opt-in SFTP
+	// fixture uses a real loopback SSH server and an isolated Btrfs quota.
 	lockPath := filepath.Join(base, "chunky.lock")
 	if err := os.WriteFile(lockPath, nil, 0600); err != nil {
 		t.Fatal(err)
@@ -449,14 +494,14 @@ func TestPaperGuardDisposable(t *testing.T) {
 	for _, component := range []string{"region", "entities", "poi"} {
 		mounts = append(mounts, procscan.Mount{Visible: filepath.Join(visible, component), Backing: filepath.Join(backing, component)})
 	}
-	stack := &RemoteQuotaGuard{Transport: config, AccountRoot: "/srv/fiesta",
+	stack := &RemoteQuotaGuard{Transport: config, AccountRoot: account,
 		Base: &ChunkyGuard{Lock: chunky, Base: &DescriptorGuard{Base: guard, Mounts: mounts}}}
 	if err := db.ReconcileExternalUsage(index.USA, 0, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	// A short test-only TTL still requires continuous Paper tracking.
 	time.Sleep(1200 * time.Millisecond)
-	mover := &Mover{Index: db, Tier2: &fixtureStore{Store: store, config: config}, Guard: stack,
+	mover := &Mover{Index: db, Tier2: tier2, Guard: stack,
 		Source: FilesystemSourceRemover{}, IdleTTL: time.Second}
 	result, err := mover.Move(ctx, backing, keyToMove)
 	if err != nil || result.State != index.Warm {
@@ -469,6 +514,9 @@ func TestPaperGuardDisposable(t *testing.T) {
 	}
 	if err := catalogPrepare(ctx, db, restorer); err != nil {
 		t.Fatal(err)
+	}
+	if os.Getenv("FIESTA_TEST_QUOTA_SFTP") == "1" {
+		checkSFTPOutage(t, ctx, config, account, fetcher, db, keyToMove, visible, backing)
 	}
 	startRecall := time.Now()
 	data, err := os.ReadFile(filepath.Join(visible, "region", "r.202.202.mca"))
@@ -494,8 +542,88 @@ func TestPaperGuardDisposable(t *testing.T) {
 		if err != nil || result.State != index.Warm {
 			t.Fatalf("move seeded player target: %+v, %v", result, err)
 		}
-		checkColdClient(t, ctx, base, db, coldKey)
+		checkColdClient(t, ctx, base, db, coldKey, port)
 	}
+}
+
+type switchingFetcher struct {
+	mu     sync.RWMutex
+	source recall.Fetcher
+}
+
+func (f *switchingFetcher) Fetch(ctx context.Context, key index.Key, root, expected string, ledger *localspace.Ledger) (objectstore.Prepared, error) {
+	f.mu.RLock()
+	source := f.source
+	f.mu.RUnlock()
+	return source.Fetch(ctx, key, root, expected, ledger)
+}
+
+func (f *switchingFetcher) swap(source recall.Fetcher) recall.Fetcher {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	previous := f.source
+	f.source = source
+	return previous
+}
+
+func checkSFTPOutage(t *testing.T, ctx context.Context, config sftptransport.Config, account string, fetcher *switchingFetcher,
+	db *index.Store, key index.Key, visible, backing string) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	config.Address = listener.Addr().String()
+	offline, err := sftpstore.New(config, account)
+	if err != nil {
+		t.Fatal(err)
+	}
+	available := fetcher.swap(offline)
+	defer fetcher.swap(available)
+	path := filepath.Join(visible, "region", fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ))
+	if _, err := os.ReadFile(path); err == nil {
+		t.Fatal("unavailable SFTP unexpectedly returned a region")
+	}
+	state, err := db.Get(key)
+	if err != nil || state.Tier != index.USA || state.State != index.Warm || !state.RemoteReady {
+		t.Fatalf("outage lost the remote marker: %+v, %v", state, err)
+	}
+	if _, err := os.Stat(filepath.Join(backing, "region", filepath.Base(path))); !os.IsNotExist(err) {
+		t.Fatalf("outage created a local replacement: %v", err)
+	}
+	fetcher.swap(available)
+	// Concurrent opens must converge on one complete recall.
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := os.ReadFile(path)
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("SFTP recovery after outage: %v", err)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("SFTP outage preserved the remote marker and concurrent recall recovered")
 }
 
 func seedDisposableWorld(t *testing.T, jar, serverDir, plugin, base string) {
@@ -531,10 +659,10 @@ func seedDisposableWorld(t *testing.T, jar, serverDir, plugin, base string) {
 	}
 }
 
-func checkColdClient(t *testing.T, ctx context.Context, base string, db *index.Store, key index.Key) {
+func checkColdClient(t *testing.T, ctx context.Context, base string, db *index.Store, key index.Key, port int) {
 	t.Helper()
 	probe := exec.CommandContext(ctx, "node", "../../tests/cold-client.js", base)
-	probe.Env = append(os.Environ(), "FIESTA_TEST_PORT=25784")
+	probe.Env = append(os.Environ(), "FIESTA_TEST_PORT="+strconv.Itoa(port))
 	log, err := os.Create(filepath.Join(base, "cold-client.log"))
 	if err != nil {
 		t.Fatal(err)
