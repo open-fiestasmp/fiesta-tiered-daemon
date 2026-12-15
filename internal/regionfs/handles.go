@@ -28,6 +28,12 @@ func (r *Root) OpenFiles(names []string) ([]string, error) {
 		if filepath.Base(name) != name || !validName(name) {
 			return nil, errors.New("invalid FUSE file name")
 		}
+		r.mu.Lock()
+		failed := r.accessFailed[regionLockKey(name)]
+		r.mu.Unlock()
+		if failed {
+			return nil, errors.New("region access time could not be recorded")
+		}
 		path := filepath.Join(r.backing, name)
 		if r.handleNames[name] > 0 {
 			open = append(open, path)
@@ -74,7 +80,16 @@ type trackedFile struct {
 
 func (f *trackedFile) Release(ctx context.Context) syscall.Errno {
 	f.once.Do(func() {
-		f.err = f.file.(fs.FileReleaser).Release(ctx)
+		// Keep the handle visible to eviction until the final access time is
+		// durable. A failed update blocks eviction of this region.
+		f.root.gate.RLock()
+		defer f.root.gate.RUnlock()
+		if err := f.root.recordAccess(context.Background(), f.name); err != nil {
+			f.err = syscall.EIO
+		}
+		if errno := f.file.(fs.FileReleaser).Release(ctx); errno != 0 {
+			f.err = errno
+		}
 		f.root.handleMu.Lock()
 		if f.root.handleNames[f.name] <= 1 {
 			delete(f.root.handleNames, f.name)

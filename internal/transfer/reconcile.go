@@ -14,13 +14,17 @@ type InFlightIndex interface {
 	Get(index.Key) (index.Region, error)
 }
 
+type RecallRestorer interface {
+	Restore(context.Context, index.Key) error
+}
+
 // StartupReconciler must run before FUSE or Paper can access the world, while
-// other tier writers are stopped. Tier 3 and recall recovery fail closed until
-// their recovery paths are implemented.
+// other tier writers are stopped. Unsupported states fail closed.
 type StartupReconciler struct {
-	Index InFlightIndex
-	Mover *Mover
-	Roots map[string]string
+	Index  InFlightIndex
+	Mover  *Mover
+	Recall RecallRestorer
+	Roots  map[string]string
 }
 
 func (r *StartupReconciler) Reconcile(ctx context.Context) error {
@@ -35,7 +39,10 @@ func (r *StartupReconciler) Reconcile(ctx context.Context) error {
 		return fmt.Errorf("list interrupted region moves: %w", err)
 	}
 	for _, region := range pending {
-		if region.State != index.MigratingT2 || region.Tier != index.India {
+		move := region.State == index.MigratingT2 && region.Tier == index.India
+		recall := region.State == index.RecallingT1 && region.Tier == index.USA &&
+			region.RemoteReady && !region.PendingReady && r.Recall != nil
+		if !move && !recall {
 			return fmt.Errorf("cannot mount world with unresolved %s region %s/%d/%d", region.State, region.Dimension, region.RegionX, region.RegionZ)
 		}
 		root, ok := r.Roots[region.Dimension]
@@ -47,15 +54,25 @@ func (r *StartupReconciler) Reconcile(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		root := r.Roots[region.Dimension]
-		if _, err := r.Mover.Move(ctx, root, region.Key); err != nil {
-			return fmt.Errorf("recover %s region %d,%d before mount: %w", region.Dimension, region.RegionX, region.RegionZ, err)
+		switch region.State {
+		case index.MigratingT2:
+			if _, err := r.Mover.Move(ctx, r.Roots[region.Dimension], region.Key); err != nil {
+				return fmt.Errorf("recover %s region %d,%d before mount: %w", region.Dimension, region.RegionX, region.RegionZ, err)
+			}
+		case index.RecallingT1:
+			if err := r.Recall.Restore(ctx, region.Key); err != nil {
+				return fmt.Errorf("recall %s region %d,%d before mount: %w", region.Dimension, region.RegionX, region.RegionZ, err)
+			}
 		}
 		current, err := r.Index.Get(region.Key)
 		if err != nil {
 			return fmt.Errorf("verify recovered %s region %d,%d: %w", region.Dimension, region.RegionX, region.RegionZ, err)
 		}
-		if current.Tier != index.USA || current.State != index.Warm || !current.RemoteReady || current.PendingReady {
+		moved := region.State == index.MigratingT2 && current.Tier == index.USA &&
+			current.State == index.Warm && current.RemoteReady && !current.PendingReady
+		restored := region.State == index.RecallingT1 && current.Tier == index.India &&
+			current.State == index.Active && !current.RemoteReady && !current.PendingReady
+		if !moved && !restored {
 			return fmt.Errorf("recovery left %s region %d,%d unresolved", region.Dimension, region.RegionX, region.RegionZ)
 		}
 	}

@@ -62,7 +62,7 @@ func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]ind
 		var externalRefs []string
 		terrainFound := false
 		for _, entry := range entries {
-			x, z, matches, err := fileRegion(entry.Name())
+			x, z, matches, err := FileRegion(entry.Name())
 			if err != nil {
 				return nil, err
 			}
@@ -91,7 +91,8 @@ func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]ind
 	return files, nil
 }
 
-func fileRegion(name string) (int64, int64, bool, error) {
+// FileRegion returns the region containing a canonical region or external chunk file.
+func FileRegion(name string) (int64, int64, bool, error) {
 	if strings.HasPrefix(name, "r.") && strings.HasSuffix(name, ".mca") {
 		parts := strings.Split(name[:len(name)-4], ".")
 		if len(parts) != 3 {
@@ -132,7 +133,7 @@ func IsRegionMember(name string, key index.Key) (bool, error) {
 	if key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
 		return false, errors.New("invalid region dimension")
 	}
-	x, z, matches, err := fileRegion(name)
+	x, z, matches, err := FileRegion(name)
 	return matches && x == key.RegionX && z == key.RegionZ, err
 }
 

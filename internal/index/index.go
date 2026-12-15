@@ -383,6 +383,37 @@ func (s *Store) FindBundleFile(key Key, component, filename string) (Region, Bun
 	return region, file, true, nil
 }
 
+// RemoteRegions includes markers even when their member manifest is missing.
+func (s *Store) RemoteRegions(dimension string) ([]Region, error) {
+	if err := validateKey(Key{Dimension: dimension}); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at
+		FROM regions WHERE dimension=? AND (tier<>1 OR remote_ready<>0 OR pending_ready<>0) ORDER BY region_x,region_z`, dimension)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var regions []Region
+	for rows.Next() {
+		var region Region
+		var tier, pinned, remoteReady, pendingReady int
+		var state string
+		var accessed, modified, changed int64
+		if err := rows.Scan(&region.Dimension, &region.RegionX, &region.RegionZ, &region.Filename,
+			&tier, &state, &pinned, &remoteReady, &pendingReady, &region.RawBytes, &region.StoredBytes,
+			&region.SHA256, &region.StoredSHA256, &region.PendingBytes, &region.PendingStoredSHA256,
+			&accessed, &modified, &changed); err != nil {
+			return nil, err
+		}
+		region.Tier, region.State = Tier(tier), State(state)
+		region.Pinned, region.RemoteReady, region.PendingReady = pinned != 0, remoteReady != 0, pendingReady != 0
+		region.LastAccessed, region.LastModified, region.TierChanged = fromUnix(accessed), fromUnix(modified), fromUnix(changed)
+		regions = append(regions, region)
+	}
+	return regions, rows.Err()
+}
+
 func (s *Store) RemoteFiles(dimension, component string) ([]RemoteFile, error) {
 	if err := validateKey(Key{Dimension: dimension}); err != nil {
 		return nil, err
@@ -424,7 +455,7 @@ func (s *Store) SetLastAccessed(key Key, at time.Time) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	result, err := s.db.Exec(`UPDATE regions SET last_accessed=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state IN ('ACTIVE','MIGRATING_T2') AND pending_ready=0`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
+	result, err := s.db.Exec(`UPDATE regions SET last_accessed=MAX(last_accessed,?) WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state IN ('ACTIVE','MIGRATING_T2') AND pending_ready=0`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
 	return requireOne(result, err)
 }
 
@@ -692,8 +723,8 @@ func (s *Store) CommitRecall(key Key, rawBytes int64, sha256 string, at time.Tim
 	if rawBytes < 8192 || !validHash(sha256) {
 		return errors.New("raw size and SHA-256 are required")
 	}
-	result, err := s.db.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
-		rawBytes, rawBytes, strings.ToLower(sha256), strings.ToLower(sha256), unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
+	result, err := s.db.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,pending_bytes=0,pending_stored_sha256='',last_accessed=MAX(last_accessed,?),tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
+		rawBytes, rawBytes, strings.ToLower(sha256), strings.ToLower(sha256), unix(at), unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
 	return requireOne(result, err)
 }
 

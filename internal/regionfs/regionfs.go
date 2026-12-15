@@ -39,22 +39,85 @@ type Catalog interface {
 	Restore(context.Context, string) error
 }
 
+// WritePreparer restores a region before creating a new member that is not
+// already in the remote manifest.
+type WritePreparer interface {
+	PrepareWrite(context.Context, string) error
+}
+
+type AccessRecorder interface {
+	RecordAccess(context.Context, string) error
+}
+
+type RegionLister interface {
+	RegionFiles(context.Context, string) ([]FileMeta, error)
+}
+
+func (r *Root) regionFiles(ctx context.Context, name, region string) ([]FileMeta, error) {
+	if catalog, ok := r.catalog.(RegionLister); ok {
+		return catalog.RegionFiles(ctx, region)
+	}
+	files, err := r.catalog.List(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var matching []FileMeta
+	for _, file := range files {
+		if !validName(file.Name) || !validMeta(file.Name, file) {
+			return nil, errInvalidMeta
+		}
+		if regionLockKey(file.Name) == regionLockKey(name) {
+			matching = append(matching, file)
+		}
+	}
+	return matching, nil
+}
+
+func (r *Root) recordAccess(ctx context.Context, name string) error {
+	recorder, ok := r.catalog.(AccessRecorder)
+	if !ok {
+		return nil
+	}
+	err := recorder.RecordAccess(ctx, name)
+	r.mu.Lock()
+	key := regionLockKey(name)
+	if err != nil {
+		r.accessFailed[key] = true
+	} else {
+		delete(r.accessFailed, key)
+	}
+	r.mu.Unlock()
+	return err
+}
+
+func (r *Root) prepareWrite(ctx context.Context, name string) error {
+	if catalog, ok := r.catalog.(WritePreparer); ok {
+		if err := catalog.PrepareWrite(ctx, name); err != nil {
+			return err
+		}
+		// A successful preflight confirms the entire region is local.
+		r.setBlocked(name, false)
+	}
+	return nil
+}
+
 type Root struct {
 	fs.Inode
-	mountMu     sync.Mutex
-	mountPoint  string
-	mountID     uint64
-	backingDev  uint64
-	backingIno  uint64
-	handleMu    sync.Mutex
-	handles     map[fileIdentity]int
-	handleNames map[string]int
-	backing     string
-	catalog     Catalog
-	gate        sync.RWMutex
-	mu          sync.Mutex
-	restore     map[string]*regionLock
-	blocked     map[string]bool
+	mountMu      sync.Mutex
+	mountPoint   string
+	mountID      uint64
+	backingDev   uint64
+	backingIno   uint64
+	handleMu     sync.Mutex
+	handles      map[fileIdentity]int
+	handleNames  map[string]int
+	backing      string
+	catalog      Catalog
+	gate         sync.RWMutex
+	mu           sync.Mutex
+	restore      map[string]*regionLock
+	blocked      map[string]bool
+	accessFailed map[string]bool
 }
 
 type regionLock struct {
@@ -84,7 +147,7 @@ func NewRoot(backing string, catalog Catalog) (*Root, error) {
 	if !ok {
 		return nil, errors.New("backing directory identity unavailable")
 	}
-	return &Root{backing: backing, backingDev: uint64(raw.Dev), backingIno: raw.Ino, catalog: catalog, restore: make(map[string]*regionLock), blocked: make(map[string]bool), handles: make(map[fileIdentity]int), handleNames: make(map[string]int)}, nil
+	return &Root{backing: backing, backingDev: uint64(raw.Dev), backingIno: raw.Ino, catalog: catalog, restore: make(map[string]*regionLock), blocked: make(map[string]bool), accessFailed: make(map[string]bool), handles: make(map[fileIdentity]int), handleNames: make(map[string]int)}, nil
 }
 
 // LockEviction blocks new lookups and opens while the caller checks file
@@ -246,6 +309,9 @@ func (r *Root) Create(ctx context.Context, name string, flags uint32, mode uint3
 	if _, err := r.localFile(name); err != nil {
 		return nil, nil, 0, fs.ToErrno(err)
 	}
+	if err := r.prepareWrite(ctx, name); err != nil {
+		return nil, nil, 0, syscall.EIO
+	}
 	_, remote, lookupErr := r.lookup(ctx, name)
 	if lookupErr != nil {
 		return nil, nil, 0, syscall.EIO
@@ -254,6 +320,9 @@ func (r *Root) Create(ctx context.Context, name string, flags uint32, mode uint3
 			return nil, nil, 0, syscall.EIO
 		}
 	} else if r.isBlocked(name) {
+		return nil, nil, 0, syscall.EIO
+	}
+	if err := r.recordAccess(ctx, name); err != nil {
 		return nil, nil, 0, syscall.EIO
 	}
 	fd, err := syscall.Open(filepath.Join(r.backing, name), int(flags)|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, mode)
@@ -285,6 +354,9 @@ func (r *Root) Unlink(ctx context.Context, name string) syscall.Errno {
 	if _, err := r.localFile(name); err != nil {
 		return fs.ToErrno(err)
 	}
+	if err := r.prepareWrite(ctx, name); err != nil {
+		return syscall.EIO
+	}
 	if _, remote, err := r.lookup(ctx, name); err != nil {
 		return syscall.EIO
 	} else if remote {
@@ -293,6 +365,9 @@ func (r *Root) Unlink(ctx context.Context, name string) syscall.Errno {
 		}
 	}
 	if r.isBlocked(name) {
+		return syscall.EIO
+	}
+	if err := r.recordAccess(ctx, name); err != nil {
 		return syscall.EIO
 	}
 	return unlinkAndSync(r.backing, name)
@@ -335,6 +410,9 @@ func (r *Root) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		if _, err := r.localFile(file); err != nil {
 			return fs.ToErrno(err)
 		}
+		if err := r.prepareWrite(ctx, file); err != nil {
+			return syscall.EIO
+		}
 		if _, remote, err := r.lookup(ctx, file); err != nil {
 			return syscall.EIO
 		} else if remote {
@@ -343,6 +421,9 @@ func (r *Root) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 			}
 		}
 		if r.isBlocked(file) {
+			return syscall.EIO
+		}
+		if err := r.recordAccess(ctx, file); err != nil {
 			return syscall.EIO
 		}
 	}
@@ -430,12 +511,22 @@ func (n *fileNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint3
 			return nil, 0, syscall.EIO
 		}
 	} else {
+		// A local file absent from the remote manifest may be an interrupted
+		// or conflicting restore. Check the region before exposing it.
+		if local != nil {
+			if err := r.prepareWrite(ctx, n.name); err != nil {
+				return nil, 0, syscall.EIO
+			}
+		}
 		if r.isBlocked(n.name) {
 			return nil, 0, syscall.EIO
 		}
 		if local == nil {
 			return nil, 0, syscall.ENOENT
 		}
+	}
+	if err := r.recordAccess(ctx, n.name); err != nil {
+		return nil, 0, syscall.EIO
 	}
 	fd, err := syscall.Open(filepath.Join(r.backing, n.name), int(flags)|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
 	if err != nil {
@@ -460,7 +551,7 @@ func (r *Root) restoreFileLocked(ctx context.Context, name string) error {
 		return nil
 	}
 	expected := map[string]FileMeta{name: meta}
-	files, err := r.catalog.List(ctx)
+	files, err := r.regionFiles(ctx, name, meta.Region)
 	if err != nil {
 		return err
 	}
@@ -485,7 +576,7 @@ func (r *Root) restoreFileLocked(ctx context.Context, name string) error {
 			return fmt.Errorf("restore did not install the complete region member %s", filename)
 		}
 	}
-	remaining, err := r.catalog.List(ctx)
+	remaining, err := r.regionFiles(ctx, name, meta.Region)
 	if err != nil {
 		return err
 	}

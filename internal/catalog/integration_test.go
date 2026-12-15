@@ -1,0 +1,359 @@
+package catalog_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/catalog"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/recall"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/regionfs"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/startup"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
+)
+
+type fixture struct {
+	root, stage string
+	key         index.Key
+	db          *index.Store
+	store       *objectstore.Store
+	ledger      *localspace.Ledger
+	restorer    *recall.Restorer
+	files       map[string][]byte
+	manifest    []index.BundleFile
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	base := t.TempDir()
+	f := &fixture{
+		root: filepath.Join(base, "world"), stage: filepath.Join(base, "stage"),
+		key:   index.Key{Dimension: "overworld", RegionX: -1, RegionZ: -1},
+		files: map[string][]byte{},
+	}
+	terrain := make([]byte, 3*4096)
+	// The external chunk is at chunk -1,-32 within region -1,-1.
+	terrain[31*4+2], terrain[31*4+3] = 2, 1
+	binary.BigEndian.PutUint32(terrain[8192:8196], 1)
+	terrain[8196] = 0x82
+	f.files["region/r.-1.-1.mca"] = terrain
+	f.files["region/c.-1.-32.mcc"] = []byte("oversized terrain")
+	f.files["entities/r.-1.-1.mca"] = make([]byte, 8192)
+	f.files["poi/r.-1.-1.mca"] = make([]byte, 8192)
+	for name, data := range f.files {
+		path := filepath.Join(f.root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Mkdir(f.stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	f.manifest, err = bundle.ScanRegion(context.Background(), f.root, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.db, err = index.Open(filepath.Join(base, "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.db.Close() })
+	now := time.Now().UTC()
+	if err := f.db.InsertLocal(index.Region{Key: f.key, Filename: "r.-1.-1.mca", Tier: index.India,
+		State: index.Active, SHA256: strings.Repeat("0", 64), LastAccessed: now, LastModified: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ReplaceManifest(f.key, f.manifest); err != nil {
+		t.Fatal(err)
+	}
+	f.store, err = objectstore.New(filepath.Join(base, "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remote, err := f.store.Put(context.Background(), f.root, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ConfigureQuota(index.USA, index.Tier2HardLimit, index.Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ReconcileExternalUsage(index.USA, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.TryReserve(index.USA, "test-reservation", remote.RawBytes, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.BeginMove(f.key, index.USA, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ReadyMove(f.key, index.USA, remote.RawBytes, remote.BundleSHA256, remote.BundleSHA256, "test-reservation"); err != nil {
+		t.Fatal(err)
+	}
+	if err := (transfer.FilesystemSourceRemover{}).RemoveIfUnchanged(context.Background(), f.root, f.key, f.manifest, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.CommitMove(f.key, index.USA, now); err != nil {
+		t.Fatal(err)
+	}
+	f.ledger, err = localspace.Open(filepath.Join(base, "space.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.ledger.Close() })
+	f.restorer = &recall.Restorer{Index: f.db, Source: f.store, Ledger: f.ledger, StagingRoot: f.stage,
+		Roots: map[string]string{"overworld": f.root}}
+	return f
+}
+
+func (f *fixture) catalog(t *testing.T, component string) *catalog.Catalog {
+	t.Helper()
+	c, err := catalog.New(f.db, f.restorer, f.key.Dimension, component)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func (f *fixture) verifyLocal(t *testing.T) {
+	t.Helper()
+	region, err := f.db.Get(f.key)
+	if err != nil || region.Tier != index.India || region.State != index.Active || region.RemoteReady || region.PendingReady {
+		t.Fatalf("local state = %+v, %v", region, err)
+	}
+	for name, want := range f.files {
+		got, err := os.ReadFile(filepath.Join(f.root, name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("member %s differs: %v", name, err)
+		}
+	}
+}
+
+func TestCatalogRecallAcrossComponents(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	for component, count := range map[string]int{"region": 2, "entities": 1, "poi": 1} {
+		c := f.catalog(t, component)
+		if err := c.PrepareMount(ctx); err != nil {
+			t.Fatal(err)
+		}
+		files, err := c.List(ctx)
+		if err != nil || len(files) != count {
+			t.Fatalf("%s files = %v, %v", component, files, err)
+		}
+		for _, file := range files {
+			got, found, err := c.Lookup(ctx, file.Name)
+			if err != nil || !found || got != file {
+				t.Fatalf("lookup %s = %+v, %v, %v", file.Name, got, found, err)
+			}
+		}
+	}
+	root, err := regionfs.NewRoot(filepath.Join(f.root, "region"), f.catalog(t, "region"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs.NewNodeFS(root, &fs.Options{})
+	var out fuse.EntryOut
+	if _, errno := root.Lookup(ctx, "r.-1.-1.mca", &out); errno != 0 || out.Size != 12288 {
+		t.Fatalf("remote lookup: size=%d errno=%v", out.Size, errno)
+	}
+	// Creating an oversized chunk absent from the old manifest must recall
+	// the complete region before the new member is opened.
+	_, handle, _, errno := root.Create(ctx, "c.-2.-32.mcc", uint32(os.O_WRONLY|os.O_CREATE), 0600, &out)
+	if errno != 0 {
+		t.Fatalf("create: %v", errno)
+	}
+	if errno := handle.(fs.FileReleaser).Release(ctx); errno != 0 {
+		t.Fatal(errno)
+	}
+	f.verifyLocal(t)
+	if files, err := f.catalog(t, "region").List(ctx); err != nil || len(files) != 0 {
+		t.Fatalf("remaining markers = %v, %v", files, err)
+	}
+}
+
+func TestConcurrentRecallAndCancellation(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := f.restorer.Restore(ctx, f.key); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled restore = %v", err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 6)
+	for range 6 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- f.restorer.Restore(context.Background(), f.key)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.verifyLocal(t)
+}
+
+func TestRecallConflictNeverOverwritesLocalData(t *testing.T) {
+	f := newFixture(t)
+	path := filepath.Join(f.root, "entities", "r.-1.-1.mca")
+	conflict := []byte("unexpected local data")
+	if err := os.WriteFile(path, conflict, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.restorer.Restore(context.Background(), f.key); err == nil {
+		t.Fatal("conflicting restore succeeded")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(got, conflict) {
+		t.Fatalf("conflicting file changed: %v", err)
+	}
+	region, err := f.db.Get(f.key)
+	if err != nil || !region.RemoteReady || region.State != index.RecallingT1 {
+		t.Fatalf("remote marker changed: %+v, %v", region, err)
+	}
+}
+
+type failCommit struct {
+	*index.Store
+	fail bool
+}
+
+func (s *failCommit) CommitRecall(key index.Key, size int64, hash string, at time.Time) error {
+	if s.fail {
+		return fmt.Errorf("injected commit failure")
+	}
+	return s.Store.CommitRecall(key, size, hash, at)
+}
+
+func TestStartupResumesInstalledRecall(t *testing.T) {
+	f := newFixture(t)
+	db := &failCommit{Store: f.db, fail: true}
+	f.restorer.Index = db
+	if err := f.restorer.Restore(context.Background(), f.key); err == nil {
+		t.Fatal("injected commit failure ignored")
+	}
+	region, err := f.db.Get(f.key)
+	if err != nil || region.State != index.RecallingT1 || !region.RemoteReady {
+		t.Fatalf("interrupted state = %+v, %v", region, err)
+	}
+	if err := f.catalog(t, "region").PrepareMount(context.Background()); err == nil {
+		t.Fatal("mount accepted unresolved recall")
+	}
+	db.fail = false
+	recovery := &transfer.StartupReconciler{Index: f.db, Mover: &transfer.Mover{}, Recall: f.restorer,
+		Roots: map[string]string{"overworld": f.root}}
+	c, err := startup.NewCatalog(f.catalog(t, "region"), recovery)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.PrepareMount(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	f.verifyLocal(t)
+}
+
+type unavailable struct{}
+
+func (unavailable) Fetch(context.Context, index.Key, string, string, *localspace.Ledger) (objectstore.Prepared, error) {
+	return objectstore.Prepared{}, errors.New("source unavailable")
+}
+
+func TestUnavailableSourceKeepsRemoteMarker(t *testing.T) {
+	f := newFixture(t)
+	f.restorer.Source = unavailable{}
+	if err := f.restorer.Restore(context.Background(), f.key); err == nil {
+		t.Fatal("unavailable source succeeded")
+	}
+	region, err := f.db.Get(f.key)
+	if err != nil || region.State != index.Warm || !region.RemoteReady {
+		t.Fatalf("remote marker = %+v, %v", region, err)
+	}
+	for name := range f.files {
+		if _, err := os.Stat(filepath.Join(f.root, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected local member %s: %v", name, err)
+		}
+	}
+}
+
+func TestMountedCatalogRestoresWholeBundle(t *testing.T) {
+	if os.Getenv("FIESTA_TEST_FUSE") != "1" {
+		t.Skip("requires a disposable FUSE mount")
+	}
+	f := newFixture(t)
+	ctx := context.Background()
+	mount := t.TempDir()
+	root, err := regionfs.NewRoot(filepath.Join(f.root, "region"), f.catalog(t, "region"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	server, err := regionfs.Mount(mount, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := server.Unmount(); err != nil {
+			t.Error(err)
+		}
+	}()
+	entries, err := os.ReadDir(mount)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("virtual entries: %v, %v", entries, err)
+	}
+	got, err := os.ReadFile(filepath.Join(mount, "r.-1.-1.mca"))
+	if err != nil || !bytes.Equal(got, f.files["region/r.-1.-1.mca"]) {
+		t.Fatalf("mounted terrain: %v", err)
+	}
+	f.verifyLocal(t)
+	if err := f.catalog(t, "region").PrepareMount(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAccessTimeAndWritePreflight(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	c := f.catalog(t, "region")
+	if err := c.RecordAccess(ctx, "r.-1.-1.mca"); !errors.Is(err, index.ErrConflict) {
+		t.Fatalf("access to unresolved remote region = %v", err)
+	}
+	if err := c.PrepareWrite(ctx, "c.-2.-32.mcc"); err != nil {
+		t.Fatal(err)
+	}
+	before, err := f.db.Get(f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RecordAccess(ctx, "r.-1.-1.mca"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetLastAccessed(f.key, before.LastAccessed.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	after, err := f.db.Get(f.key)
+	if err != nil || after.LastAccessed.Before(before.LastAccessed) {
+		t.Fatalf("access time moved backwards: %v, %v", after.LastAccessed, err)
+	}
+	f.verifyLocal(t)
+}
