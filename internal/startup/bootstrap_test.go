@@ -224,6 +224,12 @@ func TestBootstrapRejectsMissingIndexedTerrain(t *testing.T) {
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(root, "entities"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "entities", "r.0.0.mca"), make([]byte, 8192), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := BootstrapDimension(ctx, owner, guard, db, root, "overworld"); err == nil || guard.held {
 		t.Fatalf("missing terrain accepted or guard leaked: %v, %v", err, guard.held)
 	}

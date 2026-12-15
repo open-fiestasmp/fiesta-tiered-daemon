@@ -29,8 +29,9 @@ type BootstrapResult struct {
 }
 
 // BootstrapDimension inventories a stopped world. It never infers access
-// history from modification times or changes existing index rows. The caller
-// must keep Paper and all other writers stopped until the FUSE mounts are ready.
+// history from modification times. Existing local rows are marked observed
+// again because they may have been used outside FUSE. The caller must reconcile
+// first and keep all writers stopped until the FUSE mounts are ready.
 func BootstrapDimension(ctx context.Context, owner *Owner, guard BootstrapGuard, store BootstrapIndex, root, dimension string) (result BootstrapResult, err error) {
 	if guard == nil || store == nil {
 		return result, errors.New("offline guard and index are required")

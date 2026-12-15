@@ -76,6 +76,16 @@ func Discover(ctx context.Context, root, dimension string) (*Inventory, error) {
 			inventory.regions[key][component] = append(inventory.regions[key][component], entry.Name())
 		}
 	}
+	for key, members := range inventory.regions {
+		terrain := fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ)
+		found := false
+		for _, name := range members["region"] {
+			found = found || name == terrain
+		}
+		if !found {
+			return nil, fmt.Errorf("region %d,%d has sidecars without terrain", key.RegionX, key.RegionZ)
+		}
+	}
 	return inventory, nil
 }
 
