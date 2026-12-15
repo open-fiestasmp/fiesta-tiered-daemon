@@ -54,7 +54,7 @@ func TestRecoverAbandonedStage(t *testing.T) {
 	if _, err := Open(db, 1); err == nil {
 		t.Fatal("writer opened during recovery")
 	}
-	if _, err := recovery.Reserve(context.Background(), root, 1, testReference()); err == nil {
+	if _, err := recovery.reserveSpace(context.Background(), root, 1, testReference()); err == nil {
 		t.Fatal("recovery ledger accepted a reservation")
 	}
 	verifyErr := errors.New("source unavailable")

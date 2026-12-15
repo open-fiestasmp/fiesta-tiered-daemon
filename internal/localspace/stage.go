@@ -52,12 +52,12 @@ func (l *Ledger) NewStage(ctx context.Context, path string, bytes int64, ref Ref
 			l.endStage()
 		}
 	}()
-	record, err := l.Reserve(ctx, path, bytes, ref)
+	record, err := l.reserveSpace(ctx, path, bytes, ref)
 	if err != nil {
 		return nil, err
 	}
 	release := func(cause error) error {
-		return errors.Join(cause, l.Release(context.Background(), record.ID))
+		return errors.Join(cause, l.releaseSpace(context.Background(), record.ID))
 	}
 	root, err := os.OpenRoot(path)
 	if err != nil {
@@ -170,7 +170,7 @@ func (s *Stage) Cleanup() error {
 	if err := s.syncRoot(); err != nil {
 		return err
 	}
-	if err := s.ledger.Release(context.Background(), s.record.ID); err != nil {
+	if err := s.ledger.releaseSpace(context.Background(), s.record.ID); err != nil {
 		return fmt.Errorf("release recall reservation: %w", err)
 	}
 	s.done = true

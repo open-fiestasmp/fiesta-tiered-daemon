@@ -188,10 +188,10 @@ func availableBytes(fd int) (uint64, error) {
 	return fs.Bavail * uint64(fs.Bsize), nil
 }
 
-// Reserve accounts for the full outstanding allocation even after files have
+// reserveSpace accounts for the full outstanding allocation even after files have
 // been written. One ledger is bound to one staging root, including its inode,
 // so separate subvolumes cannot accidentally maintain independent budgets.
-func (l *Ledger) Reserve(ctx context.Context, root string, bytes int64, ref Reference) (Reservation, error) {
+func (l *Ledger) reserveSpace(ctx context.Context, root string, bytes int64, ref Reference) (Reservation, error) {
 	if l.recovery || !ref.valid() {
 		return Reservation{}, errors.New("a valid recall reference and writer ledger are required")
 	}
@@ -268,9 +268,9 @@ func (l *Ledger) Reserve(ctx context.Context, root string, bytes int64, ref Refe
 	return r, nil
 }
 
-// Release is safe only after the caller has removed the associated staging
+// releaseSpace is safe only after the caller has removed the associated staging
 // files and synced their parent directory. A crash leaves the entry for review.
-func (l *Ledger) Release(ctx context.Context, id string) error {
+func (l *Ledger) releaseSpace(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("reservation ID is required")
 	}

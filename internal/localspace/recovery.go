@@ -128,7 +128,7 @@ func (l *Ledger) Recover(ctx context.Context, id string, verify SourceVerifier) 
 	if err := dir.Sync(); err != nil {
 		return err
 	}
-	return l.Release(context.Background(), id)
+	return l.releaseSpace(context.Background(), id)
 }
 
 func hashID(id string) bool {

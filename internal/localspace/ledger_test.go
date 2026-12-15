@@ -23,7 +23,7 @@ func TestReservationsSurviveRestartAndShareCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	first.free = func(int) (uint64, error) { return 1000, nil }
-	r, err := first.Reserve(context.Background(), root, 500, testReference())
+	r, err := first.reserveSpace(context.Background(), root, 500, testReference())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,16 +40,16 @@ func TestReservationsSurviveRestartAndShareCapacity(t *testing.T) {
 	if err != nil || len(records) != 1 || records[0] != r {
 		t.Fatalf("records = %#v, %v", records, err)
 	}
-	if _, err := second.Reserve(context.Background(), root, 401, testReference()); !errors.Is(err, ErrInsufficient) {
+	if _, err := second.reserveSpace(context.Background(), root, 401, testReference()); !errors.Is(err, ErrInsufficient) {
 		t.Fatalf("overcommitted after restart: %v", err)
 	}
-	if err := second.Release(context.Background(), r.ID); err != nil {
+	if err := second.releaseSpace(context.Background(), r.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.Reserve(context.Background(), root, 900, testReference()); err != nil {
+	if _, err := second.reserveSpace(context.Background(), root, 900, testReference()); err != nil {
 		t.Fatal(err)
 	}
-	if err := second.Release(context.Background(), r.ID); err == nil {
+	if err := second.releaseSpace(context.Background(), r.ID); err == nil {
 		t.Fatal("released an unknown reservation")
 	}
 	if _, err := Open(path, 99); err == nil {
@@ -79,7 +79,7 @@ func TestConcurrentReservationsAcrossConnections(t *testing.T) {
 		wg.Add(1)
 		go func(ledger *Ledger) {
 			defer wg.Done()
-			_, err := ledger.Reserve(context.Background(), root, 300, testReference())
+			_, err := ledger.reserveSpace(context.Background(), root, 300, testReference())
 			results <- err
 		}([]*Ledger{first, second}[i%2])
 	}
@@ -107,15 +107,15 @@ func TestInvalidAndCanceledReservations(t *testing.T) {
 	defer ledger.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := ledger.Reserve(ctx, root, 1, testReference()); !errors.Is(err, context.Canceled) {
+	if _, err := ledger.reserveSpace(ctx, root, 1, testReference()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled reservation: %v", err)
 	}
 	for _, path := range []string{"relative", root + "/../other"} {
-		if _, err := ledger.Reserve(context.Background(), path, 1, testReference()); err == nil {
+		if _, err := ledger.reserveSpace(context.Background(), path, 1, testReference()); err == nil {
 			t.Errorf("accepted path %s", path)
 		}
 	}
-	if _, err := ledger.Reserve(context.Background(), root, 0, testReference()); err == nil {
+	if _, err := ledger.reserveSpace(context.Background(), root, 0, testReference()); err == nil {
 		t.Fatal("accepted zero bytes")
 	}
 }
@@ -184,14 +184,14 @@ func TestLedgerRejectsAnotherOrReplacedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ledger.Close()
-	r, err := ledger.Reserve(context.Background(), root, 4096, testReference())
+	r, err := ledger.reserveSpace(context.Background(), root, 4096, testReference())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ledger.Release(context.Background(), r.ID); err != nil {
+	if err := ledger.releaseSpace(context.Background(), r.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ledger.Reserve(context.Background(), other, 4096, testReference()); err == nil {
+	if _, err := ledger.reserveSpace(context.Background(), other, 4096, testReference()); err == nil {
 		t.Fatal("accepted a second staging root")
 	}
 	if err := os.Rename(root, root+"-old"); err != nil {
@@ -200,7 +200,7 @@ func TestLedgerRejectsAnotherOrReplacedRoot(t *testing.T) {
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ledger.Reserve(context.Background(), root, 4096, testReference()); err == nil {
+	if _, err := ledger.reserveSpace(context.Background(), root, 4096, testReference()); err == nil {
 		t.Fatal("accepted a replaced staging root")
 	}
 }
