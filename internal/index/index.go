@@ -89,6 +89,16 @@ type RemoteFile struct {
 	File   BundleFile
 }
 
+// Retirement retains the identity and quota charge of a recalled remote copy
+// until a separate, guarded cleanup verifies and removes it.
+type Retirement struct {
+	Key
+	Tier         Tier
+	StoredBytes  int64
+	StoredSHA256 string
+	CreatedAt    time.Time
+}
+
 type Store struct {
 	db           *sql.DB
 	tier3Enabled bool
@@ -187,6 +197,16 @@ func (s *Store) init() error {
 			critical INTEGER NOT NULL CHECK (critical IN (0,1)),
 			created_at INTEGER NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS remote_retirements (
+			dimension TEXT NOT NULL,
+			region_x INTEGER NOT NULL,
+			region_z INTEGER NOT NULL,
+			tier INTEGER NOT NULL CHECK (tier IN (2,3)),
+			stored_bytes INTEGER NOT NULL CHECK (stored_bytes > 0),
+			stored_sha256 TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			PRIMARY KEY (dimension,region_x,region_z)
+		)`,
 	} {
 		if _, err := s.db.Exec(statement); err != nil {
 			return err
@@ -230,7 +250,13 @@ func (s *Store) init() error {
 		}
 		version = 2
 	}
-	if version != 2 {
+	if version == 2 {
+		if _, err := s.db.Exec(`UPDATE schema_meta SET version=3`); err != nil {
+			return err
+		}
+		version = 3
+	}
+	if version != 3 {
 		return fmt.Errorf("unsupported index schema version %d", version)
 	}
 	return nil
@@ -320,6 +346,14 @@ func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
 		return err
 	}
 	if tier != int(India) || state != string(Active) || remoteReady != 0 || pendingReady != 0 {
+		return ErrConflict
+	}
+	var retiring int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM remote_retirements WHERE dimension=? AND region_x=? AND region_z=?`,
+		key.Dimension, key.RegionX, key.RegionZ).Scan(&retiring); err != nil {
+		return err
+	}
+	if retiring != 0 {
 		return ErrConflict
 	}
 	if _, err := tx.Exec(`DELETE FROM bundle_files WHERE dimension=? AND region_x=? AND region_z=?`, key.Dimension, key.RegionX, key.RegionZ); err != nil {
@@ -543,7 +577,8 @@ func (s *Store) BeginMove(key Key, destination Tier, at time.Time) error {
 	if destination == Drive {
 		sourceReady = 1
 	}
-	result, err := s.db.Exec(`UPDATE regions SET state=?,tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND remote_ready=? AND pending_ready=0 AND pending_bytes=0 AND raw_bytes>=8192 AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-fA-F]*'`,
+	result, err := s.db.Exec(`UPDATE regions SET state=?,tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND remote_ready=? AND pending_ready=0 AND pending_bytes=0 AND raw_bytes>=8192 AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-fA-F]*'
+		AND NOT EXISTS (SELECT 1 FROM remote_retirements x WHERE x.dimension=regions.dimension AND x.region_x=regions.region_x AND x.region_z=regions.region_z)`,
 		next, unix(at), key.Dimension, key.RegionX, key.RegionZ, int(from), state, sourceReady)
 	return requireOne(result, err)
 }
@@ -723,9 +758,90 @@ func (s *Store) CommitRecall(key Key, rawBytes int64, sha256 string, at time.Tim
 	if rawBytes < 8192 || !validHash(sha256) {
 		return errors.New("raw size and SHA-256 are required")
 	}
-	result, err := s.db.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,pending_bytes=0,pending_stored_sha256='',last_accessed=MAX(last_accessed,?),tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// The old copy remains on disk after recall. Keep its identity and charge
+	// until a separate cleanup confirms removal.
+	result, err := tx.Exec(`INSERT INTO remote_retirements(dimension,region_x,region_z,tier,stored_bytes,stored_sha256,created_at)
+		SELECT dimension,region_x,region_z,tier,stored_bytes,stored_sha256,? FROM regions
+		WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1'
+		AND tier IN (2,3) AND remote_ready=1 AND pending_ready=0 AND lower(sha256)=lower(?)
+		AND stored_bytes>0 AND length(stored_sha256)=64`, unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	result, err = tx.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,pending_bytes=0,pending_stored_sha256='',last_accessed=MAX(last_accessed,?),tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
 		rawBytes, rawBytes, strings.ToLower(sha256), strings.ToLower(sha256), unix(at), unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
-	return requireOne(result, err)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Retirements() ([]Retirement, error) {
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,tier,stored_bytes,stored_sha256,created_at
+		FROM remote_retirements ORDER BY created_at,dimension,region_x,region_z`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []Retirement
+	for rows.Next() {
+		var retirement Retirement
+		var tier int
+		var created int64
+		if err := rows.Scan(&retirement.Dimension, &retirement.RegionX, &retirement.RegionZ, &tier,
+			&retirement.StoredBytes, &retirement.StoredSHA256, &created); err != nil {
+			return nil, err
+		}
+		retirement.Tier, retirement.CreatedAt = Tier(tier), fromUnix(created)
+		result = append(result, retirement)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) HasRetirement(key Key) (bool, error) {
+	if err := validateKey(key); err != nil {
+		return false, err
+	}
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM remote_retirements WHERE dimension=? AND region_x=? AND region_z=?)`,
+		key.Dimension, key.RegionX, key.RegionZ).Scan(&exists)
+	return exists, err
+}
+
+// CompleteRetirement is called only after the matching remote object has
+// been durably removed. Invalidate the quota sample until it is refreshed.
+func (s *Store) CompleteRetirement(retirement Retirement) error {
+	if err := validateKey(retirement.Key); err != nil {
+		return err
+	}
+	if (retirement.Tier != USA && retirement.Tier != Drive) ||
+		retirement.StoredBytes <= 0 || !validHash(retirement.StoredSHA256) {
+		return errors.New("invalid remote retirement")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`DELETE FROM remote_retirements WHERE dimension=? AND region_x=? AND region_z=?
+		AND tier=? AND stored_bytes=? AND stored_sha256=?
+		AND EXISTS (SELECT 1 FROM regions r WHERE r.dimension=remote_retirements.dimension
+		AND r.region_x=remote_retirements.region_x AND r.region_z=remote_retirements.region_z
+		AND r.tier=1 AND r.state='ACTIVE' AND r.remote_ready=0 AND r.pending_ready=0)`,
+		retirement.Dimension, retirement.RegionX, retirement.RegionZ, int(retirement.Tier),
+		retirement.StoredBytes, strings.ToLower(retirement.StoredSHA256))
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE tier_quota SET external_measured_at=0 WHERE tier=?`, int(retirement.Tier)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) AbortRecall(key Key, at time.Time) error {
@@ -742,7 +858,8 @@ func (s *Store) TierUsage(tier Tier) (int64, error) {
 		return 0, errors.New("invalid tier")
 	}
 	var bytes int64
-	err := s.db.QueryRow(`SELECT COALESCE(SUM(stored_bytes),0) FROM regions WHERE tier=?`, int(tier)).Scan(&bytes)
+	err := s.db.QueryRow(`SELECT (SELECT COALESCE(SUM(stored_bytes),0) FROM regions WHERE tier=?)
+		+ (SELECT COALESCE(SUM(stored_bytes),0) FROM remote_retirements WHERE tier=?)`, int(tier), int(tier)).Scan(&bytes)
 	return bytes, err
 }
 

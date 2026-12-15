@@ -744,8 +744,8 @@ func TestVersionOneQuotaSchemaMigratesExternalUsageColumns(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT version FROM schema_meta`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Fatalf("schema version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("schema version = %d, want 3", version)
 	}
 	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
 		t.Fatal(err)

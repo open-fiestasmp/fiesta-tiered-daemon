@@ -23,6 +23,7 @@ var ErrNotIdle = errors.New("region did not pass the held eviction gate")
 
 type Index interface {
 	Get(index.Key) (index.Region, error)
+	HasRetirement(index.Key) (bool, error)
 	Manifest(index.Key) ([]index.BundleFile, error)
 	ReplaceManifest(index.Key, []index.BundleFile) error
 	GetQuota(index.Tier) (index.Quota, error)
@@ -121,6 +122,13 @@ func (m *Mover) moveActive(ctx context.Context, root string, region index.Region
 		return Result{}, errors.New("region is not an unpinned active Tier 1 source")
 	}
 	key := region.Key
+	retiring, err := m.Index.HasRetirement(key)
+	if err != nil {
+		return Result{}, err
+	}
+	if retiring {
+		return Result{}, errors.New("previous Tier 2 copy is awaiting guarded retirement")
+	}
 	files, err := bundle.ScanRegion(ctx, root, key)
 	if err != nil {
 		return Result{}, err

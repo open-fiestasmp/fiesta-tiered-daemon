@@ -17,6 +17,7 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/catalog"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/eviction"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
@@ -356,4 +357,141 @@ func TestAccessTimeAndWritePreflight(t *testing.T) {
 		t.Fatalf("access time moved backwards: %v, %v", after.LastAccessed, err)
 	}
 	f.verifyLocal(t)
+}
+
+func TestRecallRetainsRemoteCopyAndBlocksNewMove(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	before, err := f.db.Get(f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.restorer.Restore(ctx, f.key); err != nil {
+		t.Fatal(err)
+	}
+	retirements, err := f.db.Retirements()
+	if err != nil || len(retirements) != 1 {
+		t.Fatalf("retirements = %+v, %v", retirements, err)
+	}
+	retired := retirements[0]
+	if retired.Key != f.key || retired.Tier != index.USA || retired.StoredBytes != before.StoredBytes ||
+		retired.StoredSHA256 != before.StoredSHA256 {
+		t.Fatalf("wrong retired copy: %+v", retired)
+	}
+	if _, err := f.store.Verify(ctx, f.key, retired.StoredSHA256); err != nil {
+		t.Fatalf("retained source unavailable: %v", err)
+	}
+	used, err := f.db.TierUsage(index.USA)
+	if err != nil || used != retired.StoredBytes {
+		t.Fatalf("retained bytes = %d, %v", used, err)
+	}
+	if err := f.db.BeginMove(f.key, index.USA, time.Now()); !errors.Is(err, index.ErrConflict) {
+		t.Fatalf("new move while old copy exists = %v", err)
+	}
+	if err := f.db.ReplaceManifest(f.key, f.manifest); !errors.Is(err, index.ErrConflict) {
+		t.Fatalf("manifest replacement while retirement pending = %v", err)
+	}
+	wrong := retired
+	wrong.StoredBytes++
+	if err := f.db.CompleteRetirement(wrong); !errors.Is(err, index.ErrConflict) {
+		t.Fatalf("mismatched retirement = %v", err)
+	}
+}
+
+type retirementGuard struct{ deny bool }
+
+func (g retirementGuard) Acquire(context.Context, index.Key, []string) (transfer.Permit, error) {
+	return retirementPermit{deny: g.deny, at: time.Now()}, nil
+}
+
+type retirementPermit struct {
+	deny bool
+	at   time.Time
+}
+
+func (p retirementPermit) Snapshot(context.Context) (eviction.Evidence, error) {
+	now := time.Now()
+	return eviction.Evidence{
+		ProximityBarrierAt: p.at, ProximityBarrierHeld: !p.deny,
+		PlayerSnapshotAt: now, PlayerSnapshotVerified: true,
+		EvictionGateAt: p.at, EvictionGateHeld: true, FDScanAt: now, FDScanVerified: true,
+		ChunkyBarrierAt: p.at, ChunkyBarrierHeld: true,
+	}, nil
+}
+
+func (retirementPermit) Close() error { return nil }
+
+type lostRemovalAck struct {
+	*objectstore.Store
+	fail bool
+}
+
+func (s *lostRemovalAck) RemoveVerified(ctx context.Context, key index.Key, hash string) error {
+	err := s.Store.RemoveVerified(ctx, key, hash)
+	if err == nil && s.fail {
+		s.fail = false
+		return errors.New("lost removal acknowledgement")
+	}
+	return err
+}
+
+func TestRetirementRequiresGuardAndRecoversLostAcknowledgement(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	if err := f.restorer.Restore(ctx, f.key); err != nil {
+		t.Fatal(err)
+	}
+	records, err := f.db.Retirements()
+	if err != nil || len(records) != 1 {
+		t.Fatalf("retirements: %v, %v", records, err)
+	}
+	source := &lostRemovalAck{Store: f.store, fail: true}
+	retirer := &transfer.Retirer{Index: f.db, Store: source, Guard: retirementGuard{deny: true}}
+	if err := retirer.Retire(ctx, f.root, records[0]); err == nil {
+		t.Fatal("unguarded retirement succeeded")
+	}
+	if _, err := f.store.Verify(ctx, f.key, records[0].StoredSHA256); err != nil {
+		t.Fatalf("guard denial removed source: %v", err)
+	}
+	retirer.Guard = retirementGuard{}
+	if err := retirer.Retire(ctx, f.root, records[0]); err == nil {
+		t.Fatal("lost acknowledgement was ignored")
+	}
+	if err := retirer.Retire(ctx, f.root, records[0]); err != nil {
+		t.Fatalf("retirement retry: %v", err)
+	}
+	f.verifyLocal(t)
+	records, err = f.db.Retirements()
+	if err != nil || len(records) != 0 {
+		t.Fatalf("retirement records remain: %v, %v", records, err)
+	}
+	quota, err := f.db.GetQuota(index.USA)
+	if err != nil || !quota.ExternalMeasuredAt.Equal(time.Unix(0, 0)) {
+		t.Fatalf("quota sample not invalidated: %+v, %v", quota, err)
+	}
+	if err := f.db.BeginMove(f.key, index.USA, time.Now()); err != nil {
+		t.Fatalf("new move blocked after cleanup: %v", err)
+	}
+}
+
+func TestRetirementPreservesChangedLocalAndRemoteCopies(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	if err := f.restorer.Restore(ctx, f.key); err != nil {
+		t.Fatal(err)
+	}
+	records, err := f.db.Retirements()
+	if err != nil || len(records) != 1 {
+		t.Fatalf("retirements: %v, %v", records, err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "entities", "r.-1.-1.mca"), make([]byte, 9000), 0600); err != nil {
+		t.Fatal(err)
+	}
+	retirer := &transfer.Retirer{Index: f.db, Store: f.store, Guard: retirementGuard{}}
+	if err := retirer.Retire(ctx, f.root, records[0]); err == nil {
+		t.Fatal("changed local copy allowed retirement")
+	}
+	if _, err := f.store.Verify(ctx, f.key, records[0].StoredSHA256); err != nil {
+		t.Fatalf("remote copy was lost: %v", err)
+	}
 }
