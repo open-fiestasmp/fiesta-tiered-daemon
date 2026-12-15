@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 type Config struct {
@@ -185,16 +187,29 @@ func VerifyHostKey(expected string, key ssh.PublicKey) error {
 }
 
 func readSigner(filename string) (ssh.Signer, error) {
-	info, err := os.Lstat(filename)
+	fd, err := unix.Open(filename, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Mode().Perm()&0077 != 0 {
+	file := os.NewFile(uintptr(fd), filename)
+	defer file.Close()
+	var before, after unix.Stat_t
+	if err := unix.Fstat(fd, &before); err != nil {
+		return nil, err
+	}
+	if before.Mode&unix.S_IFMT != unix.S_IFREG || before.Mode&0077 != 0 ||
+		before.Uid != uint32(os.Geteuid()) || before.Nlink != 1 || before.Size <= 0 || before.Size > 1<<20 {
 		return nil, errors.New("SSH identity must be a private regular file with permissions 0600 or stricter")
 	}
-	data, err := os.ReadFile(filename)
+	data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
 	if err != nil {
 		return nil, err
+	}
+	if err := unix.Fstat(fd, &after); err != nil {
+		return nil, err
+	}
+	if int64(len(data)) != before.Size || before.Size != after.Size || before.Mtim != after.Mtim || before.Ctim != after.Ctim {
+		return nil, errors.New("SSH identity changed while being read")
 	}
 	signer, err := ssh.ParsePrivateKey(data)
 	if err != nil {

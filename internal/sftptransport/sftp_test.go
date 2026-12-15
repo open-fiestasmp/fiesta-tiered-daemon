@@ -17,6 +17,7 @@ import (
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 func TestVerifyHostKeyPinsExactKey(t *testing.T) {
@@ -86,6 +87,24 @@ func TestReadSignerRejectsSymlinkAndLoosePermissions(t *testing.T) {
 	}
 	if _, err := readSigner(link); err == nil {
 		t.Fatal("accepted an identity symlink")
+	}
+}
+
+func TestReadSignerRejectsHardlinksAndNonRegularFiles(t *testing.T) {
+	key, _ := writeTestKey(t, "identity")
+	link := key + ".link"
+	if err := os.Link(key, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSigner(key); err == nil {
+		t.Fatal("accepted a multiply linked identity")
+	}
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := unix.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSigner(fifo); err == nil {
+		t.Fatal("accepted a FIFO identity")
 	}
 }
 
