@@ -28,13 +28,19 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 }
 
 func CollectBtrfsSimpleQuota(ctx context.Context, runner CommandRunner, subvolumePath string, expectedLimit int64) (Proof, error) {
+	return collectBtrfsSimpleQuota(ctx, runner, subvolumePath, expectedLimit, func() error {
+		return verifySubvolumePath(subvolumePath)
+	})
+}
+
+func collectBtrfsSimpleQuota(ctx context.Context, runner CommandRunner, subvolumePath string, expectedLimit int64, verifyPath func() error) (Proof, error) {
 	if runner == nil || !filepath.IsAbs(subvolumePath) || filepath.Clean(subvolumePath) != subvolumePath || subvolumePath == "/" || expectedLimit <= 0 {
 		return Proof{}, errors.New("runner, isolated subvolume path, and positive limit are required")
 	}
 	if err := ctx.Err(); err != nil {
 		return Proof{}, err
 	}
-	if err := verifySubvolumePath(subvolumePath); err != nil {
+	if err := verifyPath(); err != nil {
 		return Proof{}, err
 	}
 
@@ -50,7 +56,7 @@ func CollectBtrfsSimpleQuota(ctx context.Context, runner CommandRunner, subvolum
 	if err != nil {
 		return Proof{}, fmt.Errorf("read Btrfs quota groups: %w", err)
 	}
-	if err := verifySubvolumePath(subvolumePath); err != nil {
+	if err := verifyPath(); err != nil {
 		return Proof{}, err
 	}
 	after, afterDevice, err := collectSubvolume(ctx, runner, subvolumePath)

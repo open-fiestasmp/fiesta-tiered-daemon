@@ -22,7 +22,7 @@ It is not connected to either live server. Do not mount it over a world or enabl
 
 The index quota guard only works if every Tier 2 region write, archive staging write, and Git staging write uses the same quota index, and the external-usage scanner reports all existing staging files. No live roots are configured, no scheduled reporter or shared writer is connected, and no OS-enforced quota covering all Fiesta files has been verified. The eviction gate now blocks without quota evidence, but this code still does not enforce the USA cap in production.
 
-The SFTP store has only been exercised through a temporary local-filesystem adapter. A separate read-only check of the USA account confirmed that SFTP `statvfs` works and measured the shared filesystem, but no region bundle has been uploaded and no Fiesta-specific OS quota has been verified. Remote directory durability after a host crash or power loss has not been verified, so this remains a transport prototype rather than a production mover.
+The SFTP store has been exercised with local fixtures. A read-only check of the USA account confirmed that SFTP `statvfs` works and measured the shared filesystem. No current Fiesta-specific OS quota has been verified. The new pinned SSH quota collector was tested against a disposable Btrfs subvolume, not the live USA host. Remote directory durability after a host crash or power loss has not been verified, so this remains a transport prototype rather than a production mover.
 
 ## Transfer ordering
 
@@ -47,12 +47,12 @@ If the process stops before the ready marker, Tier 1 remains authoritative and a
 
 For recall, reserve local space first, fetch the entire bundle to a temporary directory, verify every file and the bundle manifest, atomically install it, then call `CommitRecall`. Keep the remote copy until the restored local bundle has been checked.
 
-The coordinator is only an isolated prototype: its production guard, remote transport, scheduler, and startup reconciler are not wired to a production catalog. The source remover requires caller-held barriers and has only been exercised against temporary fixtures. The Chunky lock adapter is tested against separate Go processes and Java `FileChannel`, but has no live lock path or production caller. These tests do not establish that transfers run today or that Paper, quota, player, and FUSE barriers can be safely acquired in production.
+The coordinator requires a quota proof bound to the same pinned host, account, and Tier 2 root as the store before removing source files. The remote quota guard collects the proof before taking the Paper and Chunky barriers, and rejects it if it expires. The coordinator is only an isolated prototype: its production guard, remote transport, scheduler, and startup reconciler are not wired to a production catalog. The source remover requires caller-held barriers and has only been exercised against temporary fixtures. The Chunky lock adapter is tested against separate Go processes and Java `FileChannel`, but has no live lock path or production caller. These tests do not establish that transfers run today or that Paper, quota, player, and FUSE barriers can be safely acquired in production.
 
 ## Blockers before a production trial
 
 - Read-only capacity checks on 2026-12-12 found limited headroom on the shared USA filesystem after preserving the 15 GiB free-space reserve. No Fiesta-specific allocation is verified; recheck before any transfer and require room for the complete candidate bundle.
-- The prototype uses an 80 GB Tier 2 hard cap and a 75 GB high-water mark. Before each upload, the SFTP store requires the server's `statvfs` extension and preserves a 15 GiB free-space reserve; uploads are serialized within one store instance. These are controller checks, not an OS-enforced quota. The OS quota must cover the shared Fiesta account's proxy, queue, backups, staging, and offload files together.
+- The prototype uses an 80 GB Tier 2 hard cap and a 75 GB high-water mark. Before each upload, the SFTP store requires the server's `statvfs` extension and preserves a 15 GiB free-space reserve; uploads are serialized within one store instance. The SFTP store also requires a fresh pinned SSH proof of the dedicated account subvolume and its 80 GB hard limit before creating a stage. The OS quota must cover the shared Fiesta account's proxy, queue, backups, staging, and offload files together. The account must be configured to keep all those files in the subvolume.
 - Before any transfer, the usage sample must cover all Fiesta-owned data sharing the USA disk, including proxy, queue, backups, object storage, and Git staging. The remote filesystem is shared and no Fiesta-specific OS quota has been verified, so production offload remains disabled.
 - No retained check verifies a WireGuard path between the India and USA nodes.
 - The FUSE catalog is still a test interface. It is not connected to the SQLite index or a remote transport.
@@ -130,3 +130,24 @@ FIESTA_TEST_FUSE=1 FIESTA_TEST_PAPER_JAR=/path/to/paper-bundler.jar \
 
 The test uses synthetic local data. It does not establish remote quota
 enforcement, production safety or player latency.
+
+### Remote quota verification
+
+Build `./cmd/fiesta-tier-quota-check` and run it with `-config` pointing to
+an owned private JSON file. The fields are `address`, `username`,
+`identity_file`, `host_key_sha256`, `account_root`, and `tier_root`.
+Keep this file and the SSH identity outside the repository. Obtain the host
+fingerprint and approved account subvolume from the host owner. The command
+runs read-only checks over pinned SSH and exits nonzero if it cannot verify
+the dedicated subvolume, its 80,000,000,000-byte simple quota, or the Tier 2
+root. It prints a JSON result with the measured limit and usage on success.
+
+The account subvolume must contain all Fiesta-managed data, including proxy,
+queue, backups and staging. Nested subvolumes and mounts are rejected. The
+check cannot prove that services are configured to write only inside that
+subvolume, so verify their paths with the host owner before any pilot.
+The command does not enable quotas, transfer data or change services.
+No production offload is enabled by this check.
+
+The disposable Btrfs integration script also tests the remote collector over
+an ephemeral loopback SSH connection. It does not modify Luna.

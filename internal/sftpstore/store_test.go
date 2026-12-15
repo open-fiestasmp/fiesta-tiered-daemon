@@ -15,7 +15,27 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
+
+func TestPutRequiresMatchingRemoteQuotaBeforeCreatingStage(t *testing.T) {
+	source, key, _ := fixture(t)
+	account := "/srv/fiesta"
+	config := testutil.QuotaServer(t, account, index.Tier2HardLimit+1)
+	remote := &localRemote{root: t.TempDir()}
+	if err := os.MkdirAll(remote.local(config.Root), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store := newStore(config.Root, func(context.Context) (remoteFS, error) { return remote, nil })
+	store.quotaConfig, store.authority, store.accountRoot = &config, config.Authority(), account
+	if _, err := store.Put(context.Background(), source, key); err == nil || !strings.Contains(err.Error(), "quota") {
+		t.Fatalf("wrong quota was accepted: %v", err)
+	}
+	entries, err := os.ReadDir(remote.local(config.Root))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("quota failure created remote data: %v", err)
+	}
+}
 
 type localRemote struct {
 	root                     string

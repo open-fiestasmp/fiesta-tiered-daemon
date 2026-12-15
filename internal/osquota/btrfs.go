@@ -18,6 +18,8 @@ type Proof struct {
 	limitBytes int64
 	usedBytes  int64
 	measuredAt time.Time
+	authority  string
+	tierRoot   string
 }
 
 // Subvolume identifies the Btrfs subvolume containing a configured path.
@@ -30,6 +32,8 @@ func (p Proof) LimitBytes() int64     { return p.limitBytes }
 func (p Proof) UsedBytes() int64      { return p.usedBytes }
 func (p Proof) MeasuredAt() time.Time { return p.measuredAt }
 func (p Proof) Path() string          { return p.path }
+func (p Proof) Authority() string     { return p.authority }
+func (p Proof) TierRoot() string      { return p.tierRoot }
 
 // ParseBtrfsSubvolume checks matching output from `btrfs inspect-internal
 // rootid`, `btrfs subvolume show`, and `stat -c %i` for path. The path must be

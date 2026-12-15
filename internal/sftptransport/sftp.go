@@ -27,6 +27,9 @@ type Config struct {
 	ConnectTimeout time.Duration
 }
 
+// Authority identifies the authenticated account on the pinned host.
+func (c Config) Authority() string { return c.HostKeySHA256 + "/" + c.Username }
+
 type Session struct {
 	SSH       *ssh.Client
 	SFTP      *sftp.Client
@@ -86,6 +89,48 @@ func (c Config) Validate() error {
 }
 
 func Dial(ctx context.Context, config Config) (*Session, error) {
+	sshClient, err := DialSSH(ctx, config)
+	if err != nil {
+		return nil, err
+	}
+	stop := context.AfterFunc(ctx, func() { _ = sshClient.Close() })
+	sftpClient, err := sftp.NewClient(sshClient, sftp.MaxPacket(32<<10), sftp.MaxConcurrentRequestsPerFile(8))
+	stop()
+	if err != nil {
+		_ = sshClient.Close()
+		return nil, fmt.Errorf("start Tier 2 SFTP: %w", err)
+	}
+	if _, ok := sftpClient.HasExtension("fsync@openssh.com"); !ok {
+		_ = sftpClient.Close()
+		_ = sshClient.Close()
+		return nil, errors.New("Tier 2 SFTP server lacks fsync@openssh.com")
+	}
+	if _, ok := sftpClient.HasExtension("posix-rename@openssh.com"); !ok {
+		_ = sftpClient.Close()
+		_ = sshClient.Close()
+		return nil, errors.New("Tier 2 SFTP server lacks posix-rename@openssh.com")
+	}
+	if err := ctx.Err(); err != nil {
+		_ = sftpClient.Close()
+		_ = sshClient.Close()
+		return nil, err
+	}
+	session := &Session{SSH: sshClient, SFTP: sftpClient, Root: config.Root, closed: make(chan struct{})}
+	if ctx.Done() != nil {
+		go func() {
+			select {
+			case <-ctx.Done():
+				_ = session.Close()
+			case <-session.closed:
+			}
+		}()
+	}
+	return session, nil
+}
+
+// DialSSH verifies the configured host key and authenticates without requiring
+// SFTP extensions. The caller owns the returned client and its lifetime.
+func DialSSH(ctx context.Context, config Config) (*ssh.Client, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
@@ -124,37 +169,7 @@ func Dial(ctx context.Context, config Config) (*Session, error) {
 		return nil, err
 	}
 	_ = conn.SetDeadline(time.Time{})
-	sftpClient, err := sftp.NewClient(sshClient, sftp.MaxPacket(32<<10), sftp.MaxConcurrentRequestsPerFile(8))
-	if err != nil {
-		_ = sshClient.Close()
-		return nil, fmt.Errorf("start Tier 2 SFTP: %w", err)
-	}
-	if _, ok := sftpClient.HasExtension("fsync@openssh.com"); !ok {
-		_ = sftpClient.Close()
-		_ = sshClient.Close()
-		return nil, errors.New("Tier 2 SFTP server lacks fsync@openssh.com")
-	}
-	if _, ok := sftpClient.HasExtension("posix-rename@openssh.com"); !ok {
-		_ = sftpClient.Close()
-		_ = sshClient.Close()
-		return nil, errors.New("Tier 2 SFTP server lacks posix-rename@openssh.com")
-	}
-	if err := ctx.Err(); err != nil {
-		_ = sftpClient.Close()
-		_ = sshClient.Close()
-		return nil, err
-	}
-	session := &Session{SSH: sshClient, SFTP: sftpClient, Root: config.Root, closed: make(chan struct{})}
-	if ctx.Done() != nil {
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = session.Close()
-			case <-session.closed:
-			}
-		}()
-	}
-	return session, nil
+	return sshClient, nil
 }
 
 func VerifyHostKey(expected string, key ssh.PublicKey) error {

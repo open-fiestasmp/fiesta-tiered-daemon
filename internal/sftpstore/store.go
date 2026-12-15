@@ -18,6 +18,7 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 )
 
@@ -51,6 +52,9 @@ const uploadHeadroomBytes uint64 = 1 << 20
 
 type Store struct {
 	root         string
+	authority    string
+	quotaConfig  *sftptransport.Config
+	accountRoot  string
 	open         openRemote
 	minFreeBytes int64
 	putMu        sync.Mutex
@@ -58,9 +62,13 @@ type Store struct {
 	locks        map[index.Key]chan struct{}
 }
 
-func New(config sftptransport.Config) (*Store, error) {
+func New(config sftptransport.Config, accountRoot string) (*Store, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
+	}
+	if !path.IsAbs(accountRoot) || path.Clean(accountRoot) != accountRoot || accountRoot == "/" ||
+		(config.Root != accountRoot && !strings.HasPrefix(config.Root, accountRoot+"/")) {
+		return nil, errors.New("account subvolume must contain the Tier 2 root")
 	}
 	store := newStore(config.Root, func(ctx context.Context) (remoteFS, error) {
 		session, err := sftptransport.Dial(ctx, config)
@@ -70,7 +78,14 @@ func New(config sftptransport.Config) (*Store, error) {
 		return &sftpFS{session: session}, nil
 	})
 	store.minFreeBytes = 15 << 30
+	store.authority = config.Authority()
+	store.quotaConfig, store.accountRoot = &config, accountRoot
 	return store, nil
+}
+
+// RemoteLocation binds a quota proof to the same host and root as this store.
+func (s *Store) RemoteLocation() (string, string, string) {
+	return s.authority, s.root, s.accountRoot
 }
 
 func newStore(root string, open openRemote) *Store {
@@ -113,6 +128,17 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 		return existing, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return objectstore.Manifest{}, err
+	}
+	if s.quotaConfig != nil {
+		proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, *s.quotaConfig, s.accountRoot, index.Tier2HardLimit)
+		if err != nil {
+			return objectstore.Manifest{}, fmt.Errorf("verify remote quota before upload: %w", err)
+		}
+		if proof.Authority() != s.authority || proof.TierRoot() != s.root || proof.Path() != s.accountRoot ||
+			proof.UsedBytes() > index.Tier2HighWater-int64(uploadHeadroomBytes) ||
+			manifest.RawBytes > index.Tier2HighWater-int64(uploadHeadroomBytes)-proof.UsedBytes() {
+			return objectstore.Manifest{}, errors.New("remote quota does not cover this upload")
+		}
 	}
 	if err := ensureRemoteDirs(remote, path.Dir(final)); err != nil {
 		return objectstore.Manifest{}, err

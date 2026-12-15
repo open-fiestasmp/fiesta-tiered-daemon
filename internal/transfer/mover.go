@@ -286,6 +286,9 @@ func (m *Mover) resumeReady(ctx context.Context, root string, region index.Regio
 	if err != nil {
 		return Result{}, fmt.Errorf("collect recovery evidence: %w", err)
 	}
+	if err := verifyRemoteQuota(m.Tier2, evidence, m.now()); err != nil {
+		return Result{}, err
+	}
 	evidence.Now = m.now()
 	decision := eviction.EvaluateReadyRemoval(key, paths, evidence)
 	if !decision.Eligible {
@@ -326,6 +329,12 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, fmt.Errorf("collect final eviction evidence: %w", err))
 		}
 		return Result{}, fmt.Errorf("collect final eviction evidence: %w", err)
+	}
+	if err := verifyRemoteQuota(m.Tier2, evidence, m.now()); err != nil {
+		if begin {
+			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, err)
+		}
+		return Result{}, err
 	}
 	currentFiles, err := bundle.ScanRegion(ctx, root, key)
 	if err != nil {

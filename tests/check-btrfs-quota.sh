@@ -36,7 +36,7 @@ btrfs subvolume create "$root/mount/tier2"
 btrfs qgroup limit 64M "$root/mount/tier2"
 printf 'quota payload\\n' > "$root/mount/tier2/probe"
 sync -f "$root/mount"
-FIESTA_BTRFS_TEST_SUBVOLUME="$root/mount/tier2" "$test_binary" -test.run '^TestCollectRealBtrfsQuota$' -test.v
+FIESTA_BTRFS_TEST_SUBVOLUME="$root/mount/tier2" "$test_binary" -test.run '^TestCollectReal(Remote)?BtrfsQuota$' -test.v
 python3 - "$root/mount" <<'PY'
 import errno
 import os

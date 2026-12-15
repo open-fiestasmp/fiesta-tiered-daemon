@@ -16,20 +16,18 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
 
-func moverQuotaProof(at time.Time) osquota.Proof {
-	status := "Quotas on /srv/fiesta:\n  Enabled: yes\n  Mode: squota\n  Inconsistent: no\n  Override limits: no\n"
-	groups := "qgroupid rfer excl max_rfer max_excl path\n0/256 50000000000 50000000000 80000000000 none /srv/fiesta\n"
-	subvolume, err := osquota.ParseBtrfsSubvolume("/srv/fiesta", "256", "Subvolume ID: 256\n", "256")
+func moverQuotaProof(t *testing.T) (osquota.Proof, sftptransport.Config) {
+	t.Helper()
+	config := testutil.QuotaServer(t, "/srv/fiesta", index.Tier2HardLimit)
+	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(context.Background(), config, "/srv/fiesta", index.Tier2HardLimit)
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
-	proof, err := osquota.ParseBtrfsSimpleQuota(status, groups, subvolume, index.Tier2HardLimit, at)
-	if err != nil {
-		panic(err)
-	}
-	return proof
+	return proof, config
 }
 
 func TestMovePublishesVerifiedMarkerBeforeRemovingSource(t *testing.T) {
@@ -82,7 +80,7 @@ func TestMoveGateDenialKeepsSourceAndCleansStaging(t *testing.T) {
 func TestMoveRequiresOSQuotaEvidence(t *testing.T) {
 	fixture := newMoveFixture(t)
 	fixture.guard.evidence.OSQuota = osquota.Proof{}
-	if _, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key); !errors.Is(err, ErrNotIdle) || !strings.Contains(err.Error(), "OS-enforced Tier 2 quota measurement is missing, stale, or unverified") {
+	if _, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key); err == nil || !strings.Contains(err.Error(), "quota proof does not match") {
 		t.Fatalf("move error = %v, want missing OS quota denial", err)
 	}
 	region, err := fixture.db.Get(fixture.key)
@@ -205,7 +203,7 @@ func TestStartupReconcileBlocksUnsupportedRecallState(t *testing.T) {
 
 func TestMoveDiscardsStagedCopyWhenChunkChanges(t *testing.T) {
 	fixture := newMoveFixture(t)
-	fixture.mover.Tier2 = mutatingStore{store: fixture.store, path: filepath.Join(fixture.root, "region", "r.0.0.mca")}
+	fixture.mover.Tier2 = mutatingStore{fixtureStore: fixture.mover.Tier2.(*fixtureStore), path: filepath.Join(fixture.root, "region", "r.0.0.mca")}
 	if _, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key); err == nil || !strings.Contains(err.Error(), "changed while Tier 2 was being staged") {
 		t.Fatalf("move error = %v, want staged-source race detection", err)
 	}
@@ -265,7 +263,8 @@ type moveFixture struct {
 
 func newMoveFixture(t *testing.T) *moveFixture {
 	t.Helper()
-	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	proof, config := moverQuotaProof(t)
+	now := time.Now().UTC()
 	key := index.Key{Dimension: "overworld", RegionX: 0, RegionZ: 0}
 	root := filepath.Join(t.TempDir(), "world")
 	regionPath := filepath.Join(root, "region", "r.0.0.mca")
@@ -321,7 +320,7 @@ func newMoveFixture(t *testing.T) *moveFixture {
 		FDScanAt:               now.Add(-2 * time.Second),
 		FDScanVerified:         true,
 		EvictionGateHeld:       true,
-		OSQuota:                moverQuotaProof(now.Add(-time.Second)),
+		OSQuota:                proof,
 		OSQuotaPath:            "/srv/fiesta",
 		ChunkyBarrierAt:        now.Add(-3 * time.Second),
 		ChunkyBarrierHeld:      true,
@@ -330,7 +329,7 @@ func newMoveFixture(t *testing.T) *moveFixture {
 	source := &testSourceRemover{}
 	mover := &Mover{
 		Index:   db,
-		Tier2:   store,
+		Tier2:   &fixtureStore{Store: store, config: config},
 		Guard:   guard,
 		Source:  source,
 		IdleTTL: 4 * time.Hour,
@@ -395,9 +394,18 @@ func (r *testSourceRemover) RemoveIfUnchanged(_ context.Context, root string, ke
 	return nil
 }
 
+type fixtureStore struct {
+	*objectstore.Store
+	config sftptransport.Config
+}
+
+func (s *fixtureStore) RemoteLocation() (string, string, string) {
+	return s.config.Authority(), s.config.Root, "/srv/fiesta"
+}
+
 type mutatingStore struct {
-	store *objectstore.Store
-	path  string
+	*fixtureStore
+	path string
 }
 
 type touchingIndex struct {
@@ -415,7 +423,7 @@ func (i touchingIndex) ReadyMoveIdle(key index.Key, tier index.Tier, bytes int64
 }
 
 func (s mutatingStore) Put(ctx context.Context, root string, key index.Key) (objectstore.Manifest, error) {
-	manifest, err := s.store.Put(ctx, root, key)
+	manifest, err := s.fixtureStore.Put(ctx, root, key)
 	if err != nil {
 		return manifest, err
 	}
@@ -426,11 +434,11 @@ func (s mutatingStore) Put(ctx context.Context, root string, key index.Key) (obj
 }
 
 func (s mutatingStore) Verify(ctx context.Context, key index.Key, hash string) (objectstore.Manifest, error) {
-	return s.store.Verify(ctx, key, hash)
+	return s.fixtureStore.Verify(ctx, key, hash)
 }
 
 func (s mutatingStore) RemoveVerified(ctx context.Context, key index.Key, hash string) error {
-	return s.store.RemoveVerified(ctx, key, hash)
+	return s.fixtureStore.RemoveVerified(ctx, key, hash)
 }
 
 func bytesWithMarker(size, position int) []byte {
