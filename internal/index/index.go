@@ -318,27 +318,27 @@ func (s *Store) Get(key Key) (Region, error) {
 	return region, err
 }
 
-func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
+func validateManifest(key Key, files []BundleFile) (int64, time.Time, string, error) {
 	if err := validateKey(key); err != nil {
-		return err
+		return 0, time.Time{}, "", err
 	}
 	if len(files) == 0 || len(files) > 4096 {
-		return errors.New("bundle manifest must contain between 1 and 4096 files")
+		return 0, time.Time{}, "", errors.New("bundle manifest must contain between 1 and 4096 files")
 	}
 	seen := make(map[string]struct{}, len(files))
 	var total int64
 	var newest time.Time
 	for _, file := range files {
 		if !validBundleFile(key, file) {
-			return errors.New("invalid bundle file metadata")
+			return 0, time.Time{}, "", errors.New("invalid bundle file metadata")
 		}
 		identity := file.Component + "\x00" + file.Filename
 		if _, ok := seen[identity]; ok {
-			return errors.New("duplicate bundle file")
+			return 0, time.Time{}, "", errors.New("duplicate bundle file")
 		}
 		seen[identity] = struct{}{}
 		if total > int64(^uint64(0)>>1)-file.RawBytes {
-			return errors.New("bundle size overflows int64")
+			return 0, time.Time{}, "", errors.New("bundle size overflows int64")
 		}
 		total += file.RawBytes
 		if file.ModTime.After(newest) {
@@ -347,9 +347,49 @@ func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
 	}
 	mainName := fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ)
 	if _, ok := seen["region\x00"+mainName]; !ok {
-		return errors.New("bundle manifest is missing its terrain region file")
+		return 0, time.Time{}, "", errors.New("bundle manifest is missing its terrain region file")
 	}
-	bundleHash := BundleManifestHash(files)
+	return total, newest, BundleManifestHash(files), nil
+
+}
+
+// InsertLocalBundle atomically creates an active region and its complete manifest.
+// Unknown access history starts at observation time, never at the file's mtime.
+// Existing rows are never changed.
+func (s *Store) InsertLocalBundle(key Key, files []BundleFile, observed time.Time) error {
+	total, newest, hash, err := validateManifest(key, files)
+	if err != nil {
+		return err
+	}
+	if observed.IsZero() || newest.IsZero() {
+		return errors.New("observation time and file modification times are required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`INSERT INTO regions(dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at)
+		VALUES(?,?,?,?,1,'ACTIVE',0,0,0,?,?,?,?,0,'',?,?,?) ON CONFLICT(dimension,region_x,region_z) DO NOTHING`,
+		key.Dimension, key.RegionX, key.RegionZ, fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ),
+		total, total, hash, hash, unix(observed), unix(newest), unix(observed))
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	for _, file := range files {
+		if _, err := tx.Exec(`INSERT INTO bundle_files(dimension,region_x,region_z,component,filename,raw_bytes,sha256,mode,modified_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+			key.Dimension, key.RegionX, key.RegionZ, file.Component, file.Filename, file.RawBytes, strings.ToLower(file.SHA256), file.Mode&0777, unix(file.ModTime)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
+	total, newest, bundleHash, err := validateManifest(key, files)
+	if err != nil {
+		return err
+	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -548,6 +588,28 @@ func (s *Store) EvictionCandidates(cutoff time.Time, limit int) ([]Region, error
 		result = append(result, region)
 	}
 	return result, rows.Err()
+}
+
+// LocalRegions lists active local markers for offline inventory reconciliation.
+func (s *Store) LocalRegions(dimension string) ([]Region, error) {
+	if err := validateKey(Key{Dimension: dimension}); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at
+		FROM regions WHERE dimension=? AND tier=1 AND state='ACTIVE' ORDER BY region_x,region_z`, dimension)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var regions []Region
+	for rows.Next() {
+		region, err := scanRegion(rows)
+		if err != nil {
+			return nil, err
+		}
+		regions = append(regions, region)
+	}
+	return regions, rows.Err()
 }
 
 // InFlightMoves returns every row that must be reconciled before the world

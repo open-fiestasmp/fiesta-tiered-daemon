@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -19,6 +20,117 @@ import (
 )
 
 var components = []string{"region", "entities", "poi"}
+
+// Inventory records the canonical members of each region in a dimension.
+// The caller must hold an exclusive writer barrier while collecting and using it.
+type Inventory struct {
+	root      string
+	dimension string
+	regions   map[index.Key]map[string][]string
+}
+
+func Discover(ctx context.Context, root, dimension string) (*Inventory, error) {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root ||
+		(dimension != "overworld" && dimension != "nether" && dimension != "end") {
+		return nil, errors.New("clean absolute dimension root and valid dimension are required")
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil || resolved != root {
+		return nil, errors.New("dimension root must not traverse symlinks")
+	}
+	inventory := &Inventory{root: root, dimension: dimension, regions: make(map[index.Key]map[string][]string)}
+	for _, component := range components {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dir := filepath.Join(root, component)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) && component != "region" {
+			continue
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s must be a real directory", component)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			x, z, ok, err := FileRegion(entry.Name())
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			if !entry.Type().IsRegular() {
+				return nil, fmt.Errorf("%s/%s is not a regular file", component, entry.Name())
+			}
+			key := index.Key{Dimension: dimension, RegionX: x, RegionZ: z}
+			if inventory.regions[key] == nil {
+				inventory.regions[key] = make(map[string][]string)
+			}
+			inventory.regions[key][component] = append(inventory.regions[key][component], entry.Name())
+		}
+	}
+	return inventory, nil
+}
+
+func (i *Inventory) Keys() []index.Key {
+	keys := make([]index.Key, 0, len(i.regions))
+	for key := range i.regions {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(a, b int) bool {
+		if keys[a].RegionX == keys[b].RegionX {
+			return keys[a].RegionZ < keys[b].RegionZ
+		}
+		return keys[a].RegionX < keys[b].RegionX
+	})
+	return keys
+}
+
+// Scan hashes the discovered members and checks their external chunk references.
+func (i *Inventory) Scan(ctx context.Context, key index.Key) ([]index.BundleFile, error) {
+	members, ok := i.regions[key]
+	if !ok || key.Dimension != i.dimension {
+		return nil, errors.New("region is absent from inventory")
+	}
+	terrain := fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ)
+	found := false
+	for _, name := range members["region"] {
+		found = found || name == terrain
+	}
+	if !found {
+		return nil, errors.New("region has sidecars without terrain")
+	}
+	var files []index.BundleFile
+	for _, component := range components {
+		names := make(map[string]bool, len(members[component]))
+		for _, name := range members[component] {
+			names[name] = true
+		}
+		for _, name := range members[component] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			file, refs, err := hashStableFile(ctx, filepath.Join(i.root, component), component, name, key)
+			if err != nil {
+				return nil, err
+			}
+			for _, ref := range refs {
+				if !names[ref] {
+					return nil, fmt.Errorf("region file references missing oversized chunk %s/%s", component, ref)
+				}
+			}
+			files = append(files, file)
+		}
+	}
+	return files, nil
+}
 
 func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]index.BundleFile, error) {
 	if !filepath.IsAbs(dimensionRoot) || key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {

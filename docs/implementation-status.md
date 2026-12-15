@@ -90,3 +90,19 @@ The offline guard now requires a held daemon lifecycle lock. A separate process 
 At 15:49 IST, a disposable Paper/FUSE test exposed a handle-release deadlock under the eviction gate. The release path now records access while retaining the handle without waiting on that gate. The Paper test passed after the fix, including a loopback admission probe. Race tests cover failed access recording and unsafe object paths. SFTP locks now cover multiple store instances in one process and release unused entries. The full Go race suite and vet passed. No production eviction or transfer was enabled.
 
 At 16:43 IST, the prototype added startup recovery for reservations left before a move begins. It verifies the unchanged local bundle before removing a matching published copy and releasing the reservation. Unrecognized reservations, changed source files and abandoned upload stages require review and block startup. The race suite, vet and a disposable loopback OpenSSH round trip passed. Production offload remains disabled. A read-only check found no enforced Fiesta-specific filesystem quota on the shared USA host.
+
+## Offline index bootstrap — 2026-12-15
+
+The isolated `fiesta-tier-bootstrap` command inventories all three dimensions and
+atomically records each complete local region bundle. It requires a private
+config, an explicit `-execute` flag, a stopped Paper service, the Paper startup
+lock, the Chunky writer lock and the daemon lifecycle lock. It refuses unresolved
+moves, missing indexed terrain, unsafe names and local files conflicting with a
+remote marker. An interrupted run can resume without replacing existing rows.
+
+Unknown access history is set to the observation time. Existing local rows
+are marked observed again because Paper may have accessed them outside FUSE.
+This does not establish a historical idle period. Keep all writers stopped
+through reconciliation, bootstrap and verified FUSE mounting, and collect a
+full idle window before considering eviction. The command does not mount,
+transfer or remove world data. It has only been tested on disposable worlds.
