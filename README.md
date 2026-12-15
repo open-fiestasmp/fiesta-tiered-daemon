@@ -141,8 +141,17 @@ FIESTA_TEST_FUSE=1 FIESTA_TEST_PAPER_JAR=/path/to/paper-bundler.jar \
   go test -count=1 -timeout 240s -run '^TestPaperGuardDisposable$' -v ./internal/transfer
 ```
 
-The test uses synthetic local data. It does not establish remote quota
-enforcement, production safety or player latency.
+The test uses synthetic local data. It exercises a guarded move and full bundle
+recall through mounted FUSE with a local object store and a simulated quota
+collector. It does not establish remote quota enforcement or production safety.
+
+For a loopback player check, also set `FIESTA_TEST_COLD_PLUGIN` to the absolute
+path of the companion `FiestaTierE2E.jar` and `FIESTA_TEST_NODE_MODULES` to the
+absolute path of its client `node_modules` directory. The test seeds a saved
+chunk, moves its region, then verifies the client receives the target chunk and
+Paper finds the saved block. The logged client timing includes local login or
+spawn processing as indicated. It does not measure Luna SFTP or internet latency.
+The seed and test servers run on loopback in a temporary directory.
 
 ### Disposable OpenSSH transfer check
 

@@ -4,8 +4,11 @@ package transfer
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"net"
 	"os"
@@ -16,8 +19,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/catalog"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/chunkylock"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/procscan"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/recall"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/regionfs"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
 
 func TestParsePaperAccess(t *testing.T) {
@@ -108,6 +119,96 @@ func TestPaperGuardDisposable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	var coldKey index.Key
+	coldPlugin := os.Getenv("FIESTA_TEST_COLD_PLUGIN")
+	if coldPlugin != "" {
+		if os.Getenv("FIESTA_TEST_NODE_MODULES") == "" {
+			t.Fatal("cold client test requires FIESTA_TEST_NODE_MODULES")
+		}
+		seedDisposableWorld(t, jar, serverDir, coldPlugin, base)
+		coldKey = index.Key{Dimension: "overworld", RegionX: 10, RegionZ: 10}
+		for _, component := range []string{"region", "entities", "poi"} {
+			source, target := filepath.Join(visible, component), filepath.Join(backing, component)
+			if err := os.MkdirAll(target, 0700); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := os.ReadDir(source)
+			if os.IsNotExist(err) && component != "region" {
+				continue
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				if !entry.Type().IsRegular() {
+					t.Fatalf("unexpected seeded file %s", entry.Name())
+				}
+				if err := os.Rename(filepath.Join(source, entry.Name()), filepath.Join(target, entry.Name())); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	// A second, untouched region exercises the full move and FUSE recall path.
+	keyToMove := index.Key{Dimension: "overworld", RegionX: 202, RegionZ: 202}
+	terrain := make([]byte, 3*4096)
+	terrain[2], terrain[3] = 2, 1
+	binary.BigEndian.PutUint32(terrain[8192:8196], 1)
+	terrain[8196] = 0x82
+	files := map[string][]byte{
+		"region/r.202.202.mca":   terrain,
+		"region/c.6464.6464.mcc": []byte("oversized chunk fixture"),
+		"entities/r.202.202.mca": make([]byte, 8192),
+		"poi/r.202.202.mca":      make([]byte, 8192),
+	}
+	for name, data := range files {
+		path := filepath.Join(backing, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db, err := index.Open(filepath.Join(base, "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	manifest, err := bundle.ScanRegion(context.Background(), backing, keyToMove)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InsertLocalBundle(keyToMove, manifest, time.Now().Add(-5*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if coldPlugin != "" {
+		coldManifest, err := bundle.ScanRegion(context.Background(), backing, coldKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.InsertLocalBundle(coldKey, coldManifest, time.Now().Add(-5*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.ConfigureQuota(index.USA, index.Tier2HardLimit, index.Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	store, err := objectstore.New(filepath.Join(base, "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(base, "stage")
+	if err := os.Mkdir(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := localspace.Open(filepath.Join(base, "space.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	restorer := &recall.Restorer{Index: db, Source: store, Ledger: ledger, StagingRoot: stage,
+		Roots: map[string]string{"overworld": backing}}
 	roots := make(map[string]*regionfs.Root)
 	for _, component := range []string{"region", "entities", "poi"} {
 		v, b := filepath.Join(visible, component), filepath.Join(backing, component)
@@ -121,7 +222,11 @@ func TestPaperGuardDisposable(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		root, err := regionfs.NewRoot(b, emptyCatalog{})
+		componentCatalog, err := catalog.New(db, restorer, "overworld", component)
+		if err != nil {
+			t.Fatal(err)
+		}
+		root, err := regionfs.NewRoot(b, componentCatalog)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -141,8 +246,13 @@ func TestPaperGuardDisposable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("java", "-XX:ActiveProcessorCount=2", "-Xms512M", "-Xmx1G",
-		"-Dfiesta.worldTier.controlDirectory="+control, "-Dfiesta.worldTier.accessTrackingEnabled=true", "-jar", jar, "nogui")
+	args := []string{"-XX:ActiveProcessorCount=2", "-Xms512M", "-Xmx1G",
+		"-Dfiesta.worldTier.controlDirectory=" + control, "-Dfiesta.worldTier.accessTrackingEnabled=true"}
+	if coldPlugin != "" {
+		args = append(args, "-Dfiesta.test.mode=cold", "-Dfiesta.test.chunkX=320", "-Dfiesta.test.chunkZ=320",
+			"-Dfiesta.test.keepAliveSeconds=120", "-Dfiesta.test.result="+filepath.Join(base, "cold-result"))
+	}
+	cmd := exec.Command("java", append(args, "-jar", jar, "nogui")...)
 	cmd.Dir, cmd.Stdout, cmd.Stderr = serverDir, log, log
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -175,7 +285,7 @@ func TestPaperGuardDisposable(t *testing.T) {
 			t.Logf("Paper log tail: %s", b)
 		}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Second)
 	defer cancel()
 	for {
 		b, _ := os.ReadFile(logPath)
@@ -323,4 +433,195 @@ func TestPaperGuardDisposable(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+
+	// The quota collector is a loopback fixture and the object store is local.
+	// Paper, FUSE, the index, barriers and the move/recall operations are real.
+	config := testutil.QuotaServer(t, "/srv/fiesta", index.Tier2HardLimit)
+	lockPath := filepath.Join(base, "chunky.lock")
+	if err := os.WriteFile(lockPath, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	chunky, err := chunkylock.Open(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mounts []procscan.Mount
+	for _, component := range []string{"region", "entities", "poi"} {
+		mounts = append(mounts, procscan.Mount{Visible: filepath.Join(visible, component), Backing: filepath.Join(backing, component)})
+	}
+	stack := &RemoteQuotaGuard{Transport: config, AccountRoot: "/srv/fiesta",
+		Base: &ChunkyGuard{Lock: chunky, Base: &DescriptorGuard{Base: guard, Mounts: mounts}}}
+	if err := db.ReconcileExternalUsage(index.USA, 0, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	// A short test-only TTL still requires continuous Paper tracking.
+	time.Sleep(1200 * time.Millisecond)
+	mover := &Mover{Index: db, Tier2: &fixtureStore{Store: store, config: config}, Guard: stack,
+		Source: FilesystemSourceRemover{}, IdleTTL: time.Second}
+	result, err := mover.Move(ctx, backing, keyToMove)
+	if err != nil || result.State != index.Warm {
+		t.Fatalf("move under Paper guard: %+v, %v", result, err)
+	}
+	for name := range files {
+		if _, err := os.Stat(filepath.Join(backing, name)); !os.IsNotExist(err) {
+			t.Fatalf("source %s still present: %v", name, err)
+		}
+	}
+	if err := catalogPrepare(ctx, db, restorer); err != nil {
+		t.Fatal(err)
+	}
+	startRecall := time.Now()
+	data, err := os.ReadFile(filepath.Join(visible, "region", "r.202.202.mca"))
+	if err != nil || !bytes.Equal(data, terrain) {
+		t.Fatalf("FUSE cold read failed: %v", err)
+	}
+	t.Logf("isolated FUSE cold read and full bundle recall: %s", time.Since(startRecall))
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(backing, name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("restored %s differs: %v", name, err)
+		}
+	}
+	state, err := db.Get(keyToMove)
+	if err != nil || state.Tier != index.India || state.State != index.Active || state.RemoteReady {
+		t.Fatalf("recalled state: %+v, %v", state, err)
+	}
+	if coldPlugin != "" {
+		if err := db.ReconcileExternalUsage(index.USA, 0, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		result, err := mover.Move(ctx, backing, coldKey)
+		if err != nil || result.State != index.Warm {
+			t.Fatalf("move seeded player target: %+v, %v", result, err)
+		}
+		checkColdClient(t, ctx, base, db, coldKey)
+	}
+}
+
+func seedDisposableWorld(t *testing.T, jar, serverDir, plugin, base string) {
+	t.Helper()
+	data, err := os.ReadFile(plugin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(serverDir, "plugins"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(serverDir, "plugins", "FiestaTierE2E.jar"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "java", "-XX:ActiveProcessorCount=2", "-Xms512M", "-Xmx1G",
+		"-Dfiesta.test.mode=seed", "-Dfiesta.test.chunkX=320", "-Dfiesta.test.chunkZ=320",
+		"-Dfiesta.test.result="+filepath.Join(base, "seed-result"), "-jar", jar, "nogui")
+	cmd.Dir = serverDir
+	log, err := os.Create(filepath.Join(base, "seed.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	cmd.Stdout, cmd.Stderr = log, log
+	if err := cmd.Run(); err != nil {
+		t.Fatal("disposable seed server failed:", err)
+	}
+	result, err := os.ReadFile(filepath.Join(base, "seed-result"))
+	if err != nil || !strings.Contains(string(result), "SEEDED:") {
+		t.Fatalf("disposable seed failed: %s, %v", result, err)
+	}
+}
+
+func checkColdClient(t *testing.T, ctx context.Context, base string, db *index.Store, key index.Key) {
+	t.Helper()
+	probe := exec.CommandContext(ctx, "node", "../../tests/cold-client.js", base)
+	probe.Env = append(os.Environ(), "FIESTA_TEST_PORT=25784")
+	log, err := os.Create(filepath.Join(base, "cold-client.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	probe.Stdout, probe.Stderr = log, log
+	if err := probe.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- probe.Wait() }()
+	finished := false
+	defer func() {
+		if !finished {
+			_ = probe.Process.Kill()
+			<-done
+		}
+	}()
+	received := filepath.Join(base, "client-received")
+	for {
+		if _, err := os.Stat(received); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			finished = true
+			output, _ := os.ReadFile(filepath.Join(base, "cold-client.log"))
+			t.Fatalf("cold client exited before target chunk: %v, %s", err, output)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	for {
+		result, _ := os.ReadFile(filepath.Join(base, "cold-result"))
+		if strings.Contains(string(result), "COLD_CLIENT_CHUNK_READY:") {
+			t.Logf("Paper teleport and block verification: %s", strings.TrimSpace(string(result)))
+			break
+		}
+		if strings.Contains(string(result), "FAILED") || strings.Contains(string(result), "CHECK_FAILED") || strings.Contains(string(result), "TIMEOUT") {
+			t.Fatalf("cold Paper verification failed: %s", result)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	data, err := os.ReadFile(received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var timing struct {
+		ClientElapsedMS int64 `json:"clientElapsedMs"`
+		LoginToChunkMS  int64 `json:"loginToChunkMs"`
+	}
+	if err := json.Unmarshal(data, &timing); err != nil || timing.LoginToChunkMS <= 0 {
+		t.Fatalf("invalid client timing: %s, %v", data, err)
+	}
+	t.Logf("loopback client received target chunk %d ms after start, %d ms after login", timing.ClientElapsedMS, timing.LoginToChunkMS)
+	state, err := db.Get(key)
+	if err != nil || state.Tier != index.India || state.State != index.Active || state.RemoteReady {
+		t.Fatalf("client recall state: %+v, %v", state, err)
+	}
+	if err := os.WriteFile(filepath.Join(base, "client-release"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		finished = true
+		if err != nil {
+			t.Fatalf("cold client failed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
+
+func catalogPrepare(ctx context.Context, db *index.Store, restorer *recall.Restorer) error {
+	for _, component := range []string{"region", "entities", "poi"} {
+		c, err := catalog.New(db, restorer, "overworld", component)
+		if err != nil {
+			return err
+		}
+		if err := c.PrepareMount(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }

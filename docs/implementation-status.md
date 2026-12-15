@@ -112,3 +112,14 @@ start of continuous healthy tracking. Both normal eviction and interrupted
 removal require a full idle window across Paper and the index. A Paper restart
 or tracking failure resets that window. The mover refreshes access evidence
 after the final source scan. The companion Paper change is required.
+
+## Guarded move and client recall — 2026-12-15
+
+The disposable Paper/FUSE test now moves a complete synthetic bundle under the
+Paper, descriptor and Chunky barriers, then verifies every restored member.
+An optional loopback protocol client also joins a seeded world, receives the
+restored target chunk, and checks the saved block through Paper. The race-enabled
+run passed at 19:02 IST. The Paper teleport/block check took 207 ms and the
+client received the chunk 3.899 seconds after login in that local run. The
+object store was local and the quota collector was simulated. These timings
+exclude Luna and internet latency and do not authorize production eviction.
