@@ -29,13 +29,15 @@ func StageSize(rawBytes int64, files int) (int64, error) {
 }
 
 type Stage struct {
-	ledger *Ledger
-	record Reservation
-	root   *os.Root
-	dir    *os.File
-	stage  *os.File
-	mu     sync.Mutex
-	done   bool
+	ledger    *Ledger
+	record    Reservation
+	root      *os.Root
+	dir       *os.File
+	stage     *os.File
+	mu        sync.Mutex
+	removed   bool
+	done      bool
+	abandoned bool
 }
 
 // NewStage records the reservation before creating any files. A crash leaves
@@ -153,19 +155,27 @@ func (s *Stage) Cleanup() error {
 	if s.done {
 		return nil
 	}
-	current, err := s.root.Lstat(s.name())
-	if err != nil {
-		return fmt.Errorf("inspect recall stage before cleanup: %w", err)
+	if s.abandoned {
+		return errors.New("recall stage was abandoned for offline recovery")
 	}
-	original, err := s.stage.Stat()
-	if err != nil {
-		return err
-	}
-	if !current.IsDir() || !os.SameFile(current, original) {
-		return errors.New("recall stage changed before cleanup")
-	}
-	if err := s.root.RemoveAll(s.name()); err != nil {
-		return err
+	if !s.removed {
+		current, err := s.root.Lstat(s.name())
+		if err != nil {
+			return fmt.Errorf("inspect recall stage before cleanup: %w", err)
+		}
+		original, err := s.stage.Stat()
+		if err != nil {
+			return err
+		}
+		if !current.IsDir() || !os.SameFile(current, original) {
+			return errors.New("recall stage changed before cleanup")
+		}
+		if err := s.root.RemoveAll(s.name()); err != nil {
+			return err
+		}
+		s.removed = true
+	} else if _, err := s.root.Lstat(s.name()); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("recall stage reappeared after removal")
 	}
 	if err := s.syncRoot(); err != nil {
 		return err
@@ -174,7 +184,22 @@ func (s *Stage) Cleanup() error {
 		return fmt.Errorf("release recall reservation: %w", err)
 	}
 	s.done = true
-	err = errors.Join(s.stage.Close(), s.dir.Close(), s.root.Close())
+	err := errors.Join(s.stage.Close(), s.dir.Close(), s.root.Close())
+	s.ledger.endStage()
+	return err
+}
+
+// Abandon closes the stage handles without removing files or releasing its
+// durable reservation. Call it after a failed cleanup when no caller uses Path
+// anymore. An exclusive recovery ledger can then verify and clean the stage.
+func (s *Stage) Abandon() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done || s.abandoned {
+		return nil
+	}
+	s.abandoned = true
+	err := errors.Join(s.stage.Close(), s.dir.Close(), s.root.Close())
 	s.ledger.endStage()
 	return err
 }

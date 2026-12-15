@@ -113,10 +113,16 @@ After a crash, stop all writers and open the ledger with
 Inspect `List` and use `Recover` with a verifier that holds the complete
 authoritative source until cleanup ends. The local and SFTP stores provide
 `HoldVerified` adapters. A missing or changed source, a replaced stage, or
-an unrecorded existing stage blocks automatic cleanup. Tier 3 source leasing
-and production recovery orchestration remain unimplemented.
+an unrecorded existing stage blocks automatic cleanup. `startup.RecoverStages`
+checks the durable region marker before and after obtaining a source lease.
+Run it with the lifecycle owner before opening the writer ledger or mounting
+worlds. It refuses Tier 3 sources, which lack a verified lease. A failed
+cleanup closes the stage handles and retains the reservation for recovery.
+Production recovery orchestration remains unconfigured.
 
-The ledger never expires reservations automatically. The store adapters'
+The ledger never expires reservations automatically. Its directory must be
+owned by the service user and protected from other writers. Recovery rejects
+missing or incomplete databases. The store adapters'
 locks cover their own process or store instance, so all other source writers
 must share an independent barrier. Uncoordinated disk writers can still
 consume free space, so the ledger is not a filesystem quota.

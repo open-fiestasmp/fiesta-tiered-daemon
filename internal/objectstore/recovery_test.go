@@ -2,6 +2,7 @@ package objectstore
 
 import (
 	"context"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 	"os"
 	"path/filepath"
 	"testing"
@@ -46,5 +47,48 @@ func TestHeldVerifiedSourceBlocksRemoval(t *testing.T) {
 	}
 	if _, err := os.Stat(objectPath(store.root, key)); !os.IsNotExist(err) {
 		t.Fatalf("source still present: %v", err)
+	}
+}
+
+func TestPreparedCleanupFailureLeavesRecoverableReservation(t *testing.T) {
+	root := testutil.PrivateDir(t)
+	ledger, err := localspace.Open(filepath.Join(root, "ledger.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := localspace.Reference{Source: "local", Dimension: "overworld", BundleSHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+	stage, err := ledger.NewStage(context.Background(), root, 8192, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := ledger.List(context.Background())
+	if err != nil || len(records) != 1 {
+		t.Fatalf("reservations: %v, %v", records, err)
+	}
+	name := filepath.Join(root, ".fiesta-recall-"+records[0].ID)
+	if err := os.Rename(name, name+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(name, 0700); err != nil {
+		t.Fatal(err)
+	}
+	prepared := NewPrepared(stage, Manifest{})
+	if err := prepared.Cleanup(); err == nil {
+		t.Fatal("cleanup accepted a replaced stage")
+	}
+	if err := ledger.Close(); err != nil {
+		t.Fatalf("failed cleanup held the writer ledger: %v", err)
+	}
+	recovery, err := localspace.OpenRecovery(filepath.Join(root, "ledger.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovery.Close()
+	records, err = recovery.List(context.Background())
+	if err != nil || len(records) != 1 || records[0].Reference != ref {
+		t.Fatalf("reservation lost: %v, %v", records, err)
+	}
+	if _, err := os.Stat(name); err != nil {
+		t.Fatalf("replacement was removed: %v", err)
 	}
 }

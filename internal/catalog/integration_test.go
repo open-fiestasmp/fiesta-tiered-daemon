@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 	"io"
 	"os"
 	"path/filepath"
@@ -41,7 +42,7 @@ type fixture struct {
 
 func newFixture(t *testing.T) *fixture {
 	t.Helper()
-	base := t.TempDir()
+	base := testutil.PrivateDir(t)
 	f := &fixture{
 		root: filepath.Join(base, "world"), stage: filepath.Join(base, "stage"),
 		key:   index.Key{Dimension: "overworld", RegionX: -1, RegionZ: -1},

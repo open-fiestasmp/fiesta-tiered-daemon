@@ -3,6 +3,7 @@ package sftpstore
 import (
 	"context"
 	"errors"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -94,7 +95,7 @@ func TestRecoverRemoteRecallAfterProcessExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	parent := t.TempDir()
+	parent := testutil.PrivateDir(t)
 	root, db := filepath.Join(parent, "staging"), filepath.Join(parent, "ledger.db")
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)

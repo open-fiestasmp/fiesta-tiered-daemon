@@ -3,6 +3,7 @@ package localspace
 import (
 	"context"
 	"errors"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 	"math"
 	"os"
 	"path/filepath"
@@ -15,8 +16,62 @@ func testReference() Reference {
 	return Reference{Source: "tier2", Dimension: "overworld", BundleSHA256: strings.Repeat("a", 64)}
 }
 
+func TestLedgerRejectsUnsafePathsAndMissingRecoveryDatabase(t *testing.T) {
+	root := testutil.PrivateDir(t)
+	path := filepath.Join(root, "ledger.db")
+	if _, err := OpenRecovery(path, 1); err == nil {
+		t.Fatal("recovery created a missing database")
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected recovery database: %v", err)
+	}
+	if err := os.Chmod(root, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, 1); err == nil {
+		t.Fatal("writable ledger directory accepted")
+	}
+	if err := os.Chmod(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, path+".alias"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path, 1); err == nil {
+		t.Fatal("hard-linked ledger accepted")
+	}
+}
+
+func TestRecoveryRejectsIncompleteLedger(t *testing.T) {
+	path := filepath.Join(testutil.PrivateDir(t), "ledger.db")
+	if err := os.WriteFile(path, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if ledger, err := OpenRecovery(path, 1); err == nil {
+		ledger.Close()
+		t.Fatal("empty database accepted for recovery")
+	}
+	ledger, err := Open(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.db.Exec("DROP TABLE reservations"); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if ledger, err := OpenRecovery(path, 1); err == nil {
+		ledger.Close()
+		t.Fatal("incomplete ledger accepted for recovery")
+	}
+}
+
 func TestReservationsSurviveRestartAndShareCapacity(t *testing.T) {
-	root := t.TempDir()
+	root := testutil.PrivateDir(t)
 	path := filepath.Join(root, "ledger.db")
 	first, err := Open(path, 100)
 	if err != nil {
@@ -58,7 +113,7 @@ func TestReservationsSurviveRestartAndShareCapacity(t *testing.T) {
 }
 
 func TestConcurrentReservationsAcrossConnections(t *testing.T) {
-	root := t.TempDir()
+	root := testutil.PrivateDir(t)
 	path := filepath.Join(root, "ledger.db")
 	first, err := Open(path, 100)
 	if err != nil {
@@ -99,7 +154,7 @@ func TestConcurrentReservationsAcrossConnections(t *testing.T) {
 }
 
 func TestInvalidAndCanceledReservations(t *testing.T) {
-	root := t.TempDir()
+	root := testutil.PrivateDir(t)
 	ledger, err := Open(filepath.Join(root, "ledger.db"), 100)
 	if err != nil {
 		t.Fatal(err)
@@ -121,7 +176,7 @@ func TestInvalidAndCanceledReservations(t *testing.T) {
 }
 
 func TestStageCleanupUsesPinnedRoot(t *testing.T) {
-	parent := t.TempDir()
+	parent := testutil.PrivateDir(t)
 	root := filepath.Join(parent, "stage")
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
@@ -171,7 +226,7 @@ func TestStageSizeRejectsOverflow(t *testing.T) {
 }
 
 func TestLedgerRejectsAnotherOrReplacedRoot(t *testing.T) {
-	parent := t.TempDir()
+	parent := testutil.PrivateDir(t)
 	root := filepath.Join(parent, "stage")
 	other := filepath.Join(parent, "other")
 	for _, path := range []string{root, other} {
@@ -206,7 +261,7 @@ func TestLedgerRejectsAnotherOrReplacedRoot(t *testing.T) {
 }
 
 func TestCleanupRejectsReplacedStage(t *testing.T) {
-	parent := t.TempDir()
+	parent := testutil.PrivateDir(t)
 	root := filepath.Join(parent, "staging")
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)

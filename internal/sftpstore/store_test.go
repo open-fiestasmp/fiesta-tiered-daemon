@@ -617,7 +617,7 @@ func TestEnsureRemoteDirsRejectsSymlink(t *testing.T) {
 
 func testLedger(t *testing.T, reserve uint64) *localspace.Ledger {
 	t.Helper()
-	ledger, err := localspace.Open(filepath.Join(t.TempDir(), "ledger.db"), reserve)
+	ledger, err := localspace.Open(filepath.Join(testutil.PrivateDir(t), "ledger.db"), reserve)
 	if err != nil {
 		t.Fatal(err)
 	}

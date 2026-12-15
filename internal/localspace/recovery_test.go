@@ -3,6 +3,7 @@ package localspace
 import (
 	"context"
 	"errors"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,7 +18,7 @@ func (l *testSourceLease) Close() error {
 }
 
 func TestRecoverAbandonedStage(t *testing.T) {
-	parent := t.TempDir()
+	parent := testutil.PrivateDir(t)
 	root := filepath.Join(parent, "staging")
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
@@ -88,7 +89,7 @@ func TestRecoverAbandonedStage(t *testing.T) {
 }
 
 func TestRecoverRejectsReplacedStage(t *testing.T) {
-	parent := t.TempDir()
+	parent := testutil.PrivateDir(t)
 	root := filepath.Join(parent, "staging")
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
@@ -142,7 +143,7 @@ func TestRecoveryLockAcrossProcesses(t *testing.T) {
 		}
 		return
 	}
-	path := filepath.Join(t.TempDir(), "ledger.db")
+	path := filepath.Join(testutil.PrivateDir(t), "ledger.db")
 	writer, err := Open(path, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -156,7 +157,7 @@ func TestRecoveryLockAcrossProcesses(t *testing.T) {
 }
 
 func TestRecoverMissingStageAfterInterruptedCleanup(t *testing.T) {
-	parent := t.TempDir()
+	parent := testutil.PrivateDir(t)
 	root := filepath.Join(parent, "staging")
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
@@ -197,6 +198,91 @@ func TestRecoverMissingStageAfterInterruptedCleanup(t *testing.T) {
 	}
 	records, err := recovery.List(context.Background())
 	if err != nil || len(records) != 0 {
+		t.Fatalf("reservation remains: %#v, %v", records, err)
+	}
+}
+
+func TestAbandonFailedCleanupAllowsVerifiedRecovery(t *testing.T) {
+	parent := testutil.PrivateDir(t)
+	root := filepath.Join(parent, "staging")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(parent, "ledger.db")
+	writer, err := Open(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage, err := writer.NewStage(context.Background(), root, 8192, testReference())
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Join(root, stage.name())
+	if err := os.Rename(name, name+"-original"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(name, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Cleanup(); err == nil {
+		t.Fatal("cleanup accepted a replacement")
+	}
+	if err := stage.Abandon(); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Cleanup(); err == nil {
+		t.Fatal("abandoned stage was cleaned without source verification")
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := OpenRecovery(path, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer recovery.Close()
+	verify := func(context.Context, Reference) (SourceLease, error) { return &testSourceLease{}, nil }
+	if err := recovery.Recover(context.Background(), stage.record.ID, verify); err == nil {
+		t.Fatal("recovery removed a replacement stage")
+	}
+	if err := os.Remove(name); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(name+"-original", name); err != nil {
+		t.Fatal(err)
+	}
+	if err := recovery.Recover(context.Background(), stage.record.ID, verify); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCleanupCanRetryAfterReservationReleaseFails(t *testing.T) {
+	root := testutil.PrivateDir(t)
+	ledger, err := Open(filepath.Join(root, "ledger.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	stage, err := ledger.NewStage(context.Background(), root, 8192, testReference())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.db.Exec("CREATE TRIGGER block_release BEFORE DELETE ON reservations BEGIN SELECT RAISE(FAIL, 'blocked'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Cleanup(); err == nil {
+		t.Fatal("cleanup released a blocked reservation")
+	}
+	if _, err := os.Stat(filepath.Join(root, stage.name())); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stage was not removed: %v", err)
+	}
+	if _, err := ledger.db.Exec("DROP TRIGGER block_release"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if records, err := ledger.List(context.Background()); err != nil || len(records) != 0 {
 		t.Fatalf("reservation remains: %#v, %v", records, err)
 	}
 }

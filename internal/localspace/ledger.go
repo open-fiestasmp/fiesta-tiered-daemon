@@ -81,6 +81,11 @@ func open(path string, minFree uint64, recovery bool) (*Ledger, error) {
 	if err != nil || resolved != parent {
 		return nil, errors.New("ledger parent must exist without symlinks")
 	}
+	var parentStat unix.Stat_t
+	if err := unix.Lstat(parent, &parentStat); err != nil || parentStat.Mode&unix.S_IFMT != unix.S_IFDIR ||
+		parentStat.Uid != uint32(os.Geteuid()) || parentStat.Mode&0022 != 0 {
+		return nil, errors.New("ledger parent must be owned by the current user and protected from other writers")
+	}
 	lockFD, err := unix.Open(path+".lock", unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
 	if err != nil {
 		return nil, err
@@ -91,7 +96,8 @@ func open(path string, minFree uint64, recovery bool) (*Ledger, error) {
 		lockMode = unix.LOCK_EX
 	}
 	var lockStat unix.Stat_t
-	if err := unix.Fstat(lockFD, &lockStat); err != nil || lockStat.Mode&unix.S_IFMT != unix.S_IFREG || lockStat.Mode&0077 != 0 {
+	if err := unix.Fstat(lockFD, &lockStat); err != nil || lockStat.Mode&unix.S_IFMT != unix.S_IFREG ||
+		lockStat.Mode&0077 != 0 || lockStat.Uid != parentStat.Uid || lockStat.Nlink != 1 {
 		_ = lock.Close()
 		return nil, errors.New("ledger lock must be a private regular file")
 	}
@@ -99,22 +105,30 @@ func open(path string, minFree uint64, recovery bool) (*Ledger, error) {
 		_ = lock.Close()
 		return nil, fmt.Errorf("ledger is in use: %w", err)
 	}
+	var namedLock unix.Stat_t
+	if err := unix.Lstat(path+".lock", &namedLock); err != nil || namedLock.Dev != lockStat.Dev || namedLock.Ino != lockStat.Ino {
+		_ = lock.Close()
+		return nil, errors.New("ledger lock changed while opening")
+	}
 	keepLock := false
 	defer func() {
 		if !keepLock {
 			_ = lock.Close()
 		}
 	}()
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-	if err == nil {
-		if err := file.Close(); err != nil {
+	if !recovery {
+		file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+		if err == nil {
+			if err := file.Close(); err != nil {
+				return nil, err
+			}
+		} else if !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}
-	} else if !errors.Is(err, os.ErrExist) {
-		return nil, err
 	}
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+	var dbStat unix.Stat_t
+	if err := unix.Lstat(path, &dbStat); err != nil || dbStat.Mode&unix.S_IFMT != unix.S_IFREG ||
+		dbStat.Mode&0077 != 0 || dbStat.Uid != parentStat.Uid || dbStat.Nlink != 1 {
 		return nil, errors.New("ledger must be a private regular file")
 	}
 	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: path}).String())
@@ -123,17 +137,45 @@ func open(path string, minFree uint64, recovery bool) (*Ledger, error) {
 	}
 	db.SetMaxOpenConns(1)
 	fail := func(err error) (*Ledger, error) { _ = db.Close(); return nil, err }
-	for _, query := range []string{
-		"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL",
-		"CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), min_free TEXT NOT NULL, root TEXT, device TEXT, inode TEXT)",
-		"CREATE TABLE IF NOT EXISTS reservations (id TEXT PRIMARY KEY, root TEXT NOT NULL, device TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>0), created INTEGER NOT NULL, stage_inode TEXT NOT NULL DEFAULT '', source TEXT NOT NULL, dimension TEXT NOT NULL, region_x INTEGER NOT NULL, region_z INTEGER NOT NULL, bundle_hash TEXT NOT NULL)",
-	} {
+	if recovery {
+		var integrity string
+		if err := db.QueryRow("PRAGMA quick_check").Scan(&integrity); err != nil || integrity != "ok" {
+			return fail(errors.New("recovery ledger failed its integrity check"))
+		}
+		// Recovery must never create missing tables or settings. An incomplete
+		// ledger could otherwise be mistaken for one with no pending stages.
+		for _, query := range []string{
+			"SELECT id,min_free,root,device,inode FROM settings LIMIT 0",
+			"SELECT id,root,device,bytes,created,stage_inode,source,dimension,region_x,region_z,bundle_hash FROM reservations LIMIT 0",
+		} {
+			rows, err := db.Query(query)
+			if err != nil {
+				return fail(fmt.Errorf("invalid recovery ledger schema: %w", err))
+			}
+			if err := rows.Close(); err != nil {
+				return fail(err)
+			}
+		}
+		var stored string
+		if err := db.QueryRow("SELECT min_free FROM settings WHERE id=1").Scan(&stored); err != nil || stored != strconv.FormatUint(minFree, 10) {
+			return fail(errors.New("recovery ledger settings are missing or differ from the configured reserve"))
+		}
+	}
+	queries := []string{"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL"}
+	if !recovery {
+		queries = append(queries,
+			"CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), min_free TEXT NOT NULL, root TEXT, device TEXT, inode TEXT)",
+			"CREATE TABLE IF NOT EXISTS reservations (id TEXT PRIMARY KEY, root TEXT NOT NULL, device TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>0), created INTEGER NOT NULL, stage_inode TEXT NOT NULL DEFAULT '', source TEXT NOT NULL, dimension TEXT NOT NULL, region_x INTEGER NOT NULL, region_z INTEGER NOT NULL, bundle_hash TEXT NOT NULL)")
+	}
+	for _, query := range queries {
 		if _, err := db.Exec(query); err != nil {
 			return fail(err)
 		}
 	}
-	if _, err := db.Exec("INSERT OR IGNORE INTO settings(id,min_free) VALUES(1,?)", strconv.FormatUint(minFree, 10)); err != nil {
-		return fail(err)
+	if !recovery {
+		if _, err := db.Exec("INSERT OR IGNORE INTO settings(id,min_free) VALUES(1,?)", strconv.FormatUint(minFree, 10)); err != nil {
+			return fail(err)
+		}
 	}
 	var stored string
 	if err := db.QueryRow("SELECT min_free FROM settings WHERE id=1").Scan(&stored); err != nil {

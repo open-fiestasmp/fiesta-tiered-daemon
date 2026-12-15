@@ -58,7 +58,10 @@ func (p Prepared) Cleanup() error {
 	if p.stage == nil {
 		return errors.New("prepared recall has no staging reservation")
 	}
-	return p.stage.Cleanup()
+	if err := p.stage.Cleanup(); err != nil {
+		return errors.Join(err, p.stage.Abandon())
+	}
+	return nil
 }
 
 type Store struct {

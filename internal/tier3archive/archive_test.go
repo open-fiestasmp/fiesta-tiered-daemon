@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -156,7 +157,7 @@ func externalRegion() []byte {
 
 func testLedger(t *testing.T, reserve uint64) *localspace.Ledger {
 	t.Helper()
-	ledger, err := localspace.Open(filepath.Join(t.TempDir(), "ledger.db"), reserve)
+	ledger, err := localspace.Open(filepath.Join(testutil.PrivateDir(t), "ledger.db"), reserve)
 	if err != nil {
 		t.Fatal(err)
 	}
