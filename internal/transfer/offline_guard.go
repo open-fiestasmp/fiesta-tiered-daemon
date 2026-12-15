@@ -16,6 +16,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/chunkylock"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/startup"
 	"golang.org/x/sys/unix"
 )
 
@@ -28,6 +29,7 @@ type OfflineGuard interface {
 // patched startup always acquires the configured control lock before opening
 // worlds. Roots must be the backing directories, before any FUSE mounts.
 type OfflinePaperGuard struct {
+	Owner            *startup.Owner
 	ControlDirectory string
 	Roots            map[string]string
 	Chunky           *chunkylock.Lock
@@ -39,10 +41,20 @@ func (g *OfflinePaperGuard) AcquireOffline(ctx context.Context, root string, key
 }
 
 func (g *OfflinePaperGuard) acquireOffline(ctx context.Context, root string, key index.Key, stopped func(context.Context, string) error) (io.Closer, error) {
-	if g == nil || g.Chunky == nil || g.Roots[key.Dimension] != root || !cleanRoot(root) ||
+	if g == nil || g.Owner == nil || g.Chunky == nil || g.Roots[key.Dimension] != root || !cleanRoot(root) ||
 		(key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end") {
 		return nil, errors.New("invalid offline recovery configuration")
 	}
+	owner, err := g.Owner.Hold()
+	if err != nil {
+		return nil, err
+	}
+	retained := false
+	defer func() {
+		if !retained {
+			_ = owner.Close()
+		}
+	}()
 	resolved, err := filepath.EvalSymlinks(root)
 	if err != nil || resolved != root {
 		return nil, errors.New("offline backing root must be a real directory")
@@ -67,7 +79,8 @@ func (g *OfflinePaperGuard) acquireOffline(ctx context.Context, root string, key
 	if err != nil {
 		return nil, errors.Join(err, gate.Close())
 	}
-	permit := &offlinePermit{gate: gate, chunky: lease}
+	permit := &offlinePermit{gate: gate, chunky: lease, owner: owner}
+	retained = true
 	fail := func(err error) (io.Closer, error) { return nil, errors.Join(err, permit.Close()) }
 	if _, err := os.Lstat(filepath.Join(g.ControlDirectory, "control.sock")); !errors.Is(err, os.ErrNotExist) {
 		return fail(errors.New("Paper control socket exists or cannot be inspected"))
@@ -114,8 +127,9 @@ func stoppedServiceStatus(output string) error {
 type offlinePermit struct {
 	gate   *os.File
 	chunky *chunkylock.Lease
+	owner  io.Closer
 }
 
 func (p *offlinePermit) Close() error {
-	return errors.Join(p.chunky.Close(), p.gate.Close())
+	return errors.Join(p.chunky.Close(), p.gate.Close(), p.owner.Close())
 }

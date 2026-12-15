@@ -9,10 +9,14 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/chunkylock"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/startup"
 )
 
 func TestOfflineGuardHoldsStartupAndChunkyLocks(t *testing.T) {
 	base := t.TempDir()
+	if err := os.Chmod(base, 0700); err != nil {
+		t.Fatal(err)
+	}
 	control := filepath.Join(base, "control")
 	root := filepath.Join(base, "world")
 	for _, dir := range []string{control, filepath.Join(root, "region")} {
@@ -29,7 +33,12 @@ func TestOfflineGuardHoldsStartupAndChunkyLocks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &OfflinePaperGuard{ControlDirectory: control, Roots: map[string]string{"overworld": root}, Chunky: lock}
+	owner, err := startup.AcquireOwner(filepath.Join(base, "owner.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owner.Close()
+	g := &OfflinePaperGuard{Owner: owner, ControlDirectory: control, Roots: map[string]string{"overworld": root}, Chunky: lock}
 	key := index.Key{Dimension: "overworld"}
 	stopped := func(context.Context, string) error { return nil }
 	permit, err := g.acquireOffline(context.Background(), root, key, stopped)
