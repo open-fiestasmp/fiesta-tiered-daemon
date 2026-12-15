@@ -86,6 +86,6 @@ func (p *descriptorPermit) Snapshot(ctx context.Context) (eviction.Evidence, err
 	}
 	evidence.FDScanAt = files.At
 	evidence.FDScanVerified = true
-	evidence.OpenFDPaths = files.Paths
+	evidence.OpenFDPaths = append(evidence.OpenFDPaths, files.Paths...)
 	return evidence, nil
 }

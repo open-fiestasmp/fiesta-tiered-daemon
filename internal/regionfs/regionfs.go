@@ -41,12 +41,20 @@ type Catalog interface {
 
 type Root struct {
 	fs.Inode
-	backing string
-	catalog Catalog
-	gate    sync.RWMutex
-	mu      sync.Mutex
-	restore map[string]*regionLock
-	blocked map[string]bool
+	mountMu     sync.Mutex
+	mountPoint  string
+	mountID     uint64
+	backingDev  uint64
+	backingIno  uint64
+	handleMu    sync.Mutex
+	handles     map[fileIdentity]int
+	handleNames map[string]int
+	backing     string
+	catalog     Catalog
+	gate        sync.RWMutex
+	mu          sync.Mutex
+	restore     map[string]*regionLock
+	blocked     map[string]bool
 }
 
 type regionLock struct {
@@ -58,6 +66,13 @@ func NewRoot(backing string, catalog Catalog) (*Root, error) {
 	if !filepath.IsAbs(backing) || catalog == nil {
 		return nil, errors.New("absolute backing directory and catalog are required")
 	}
+	if filepath.Clean(backing) != backing {
+		return nil, errors.New("backing path must be clean")
+	}
+	resolved, err := filepath.EvalSymlinks(backing)
+	if err != nil || resolved != backing {
+		return nil, errors.New("backing path must not traverse symlinks")
+	}
 	st, err := os.Lstat(backing)
 	if err != nil {
 		return nil, err
@@ -65,7 +80,11 @@ func NewRoot(backing string, catalog Catalog) (*Root, error) {
 	if !st.IsDir() {
 		return nil, errors.New("backing path is not a directory")
 	}
-	return &Root{backing: backing, catalog: catalog, restore: make(map[string]*regionLock), blocked: make(map[string]bool)}, nil
+	raw, ok := st.Sys().(*syscall.Stat_t)
+	if !ok {
+		return nil, errors.New("backing directory identity unavailable")
+	}
+	return &Root{backing: backing, backingDev: uint64(raw.Dev), backingIno: raw.Ino, catalog: catalog, restore: make(map[string]*regionLock), blocked: make(map[string]bool), handles: make(map[fileIdentity]int), handleNames: make(map[string]int)}, nil
 }
 
 // LockEviction blocks new lookups and opens while the caller checks file
@@ -97,11 +116,26 @@ func (r *Root) LockEvictionContext(ctx context.Context) (func(), error) {
 }
 
 func Mount(mountpoint string, root *Root) (*fuse.Server, error) {
+	if root == nil {
+		return nil, errors.New("FUSE root is required")
+	}
+	root.mountMu.Lock()
+	defer root.mountMu.Unlock()
+	if root.mountID != 0 {
+		return nil, errors.New("FUSE root was already mounted")
+	}
+	if !filepath.IsAbs(mountpoint) || filepath.Clean(mountpoint) != mountpoint || mountpoint == "/" {
+		return nil, errors.New("mount point must be a clean absolute path")
+	}
+	resolved, err := filepath.EvalSymlinks(mountpoint)
+	if err != nil || resolved != mountpoint || withinPath(mountpoint, root.backing) || withinPath(root.backing, mountpoint) {
+		return nil, errors.New("unsafe FUSE mount point")
+	}
 	if err := root.catalog.PrepareMount(context.Background()); err != nil {
 		return nil, fmt.Errorf("catalog pre-mount recovery check failed: %w", err)
 	}
 	zero := time.Duration(0)
-	return fs.Mount(mountpoint, root, &fs.Options{
+	server, err := fs.Mount(mountpoint, root, &fs.Options{
 		EntryTimeout:    &zero,
 		AttrTimeout:     &zero,
 		NegativeTimeout: &zero,
@@ -110,6 +144,15 @@ func Mount(mountpoint string, root *Root) (*fuse.Server, error) {
 			Name:   "fiesta-tiered",
 		},
 	})
+	if err != nil {
+		return nil, err
+	}
+	id, err := mountIdentity(mountpoint)
+	if err != nil {
+		return nil, errors.Join(err, server.Unmount())
+	}
+	root.mountPoint, root.mountID = mountpoint, id
+	return server, nil
 }
 
 func (r *Root) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
@@ -224,7 +267,11 @@ func (r *Root) Create(ctx context.Context, name string, flags uint32, mode uint3
 	}
 	out.Attr.FromStat(&st)
 	node := &fileNode{root: r, name: name}
-	return r.NewInode(ctx, node, fs.StableAttr{Mode: syscall.S_IFREG, Ino: inodeNumber(name)}), fs.NewLoopbackFile(fd), 0, 0
+	handle, err := r.trackFile(fd, name)
+	if err != nil {
+		return nil, nil, 0, fs.ToErrno(err)
+	}
+	return r.NewInode(ctx, node, fs.StableAttr{Mode: syscall.S_IFREG, Ino: inodeNumber(name)}), handle, fuse.FOPEN_DIRECT_IO, 0
 }
 
 func (r *Root) Unlink(ctx context.Context, name string) syscall.Errno {
@@ -303,8 +350,6 @@ func (r *Root) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 }
 
 func (r *Root) Getattr(ctx context.Context, _ fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
-	r.gate.RLock()
-	defer r.gate.RUnlock()
 	var st syscall.Stat_t
 	if err := syscall.Stat(r.backing, &st); err != nil {
 		return fs.ToErrno(err)
@@ -396,7 +441,11 @@ func (n *fileNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint3
 	if err != nil {
 		return nil, 0, fs.ToErrno(err)
 	}
-	return fs.NewLoopbackFile(fd), 0, 0
+	handle, err := r.trackFile(fd, n.name)
+	if err != nil {
+		return nil, 0, fs.ToErrno(err)
+	}
+	return handle, fuse.FOPEN_DIRECT_IO, 0
 }
 
 func (r *Root) restoreFileLocked(ctx context.Context, name string) error {
@@ -619,4 +668,8 @@ func inodeNumber(name string) uint64 {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(name))
 	return h.Sum64() | 2
+}
+
+func withinPath(path, parent string) bool {
+	return path == parent || strings.HasPrefix(path, parent+string(filepath.Separator))
 }

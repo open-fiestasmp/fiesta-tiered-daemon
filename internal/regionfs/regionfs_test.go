@@ -128,13 +128,14 @@ func TestRemoteMarkerTakesPrecedenceOverPartialLocalRegion(t *testing.T) {
 		t.Fatalf("open failed: %v", errno)
 	}
 	defer fh.(fs.FileReleaser).Release(context.Background())
-	fd, ok := fh.(fs.FilePassthroughFder).PassthroughFd()
-	if !ok {
-		t.Fatal("restored file did not provide a local descriptor")
+	result, errno := fh.(fs.FileReader).Read(context.Background(), make([]byte, len(expected)), 0)
+	if errno != 0 {
+		t.Fatalf("read restored file: %v", errno)
 	}
-	got := make([]byte, len(expected))
-	if n, err := syscall.Pread(fd, got, 0); err != nil || n != len(got) {
-		t.Fatalf("read restored file: n=%d err=%v", n, err)
+	got, status := result.Bytes(make([]byte, len(expected)))
+	defer result.Done()
+	if status != fuse.OK {
+		t.Fatalf("read restored file: %v", status)
 	}
 	if string(got) != expected {
 		t.Fatal("partial local data was served instead of the remote copy")
@@ -215,13 +216,14 @@ func TestRemoteFileLooksPresentAndRestoresBeforeOpen(t *testing.T) {
 		t.Fatalf("remote open failed: %v", errno)
 	}
 	defer fh.(fs.FileReleaser).Release(context.Background())
-	fd, ok := fh.(fs.FilePassthroughFder).PassthroughFd()
-	if !ok {
-		t.Fatal("restored file did not provide a local descriptor")
+	result, errno := fh.(fs.FileReader).Read(context.Background(), make([]byte, len(expected)), 0)
+	if errno != 0 {
+		t.Fatalf("read restored file: %v", errno)
 	}
-	got := make([]byte, len(expected))
-	if n, err := syscall.Pread(fd, got, 0); err != nil || n != len(got) {
-		t.Fatalf("read restored file: n=%d err=%v", n, err)
+	got, status := result.Bytes(make([]byte, len(expected)))
+	defer result.Done()
+	if status != fuse.OK {
+		t.Fatalf("read restored file: %v", status)
 	}
 	if string(got) != expected {
 		t.Fatalf("restored data = %q, want %q", got, expected)

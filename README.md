@@ -26,11 +26,14 @@ The SFTP store has only been exercised through a temporary local-filesystem adap
 
 ## Transfer ordering
 
-The isolated `FUSEGuard` holds the mount's exclusive gate alongside a
-`PaperPermit`. Wrap it with `DescriptorGuard` so the descriptor scan runs after
-the gate is held. The gate blocks new FUSE operations, while the descriptor
-scan checks handles already open. This adapter is not connected to a live
-mount or a Paper movement permit.
+The isolated Linux `PaperGuard` acquires the Paper lease and startup gate,
+verifies the three actual FUSE mounts, then holds their exclusive gates. It
+checks existing FUSE handles as well as the Paper process descriptors. Wrap
+it with `DescriptorGuard`, then the Chunky and quota guards. Supply the actual
+mounted `regionfs.Root` instances and a private control directory shared with
+the opt-in Paper control. Mount identity checks require Linux support for
+unique mount IDs. The older `FUSEGuard` is a lower-level adapter.
+No production caller uses these guards.
 
 For a move to a remote tier, the caller must:
 
@@ -53,7 +56,7 @@ The coordinator is only an isolated prototype: its production guard, remote tran
 - Before any transfer, the usage sample must cover all Fiesta-owned data sharing the USA disk, including proxy, queue, backups, object storage, and Git staging. The remote filesystem is shared and no Fiesta-specific OS quota has been verified, so production offload remains disabled.
 - No retained check verifies a WireGuard path between the India and USA nodes.
 - The FUSE catalog is still a test interface. It is not connected to the SQLite index or a remote transport.
-- Stock Paper 1.21.11 has not been exercised against this mount. The Paper helper plugin, movement guard, player proximity checks, backup restore test, and post-crash recovery are not implemented.
+- The patched Paper 1.21.11 has been exercised against disposable FUSE mounts. Production integration, real-client latency and full crash/recovery testing remain unverified.
 - Paper's live region-file cache remains at its existing value. Do not change it until a full backup and a controlled compatibility test are available.
 
 ## Development checks
@@ -110,3 +113,20 @@ The ledger never expires reservations automatically. The store adapters'
 locks cover their own process or store instance, so all other source writers
 must share an independent barrier. Uncoordinated disk writers can still
 consume free space, so the ledger is not a filesystem quota.
+
+### Disposable Paper and FUSE check
+
+With the companion patched Paper bundler built, Linux FUSE available and
+the same user running both processes, run the following from this repository.
+The test creates temporary worlds and mounts and uses a loopback port.
+Optionally set `FIESTA_TEST_ADMISSION_CLIENT` to the absolute path of the
+companion repository's `tests/e2e/client/admission.js` after installing its
+dependencies to exercise a real protocol login during the held lease.
+
+```sh
+FIESTA_TEST_FUSE=1 FIESTA_TEST_PAPER_JAR=/path/to/paper-bundler.jar \
+  go test -count=1 -timeout 240s -run '^TestPaperGuardDisposable$' -v ./internal/transfer
+```
+
+The test uses synthetic local data. It does not establish remote quota
+enforcement, production safety or player latency.
