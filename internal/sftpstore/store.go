@@ -239,18 +239,8 @@ func (s *Store) Verify(ctx context.Context, key index.Key, expected string) (obj
 		return objectstore.Manifest{}, err
 	}
 	defer remote.Close()
-	root := s.objectPath(key)
-	if err := verifyRemoteDirs(remote, path.Join(s.root, "objects")); err != nil {
-		return objectstore.Manifest{}, fmt.Errorf("inspect Tier 2 object parent: %w", err)
-	}
-	if info, err := remote.Lstat(path.Dir(root)); err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
-		return objectstore.Manifest{}, errors.New("unsafe Tier 2 dimension directory")
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return objectstore.Manifest{}, err
-	}
-	if _, err := remote.Lstat(root); errors.Is(err, os.ErrNotExist) {
-		return objectstore.Manifest{}, errors.Join(objectstore.ErrObjectAbsent, err)
-	} else if err != nil {
+	root, err := s.checkedObjectPath(remote, key)
+	if err != nil {
 		return objectstore.Manifest{}, err
 	}
 	manifest, err := verifyRemote(ctx, remote, root, key)
@@ -353,9 +343,12 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected stri
 		return err
 	}
 	defer remote.Close()
-	root := s.objectPath(key)
-	if err := verifyRemoteDirs(remote, path.Dir(root)); err != nil {
-		return fmt.Errorf("inspect Tier 2 object parent before removal: %w", err)
+	root, err := s.checkedObjectPath(remote, key)
+	if errors.Is(err, objectstore.ErrObjectAbsent) {
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 	manifest, err := verifyRemote(ctx, remote, root, key)
 	if err != nil {
@@ -439,6 +432,25 @@ func (s *Store) connect(ctx context.Context) (remoteFS, error) {
 
 func (s *Store) objectPath(key index.Key) string {
 	return path.Join(s.root, "objects", key.Dimension, fmt.Sprintf("r.%d.%d", key.RegionX, key.RegionZ))
+}
+
+// The connected store root has already been verified. Missing descendants
+// mean absence, while symlinks and errors never authorize cleanup.
+func (s *Store) checkedObjectPath(remote remoteFS, key index.Key) (string, error) {
+	root := s.objectPath(key)
+	for _, name := range []string{path.Join(s.root, "objects"), path.Dir(root), root} {
+		info, err := remote.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return "", errors.Join(objectstore.ErrObjectAbsent, err)
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("unsafe Tier 2 object directory")
+		}
+	}
+	return root, nil
 }
 
 func (s *Store) lock(ctx context.Context, key index.Key) (func(), error) {
