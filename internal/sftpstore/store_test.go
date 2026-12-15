@@ -604,6 +604,64 @@ func TestPutPreservesMinimumRemoteReserve(t *testing.T) {
 	}
 }
 
+type failedUploadRemote struct{ remoteFS }
+
+func (failedUploadRemote) Create(string) (remoteFile, error) {
+	return nil, errors.New("injected upload failure")
+}
+
+func (failedUploadRemote) RemoveAll(string) error {
+	return errors.New("injected cleanup failure")
+}
+
+func TestPutPreservesAndBlocksOnInterruptedStages(t *testing.T) {
+	source, key, _ := fixture(t)
+	remote := &localRemote{root: t.TempDir()}
+	if err := os.Mkdir(remote.local("/tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	fail := true
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) {
+		if fail {
+			return failedUploadRemote{remote}, nil
+		}
+		return remote, nil
+	})
+	ctx := context.Background()
+	if _, err := store.Put(ctx, source, key); err == nil || !strings.Contains(err.Error(), "cleanup failure") {
+		t.Fatalf("upload cleanup error = %v", err)
+	}
+	staging := remote.local("/tier2/.staging")
+	entries, err := os.ReadDir(staging)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("retained stage entries = %v, %v", entries, err)
+	}
+	stage := filepath.Join(staging, entries[0].Name())
+	marker := filepath.Join(stage, "partial")
+	if err := os.WriteFile(marker, []byte("retained"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fail = false
+	if _, err := store.Put(ctx, source, key); err == nil || !strings.Contains(err.Error(), "staging is not empty") {
+		t.Fatalf("retry with retained stage = %v", err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "retained" {
+		t.Fatalf("retained stage changed: %q, %v", data, err)
+	}
+	if err := store.CheckStaging(ctx); err == nil {
+		t.Fatal("startup accepted an interrupted upload")
+	}
+	if err := os.RemoveAll(stage); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CheckStaging(ctx); err != nil {
+		t.Fatalf("empty staging: %v", err)
+	}
+	if _, err := store.Put(ctx, source, key); err != nil {
+		t.Fatalf("upload after fixture cleanup: %v", err)
+	}
+}
+
 func TestEnsureRemoteDirsRejectsSymlink(t *testing.T) {
 	root := t.TempDir()
 	if err := os.Symlink(t.TempDir(), filepath.Join(root, "linked")); err != nil {

@@ -68,6 +68,45 @@ type Store struct {
 	root string
 }
 
+// CheckStaging refuses to ignore files left by an interrupted publication.
+// Call it while all store writers are stopped.
+func (s *Store) CheckStaging(ctx context.Context) error {
+	if s == nil || s.root == "" {
+		return errors.New("object store is not initialized")
+	}
+	root, err := filepath.EvalSymlinks(s.root)
+	if err != nil || root != s.root {
+		return errors.New("object store root is unavailable or unsafe")
+	}
+	objects, err := os.Lstat(filepath.Join(root, "objects"))
+	if err != nil || !objects.IsDir() || objects.Mode()&os.ModeSymlink != 0 {
+		return errors.New("object store directory is unavailable or unsafe")
+	}
+	for _, dimension := range []string{"overworld", "nether", "end"} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dir := filepath.Join(root, "objects", dimension)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("object store staging directory is unavailable or unsafe")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".region-stage-") {
+				return errors.New("interrupted object stage requires review")
+			}
+		}
+	}
+	return nil
+}
+
 type objectLockID struct {
 	root string
 	key  index.Key

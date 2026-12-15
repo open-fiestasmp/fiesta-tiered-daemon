@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -56,7 +57,7 @@ func TestMovePublishesVerifiedMarkerBeforeRemovingSource(t *testing.T) {
 	}
 }
 
-func TestMoveGateDenialKeepsSourceAndCleansStaging(t *testing.T) {
+func TestMoveGateDenialKeepsSourceAndStagingForRecovery(t *testing.T) {
 	fixture := newMoveFixture(t)
 	fixture.guard.evidence.Players = []eviction.Position{{X: 10, Z: 10}}
 	if _, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key); !errors.Is(err, ErrNotIdle) {
@@ -69,11 +70,11 @@ func TestMoveGateDenialKeepsSourceAndCleansStaging(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(fixture.root, "region", "r.0.0.mca")); err != nil {
 		t.Fatalf("denied move removed source: %v", err)
 	}
-	if _, err := fixture.db.GetReservation(reservationID(fixture.key)); !errors.Is(err, index.ErrNotFound) {
-		t.Fatalf("reservation lookup error = %v, want not-found", err)
+	if _, err := fixture.db.GetReservation(reservationID(fixture.key)); err != nil {
+		t.Fatalf("reservation lost: %v", err)
 	}
-	if _, err := fixture.store.Verify(context.Background(), fixture.key, region.SHA256); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unreferenced Tier 2 object verify error = %v, want not-exist", err)
+	if _, err := fixture.store.Verify(context.Background(), fixture.key, region.SHA256); err != nil {
+		t.Fatalf("staged Tier 2 copy lost: %v", err)
 	}
 }
 
@@ -90,11 +91,11 @@ func TestMoveRequiresOSQuotaEvidence(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(fixture.root, "region", "r.0.0.mca")); err != nil {
 		t.Fatalf("OS quota denial removed source: %v", err)
 	}
-	if _, err := fixture.db.GetReservation(reservationID(fixture.key)); !errors.Is(err, index.ErrNotFound) {
-		t.Fatalf("reservation lookup error = %v, want not-found", err)
+	if _, err := fixture.db.GetReservation(reservationID(fixture.key)); err != nil {
+		t.Fatalf("reservation lost: %v", err)
 	}
-	if _, err := fixture.store.Verify(context.Background(), fixture.key, region.SHA256); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unreferenced Tier 2 object verify error = %v, want not-exist", err)
+	if _, err := fixture.store.Verify(context.Background(), fixture.key, region.SHA256); err != nil {
+		t.Fatalf("staged Tier 2 copy lost: %v", err)
 	}
 }
 
@@ -202,7 +203,7 @@ func TestStartupReconcileBlocksUnsupportedRecallState(t *testing.T) {
 	}
 }
 
-func TestMoveDiscardsStagedCopyWhenChunkChanges(t *testing.T) {
+func TestMoveRetainsStagedCopyWhenChunkChanges(t *testing.T) {
 	fixture := newMoveFixture(t)
 	fixture.mover.Tier2 = mutatingStore{fixtureStore: fixture.mover.Tier2.(*fixtureStore), path: filepath.Join(fixture.root, "region", "r.0.0.mca")}
 	if _, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key); err == nil || !strings.Contains(err.Error(), "changed while Tier 2 was being staged") {
@@ -212,19 +213,19 @@ func TestMoveDiscardsStagedCopyWhenChunkChanges(t *testing.T) {
 	if err != nil || region.Tier != index.India || region.State != index.Active || region.RemoteReady || region.PendingReady {
 		t.Fatalf("region after source mutation = %#v, err=%v", region, err)
 	}
-	if _, err := fixture.db.GetReservation(reservationID(fixture.key)); !errors.Is(err, index.ErrNotFound) {
-		t.Fatalf("reservation lookup error = %v, want not-found", err)
+	if _, err := fixture.db.GetReservation(reservationID(fixture.key)); err != nil {
+		t.Fatalf("reservation lost: %v", err)
 	}
-	if _, err := fixture.store.Verify(context.Background(), fixture.key, region.SHA256); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("raced staged object verify error = %v, want not-exist", err)
+	if _, err := fixture.store.Verify(context.Background(), fixture.key, region.SHA256); err != nil {
+		t.Fatalf("staged object lost: %v", err)
 	}
 	files, err := bundle.ScanRegion(context.Background(), fixture.root, fixture.key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	manifest, err := fixture.db.Manifest(fixture.key)
-	if err != nil || !sameBundleFiles(files, manifest) {
-		t.Fatalf("refreshed source manifest differs after race: files=%#v manifest=%#v err=%v", files, manifest, err)
+	if err != nil || sameBundleFiles(files, manifest) {
+		t.Fatalf("original manifest changed after race: files=%#v manifest=%#v err=%v", files, manifest, err)
 	}
 }
 
@@ -243,11 +244,72 @@ func TestMoveAbortsIfAccessChangesBeforeReadyMarker(t *testing.T) {
 	if err != nil || region.Tier != index.India || region.State != index.Active || region.RemoteReady || region.PendingReady {
 		t.Fatalf("region after access race = %#v, err=%v", region, err)
 	}
-	if _, err := fixture.db.GetReservation(reservationID(fixture.key)); !errors.Is(err, index.ErrNotFound) {
-		t.Fatalf("reservation lookup error = %v, want not-found", err)
+	if _, err := fixture.db.GetReservation(reservationID(fixture.key)); err != nil {
+		t.Fatalf("reservation lost: %v", err)
 	}
-	if _, err := fixture.store.Verify(context.Background(), fixture.key, region.SHA256); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("unreferenced Tier 2 object verify error = %v, want not-exist", err)
+	if _, err := fixture.store.Verify(context.Background(), fixture.key, region.SHA256); err != nil {
+		t.Fatalf("staged Tier 2 copy lost: %v", err)
+	}
+}
+
+type trackedGuard struct {
+	base     Guard
+	held     bool
+	closeErr error
+}
+
+type trackedPermit struct {
+	Permit
+	guard *trackedGuard
+}
+
+func (g *trackedGuard) Acquire(ctx context.Context, key index.Key, paths []string) (Permit, error) {
+	p, err := g.base.Acquire(ctx, key, paths)
+	if err != nil {
+		return nil, err
+	}
+	g.held = true
+	return trackedPermit{Permit: p, guard: g}, nil
+}
+
+func (p trackedPermit) Close() error {
+	p.guard.held = false
+	return errors.Join(p.Permit.Close(), p.guard.closeErr)
+}
+
+type checkedCleanupStore struct {
+	Tier2Store
+	removals *int
+}
+
+func (s checkedCleanupStore) RemoveVerified(ctx context.Context, key index.Key, hash string) error {
+	*s.removals++
+	return s.Tier2Store.RemoveVerified(ctx, key, hash)
+}
+
+func TestAbandonedMoveReleasesGateAndRetainsCopy(t *testing.T) {
+	for _, closeFails := range []bool{false, true} {
+		t.Run(fmt.Sprint(closeFails), func(t *testing.T) {
+			f := newMoveFixture(t)
+			guard := &trackedGuard{base: f.mover.Guard}
+			if closeFails {
+				guard.closeErr = errors.New("injected gate release failure")
+			}
+			f.mover.Guard = guard
+			f.guard.evidence.Players = []eviction.Position{{X: 10, Z: 10}}
+			removals := 0
+			f.mover.Tier2 = checkedCleanupStore{Tier2Store: f.mover.Tier2, removals: &removals}
+			_, err := f.mover.Move(context.Background(), f.root, f.key)
+			if err == nil || guard.held {
+				t.Fatalf("move error = %v, gate held = %v", err, guard.held)
+			}
+			if removals != 0 {
+				t.Fatalf("remote removal attempted %d times before offline recovery", removals)
+			}
+			if _, err = f.db.GetReservation(reservationID(f.key)); err != nil {
+				t.Fatalf("reservation lost after gate close: %v", err)
+			}
+		})
 	}
 }
 

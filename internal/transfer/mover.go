@@ -153,13 +153,7 @@ func (m *Mover) moveActive(ctx context.Context, root string, region index.Region
 		oldObject, verifyErr := m.Tier2.Verify(ctx, key, region.SHA256)
 		if verifyErr == nil {
 			if !sameObjectFiles(oldObject, files) || reservation.Bytes < bytes {
-				if err := m.Tier2.RemoveVerified(ctx, key, region.SHA256); err != nil {
-					return Result{}, fmt.Errorf("remove stale unreferenced Tier 2 copy: %w", err)
-				}
-				if err := m.Index.ReleaseReservation(reservationID); err != nil {
-					return Result{}, err
-				}
-				hasReservation = false
+				return Result{}, errors.New("existing Tier 2 copy or reservation differs from the current source; review before cleanup")
 			}
 		} else if !errors.Is(verifyErr, objectstore.ErrObjectAbsent) {
 			return Result{}, fmt.Errorf("inspect existing Tier 2 copy: %w", verifyErr)
@@ -202,10 +196,10 @@ func (m *Mover) moveActive(ctx context.Context, root string, region index.Region
 	}
 	verified, err := m.Tier2.Verify(ctx, key, region.SHA256)
 	if err != nil {
-		return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, fmt.Errorf("verify Tier 2 bundle: %w", err))
+		return Result{}, fmt.Errorf("verify Tier 2 bundle; reservation retained: %w", err)
 	}
 	if !sameObjectManifest(stored, verified) || !sameObjectFiles(verified, files) || stored.RawBytes != bytes {
-		return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, errors.New("Tier 2 copy does not match the stable Tier 1 bundle"))
+		return Result{}, errors.New("Tier 2 copy does not match the stable Tier 1 bundle; reservation retained")
 	}
 	return m.finalize(ctx, root, region, files, verified, reservation, true)
 }
@@ -311,52 +305,62 @@ func (m *Mover) resumeReady(ctx context.Context, root string, region index.Regio
 	return Result{State: index.Warm, StoredBytes: verified.RawBytes, BundleHash: verified.BundleSHA256, Recovered: true}, nil
 }
 
-func (m *Mover) finalize(ctx context.Context, root string, region index.Region, expectedFiles []index.BundleFile, stored objectstore.Manifest, reservation index.Reservation, begin bool) (Result, error) {
+func (m *Mover) finalize(ctx context.Context, root string, region index.Region, expectedFiles []index.BundleFile, stored objectstore.Manifest, reservation index.Reservation, begin bool) (result Result, err error) {
 	key := region.Key
 	paths, err := absolutePaths(root, expectedFiles)
 	if err != nil {
-		return Result{}, m.abandonIfActive(ctx, key, region.SHA256, reservation.ID, nil, err)
+		return Result{}, fmt.Errorf("prepare eviction paths; reservation retained: %w", err)
 	}
 	permit, err := m.Guard.Acquire(ctx, key, paths)
 	if err != nil {
-		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, fmt.Errorf("acquire final eviction gate: %w", err))
-		}
-		return Result{}, fmt.Errorf("acquire final eviction gate: %w", err)
+		return Result{}, fmt.Errorf("acquire final eviction gate; reservation retained: %w", err)
 	}
 	if permit == nil {
-		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, errors.New("eviction gate returned no permit"))
-		}
-		return Result{}, errors.New("eviction gate returned no permit")
+		return Result{}, errors.New("eviction gate returned no permit; reservation retained")
 	}
-	defer permit.Close()
+	closed := false
+	release := func() error {
+		if closed {
+			return nil
+		}
+		closed = true
+		return permit.Close()
+	}
+	defer func() { err = errors.Join(err, release()) }()
+	// Leave unpublished copies for offline recovery. Remote cleanup may block
+	// while the player, Paper, FUSE and Chunky barriers are held.
+	abandon := func(cause error) error {
+		if closeErr := release(); closeErr != nil {
+			return errors.Join(cause, fmt.Errorf("release eviction gate; reservation retained: %w", closeErr))
+		}
+		return fmt.Errorf("unpublished copy and reservation retained for offline recovery: %w", cause)
+	}
 	evidence, err := permit.Snapshot(ctx)
 	if err != nil {
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, fmt.Errorf("collect final eviction evidence: %w", err))
+			return Result{}, abandon(fmt.Errorf("collect final eviction evidence: %w", err))
 		}
 		return Result{}, fmt.Errorf("collect final eviction evidence: %w", err)
-	}
-	if err := verifyRemoteQuota(m.Tier2, evidence, m.now()); err != nil {
-		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, err)
-		}
-		return Result{}, err
 	}
 	currentFiles, err := bundle.ScanRegion(ctx, root, key)
 	if err != nil {
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, fmt.Errorf("rescan source under eviction gate: %w", err))
+			return Result{}, abandon(fmt.Errorf("rescan source under eviction gate: %w", err))
 		}
 		return Result{}, fmt.Errorf("rescan source under eviction gate: %w", err)
 	}
 	if !sameBundleFiles(currentFiles, expectedFiles) || !sameObjectFiles(stored, currentFiles) {
 		cause := errors.New("Tier 1 bundle changed while Tier 2 was being staged")
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, currentFiles, cause)
+			return Result{}, abandon(cause)
 		}
 		return Result{}, cause
+	}
+	if err := verifyRemoteQuota(m.Tier2, evidence, m.now()); err != nil {
+		if begin {
+			return Result{}, abandon(err)
+		}
+		return Result{}, err
 	}
 	current, err := m.Index.Get(key)
 	if err != nil {
@@ -373,7 +377,7 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 	quota, err := m.Index.GetQuota(index.USA)
 	if err != nil {
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, err)
+			return Result{}, abandon(err)
 		}
 		return Result{}, err
 	}
@@ -398,23 +402,23 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 	if !decision.Eligible {
 		cause := fmt.Errorf("%w: %s", ErrNotIdle, strings.Join(decision.Reasons, "; "))
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, cause)
+			return Result{}, abandon(cause)
 		}
 		return Result{}, cause
 	}
 	if stored.RawBytes > reservation.Bytes || stored.BundleSHA256 != current.SHA256 {
 		cause := errors.New("verified Tier 2 object does not match the reserved source manifest")
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, cause)
+			return Result{}, abandon(cause)
 		}
 		return Result{}, cause
 	}
 	if begin {
 		if err := m.Index.ReplaceManifest(key, currentFiles); err != nil {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, err)
+			return Result{}, abandon(err)
 		}
 		if err := m.Index.BeginMove(key, index.USA, now); err != nil {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, err)
+			return Result{}, abandon(err)
 		}
 	}
 	if err := m.Index.ReadyMoveIdle(key, index.USA, stored.RawBytes, stored.BundleSHA256, stored.BundleSHA256, reservation.ID, current.LastAccessed, now.Add(-idleTTL)); err != nil {
@@ -425,7 +429,7 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 					return Result{}, errors.Join(err, fmt.Errorf("roll back unready move: %w", abortErr))
 				}
 			}
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, err)
+			return Result{}, abandon(err)
 		}
 		return Result{}, err
 	}
@@ -436,32 +440,6 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 		return Result{}, fmt.Errorf("Tier 1 source was removed; durable Tier 2 commit remains pending: %w", err)
 	}
 	return Result{State: index.Warm, StoredBytes: stored.RawBytes, BundleHash: stored.BundleSHA256, Recovered: !begin}, nil
-}
-
-func (m *Mover) abandonIfActive(ctx context.Context, key index.Key, hash, reservationID string, refreshedManifest []index.BundleFile, cause error) error {
-	region, err := m.Index.Get(key)
-	if err != nil {
-		return errors.Join(cause, fmt.Errorf("check source state before cleanup: %w", err))
-	}
-	if region.Tier != index.India || region.State != index.Active || region.RemoteReady || region.PendingReady {
-		return cause
-	}
-	if validHash(hash) {
-		if err := m.Tier2.RemoveVerified(ctx, key, hash); err != nil && !errors.Is(err, objectstore.ErrObjectAbsent) {
-			return errors.Join(cause, fmt.Errorf("verified Tier 2 cleanup failed; reservation retained: %w", err))
-		}
-	}
-	if reservationID != "" {
-		if err := m.Index.ReleaseReservation(reservationID); err != nil && !errors.Is(err, index.ErrNotFound) {
-			return errors.Join(cause, fmt.Errorf("release Tier 2 reservation: %w", err))
-		}
-	}
-	if len(refreshedManifest) > 0 {
-		if err := m.Index.ReplaceManifest(key, refreshedManifest); err != nil {
-			return errors.Join(cause, fmt.Errorf("refresh Tier 1 manifest after cleanup: %w", err))
-		}
-	}
-	return cause
 }
 
 func makeCandidate(key index.Key, accessed time.Time, pinned bool, files []index.BundleFile, paths []string, scannedAt time.Time) eviction.Candidate {

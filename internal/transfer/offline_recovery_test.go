@@ -72,6 +72,95 @@ func TestOfflineRecoveryRollsBackUnreadyMove(t *testing.T) {
 	}
 }
 
+func TestStartupRecoversUnpublishedReservation(t *testing.T) {
+	for _, copied := range []bool{false, true} {
+		t.Run(map[bool]string{false: "before upload", true: "after upload"}[copied], func(t *testing.T) {
+			f := newMoveFixture(t)
+			ctx := context.Background()
+			files, err := bundle.ScanRegion(ctx, f.root, f.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.ReplaceManifest(f.key, files); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.TryReserve(index.USA, reservationID(f.key), 8192, false, f.now); err != nil {
+				t.Fatal(err)
+			}
+			if copied {
+				if _, err := f.store.Put(ctx, f.root, f.key); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.mover.Offline = testOfflineGuard{}
+			r := StartupReconciler{Index: f.db, Mover: f.mover, Roots: map[string]string{"overworld": f.root}}
+			if err := r.Reconcile(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.db.GetReservation(reservationID(f.key)); !errors.Is(err, index.ErrNotFound) {
+				t.Fatalf("reservation = %v", err)
+			}
+			region, err := f.db.Get(f.key)
+			if err != nil || region.State != index.Active || region.Tier != index.India {
+				t.Fatalf("region = %+v, %v", region, err)
+			}
+			if _, err := f.store.Verify(ctx, f.key, region.SHA256); !errors.Is(err, objectstore.ErrObjectAbsent) {
+				t.Fatalf("remote object = %v", err)
+			}
+			if _, err := bundle.ScanRegion(ctx, f.root, f.key); err != nil {
+				t.Fatalf("local source lost: %v", err)
+			}
+		})
+	}
+}
+
+func TestStartupRetainsUnpublishedCopyWhenSourceChanged(t *testing.T) {
+	f := newMoveFixture(t)
+	ctx := context.Background()
+	files, err := bundle.ScanRegion(ctx, f.root, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ReplaceManifest(f.key, files); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.TryReserve(index.USA, reservationID(f.key), 8192, false, f.now); err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := f.store.Put(ctx, f.root, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.root, "region", "r.0.0.mca"), bytesWithMarker(8192, 8191), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.mover.Offline = testOfflineGuard{}
+	r := StartupReconciler{Index: f.db, Mover: f.mover, Roots: map[string]string{"overworld": f.root}}
+	if err := r.Reconcile(ctx); err == nil {
+		t.Fatal("changed source accepted")
+	}
+	if _, err := f.db.GetReservation(reservationID(f.key)); err != nil {
+		t.Fatalf("reservation lost: %v", err)
+	}
+	if _, err := f.store.Verify(ctx, f.key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("remote copy lost: %v", err)
+	}
+}
+
+func TestStartupRejectsUnknownReservation(t *testing.T) {
+	f := newMoveFixture(t)
+	if err := f.db.TryReserve(index.USA, "unknown", 8192, false, f.now); err != nil {
+		t.Fatal(err)
+	}
+	r := StartupReconciler{Index: f.db, Mover: f.mover, Roots: map[string]string{"overworld": f.root}}
+	if err := r.Reconcile(context.Background()); err == nil {
+		t.Fatal("unknown reservation accepted")
+	}
+	if _, err := f.db.GetReservation("unknown"); err != nil {
+		t.Fatalf("reservation lost: %v", err)
+	}
+}
+
 func TestOfflineRecoveryRejectsMissingManifest(t *testing.T) {
 	f := newMoveFixture(t)
 	beginUnreadyMove(t, f, true)

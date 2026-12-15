@@ -2,14 +2,35 @@ package objectstore
 
 import (
 	"context"
-	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
+
+func TestCheckStagingPreservesInterruptedObjects(t *testing.T) {
+	store, err := New(filepath.Join(t.TempDir(), "store"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := store.CheckStaging(ctx); err != nil {
+		t.Fatal(err)
+	}
+	stage := filepath.Join(store.root, "objects", "overworld", ".region-stage-fixture")
+	if err := os.MkdirAll(stage, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CheckStaging(ctx); err == nil {
+		t.Fatal("accepted an interrupted stage")
+	}
+	if _, err := os.Stat(stage); err != nil {
+		t.Fatalf("stage changed: %v", err)
+	}
+}
 
 func TestHeldVerifiedSourceBlocksRemoval(t *testing.T) {
 	source, key, _ := fixture(t)

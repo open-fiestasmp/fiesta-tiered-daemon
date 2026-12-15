@@ -880,6 +880,51 @@ type Reservation struct {
 	CreatedAt time.Time
 }
 
+func (s *Store) Reservations(tier Tier) ([]Reservation, error) {
+	if tier < India || tier > Drive {
+		return nil, errors.New("invalid reservation tier")
+	}
+	rows, err := s.db.Query(`SELECT reservation_id,bytes,created_at FROM quota_reservations WHERE tier=? ORDER BY reservation_id`, int(tier))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var reservations []Reservation
+	for rows.Next() {
+		r := Reservation{Tier: tier}
+		var created int64
+		if err := rows.Scan(&r.ID, &r.Bytes, &created); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = fromUnix(created)
+		reservations = append(reservations, r)
+	}
+	return reservations, rows.Err()
+}
+
+// MatchRegionKeys scans keys without loading the entire region index into memory.
+func (s *Store) MatchRegionKeys(match func(Key) bool) ([]Key, error) {
+	if match == nil {
+		return nil, errors.New("region matcher is required")
+	}
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z FROM regions ORDER BY dimension,region_x,region_z`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []Key
+	for rows.Next() {
+		var key Key
+		if err := rows.Scan(&key.Dimension, &key.RegionX, &key.RegionZ); err != nil {
+			return nil, err
+		}
+		if match(key) {
+			keys = append(keys, key)
+		}
+	}
+	return keys, rows.Err()
+}
+
 func (s *Store) GetReservation(id string) (Reservation, error) {
 	if id == "" {
 		return Reservation{}, errors.New("reservation id is required")

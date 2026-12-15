@@ -12,6 +12,8 @@ import (
 type InFlightIndex interface {
 	InFlightMoves() ([]index.Region, error)
 	Get(index.Key) (index.Region, error)
+	Reservations(index.Tier) ([]index.Reservation, error)
+	MatchRegionKeys(func(index.Key) bool) ([]index.Key, error)
 }
 
 type RecallRestorer interface {
@@ -19,7 +21,9 @@ type RecallRestorer interface {
 }
 
 type OfflineMoveRecovery interface {
+	CheckStaging(context.Context) error
 	RecoverOffline(context.Context, string, index.Key) error
+	RecoverStagedOffline(context.Context, string, index.Key) error
 }
 
 // StartupReconciler must run before FUSE or Paper can access the world, while
@@ -38,6 +42,9 @@ func (r *StartupReconciler) Reconcile(ctx context.Context) error {
 	}
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if err := r.Mover.CheckStaging(ctx); err != nil {
+		return fmt.Errorf("check Tier 2 staging before mount: %w", err)
 	}
 	pending, err := r.Index.InFlightMoves()
 	if err != nil {
@@ -97,6 +104,47 @@ func (r *StartupReconciler) Reconcile(ctx context.Context) error {
 	}
 	if len(remaining) != 0 {
 		return fmt.Errorf("startup recovery left %d in-flight region moves", len(remaining))
+	}
+	return r.recoverReservations(ctx)
+}
+
+func (r *StartupReconciler) recoverReservations(ctx context.Context) error {
+	reservations, err := r.Index.Reservations(index.USA)
+	if err != nil || len(reservations) == 0 {
+		return err
+	}
+	wanted := make(map[string]bool, len(reservations))
+	for _, reservation := range reservations {
+		wanted[reservation.ID] = true
+	}
+	keys, err := r.Index.MatchRegionKeys(func(key index.Key) bool { return wanted[reservationID(key)] })
+	if err != nil {
+		return fmt.Errorf("match Tier 2 reservations: %w", err)
+	}
+	for _, key := range keys {
+		id := reservationID(key)
+		if !wanted[id] {
+			return errors.New("ambiguous Tier 2 reservation identity")
+		}
+		delete(wanted, id)
+		if root, ok := r.Roots[key.Dimension]; !ok || !filepath.IsAbs(root) {
+			return fmt.Errorf("missing absolute Tier 1 root for %s", key.Dimension)
+		}
+	}
+	if len(wanted) != 0 {
+		return errors.New("unrecognized Tier 2 reservations require review before mount")
+	}
+	for _, key := range keys {
+		if err := r.Mover.RecoverStagedOffline(ctx, r.Roots[key.Dimension], key); err != nil {
+			return fmt.Errorf("recover unpublished %s region %d,%d: %w", key.Dimension, key.RegionX, key.RegionZ, err)
+		}
+	}
+	remaining, err := r.Index.Reservations(index.USA)
+	if err != nil {
+		return err
+	}
+	if len(remaining) != 0 {
+		return errors.New("Tier 2 reservations remain after startup recovery")
 	}
 	return nil
 }

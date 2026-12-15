@@ -103,11 +103,36 @@ func (s *Store) RemoteLocation() (string, string, string) {
 	return s.authority, s.root, s.accountRoot
 }
 
+// CheckStaging checks for abandoned uploads before any writers start.
+func (s *Store) CheckStaging(ctx context.Context) error {
+	remote, err := s.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer remote.Close()
+	stage := path.Join(s.root, ".staging")
+	info, err := remote.Lstat(stage)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("Tier 2 staging directory is unavailable or unsafe")
+	}
+	entries, err := remote.ReadDir(stage)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 0 {
+		return errors.New("Tier 2 staging is not empty; review interrupted uploads before continuing")
+	}
+	return nil
+}
+
 func newStore(root string, open openRemote) *Store {
 	return &Store{root: root, open: open}
 }
 
-func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (objectstore.Manifest, error) {
+func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (result objectstore.Manifest, err error) {
 	if err := validKey(key); err != nil {
 		return objectstore.Manifest{}, err
 	}
@@ -173,6 +198,15 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 	if err := ensureRemoteDirs(remote, path.Dir(stage)); err != nil {
 		return objectstore.Manifest{}, err
 	}
+	// A previous process may have stopped during upload. Do not discard its
+	// data or start another upload until the staging directory is reviewed.
+	entries, err := remote.ReadDir(path.Dir(stage))
+	if err != nil {
+		return objectstore.Manifest{}, fmt.Errorf("inspect Tier 2 staging: %w", err)
+	}
+	if len(entries) != 0 {
+		return objectstore.Manifest{}, errors.New("Tier 2 staging is not empty; review interrupted uploads before continuing")
+	}
 	freeBytes, err := remote.FreeBytes(s.root)
 	if err != nil {
 		return objectstore.Manifest{}, fmt.Errorf("measure Tier 2 free space: %w", err)
@@ -195,7 +229,9 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 	keepStage := false
 	defer func() {
 		if !keepStage {
-			_ = remote.RemoveAll(stage)
+			if cleanupErr := remote.RemoveAll(stage); cleanupErr != nil {
+				err = errors.Join(err, fmt.Errorf("clean up Tier 2 staging; review the remaining stage: %w", cleanupErr))
+			}
 		}
 	}()
 	for _, file := range manifest.Files {
