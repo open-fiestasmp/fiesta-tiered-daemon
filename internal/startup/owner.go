@@ -27,7 +27,10 @@ func (o *Owner) Hold() (io.Closer, error) {
 	if o == nil {
 		return nil, errors.New("daemon lifecycle lock is required")
 	}
-	o.lifetime.RLock()
+	// A pending Close must not deadlock a nested lease held during startup.
+	if !o.lifetime.TryRLock() {
+		return nil, errors.New("daemon lifecycle lock is closing")
+	}
 	if err := o.Verify(); err != nil {
 		o.lifetime.RUnlock()
 		return nil, err

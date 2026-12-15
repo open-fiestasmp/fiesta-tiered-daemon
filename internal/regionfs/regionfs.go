@@ -150,6 +150,9 @@ func NewRoot(backing string, catalog Catalog) (*Root, error) {
 	return &Root{backing: backing, backingDev: uint64(raw.Dev), backingIno: raw.Ino, catalog: catalog, restore: make(map[string]*regionLock), blocked: make(map[string]bool), accessFailed: make(map[string]bool), handles: make(map[fileIdentity]int), handleNames: make(map[string]int)}, nil
 }
 
+// BackingDirectory returns the verified local directory used by this root.
+func (r *Root) BackingDirectory() string { return r.backing }
+
 // LockEviction blocks new lookups and opens while the caller checks file
 // descriptors and publishes/removes a region. Existing Paper file handles
 // must still be checked separately through /proc/<pid>/fd.
@@ -187,6 +190,9 @@ func Mount(mountpoint string, root *Root) (*fuse.Server, error) {
 	if root.mountID != 0 {
 		return nil, errors.New("FUSE root was already mounted")
 	}
+	if err := root.VerifyBacking(); err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(mountpoint) || filepath.Clean(mountpoint) != mountpoint || mountpoint == "/" {
 		return nil, errors.New("mount point must be a clean absolute path")
 	}
@@ -196,6 +202,9 @@ func Mount(mountpoint string, root *Root) (*fuse.Server, error) {
 	}
 	if err := root.catalog.PrepareMount(context.Background()); err != nil {
 		return nil, fmt.Errorf("catalog pre-mount recovery check failed: %w", err)
+	}
+	if err := root.VerifyBacking(); err != nil {
+		return nil, err
 	}
 	zero := time.Duration(0)
 	server, err := fs.Mount(mountpoint, root, &fs.Options{
@@ -212,7 +221,10 @@ func Mount(mountpoint string, root *Root) (*fuse.Server, error) {
 	}
 	id, err := mountIdentity(mountpoint)
 	if err != nil {
-		return nil, errors.Join(err, server.Unmount())
+		if unmountErr := server.Unmount(); unmountErr != nil {
+			return server, errors.Join(err, unmountErr)
+		}
+		return nil, err
 	}
 	root.mountPoint, root.mountID = mountpoint, id
 	return server, nil

@@ -20,6 +20,22 @@ func (r *Root) VerifyMount(visible, backing string) error {
 	if r.mountID == 0 || visible != r.mountPoint || backing != r.backing {
 		return errors.New("FUSE root does not match the recorded mount")
 	}
+	if err := r.VerifyBacking(); err != nil {
+		return err
+	}
+	id, err := mountIdentity(visible)
+	if err != nil {
+		return err
+	}
+	if id != r.mountID {
+		return errors.New("FUSE mount has been replaced")
+	}
+	return nil
+}
+
+// VerifyBacking checks that the backing directory still has its original identity.
+func (r *Root) VerifyBacking() error {
+	backing := r.backing
 	var st unix.Stat_t
 	if err := unix.Lstat(backing, &st); err != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR ||
 		uint64(st.Dev) != r.backingDev || st.Ino != r.backingIno {
@@ -28,13 +44,6 @@ func (r *Root) VerifyMount(visible, backing string) error {
 	resolved, err := filepath.EvalSymlinks(backing)
 	if err != nil || resolved != backing {
 		return errors.New("FUSE backing directory traverses symlinks")
-	}
-	id, err := mountIdentity(visible)
-	if err != nil {
-		return err
-	}
-	if id != r.mountID {
-		return errors.New("FUSE mount has been replaced")
 	}
 	return nil
 }

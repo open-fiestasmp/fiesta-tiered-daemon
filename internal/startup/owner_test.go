@@ -120,3 +120,34 @@ func TestZeroOwnerCannotHoldLifecycleLock(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOwnerNestedHoldDuringCloseFailsWithoutDeadlock(t *testing.T) {
+	owner, err := AcquireOwner(filepath.Join(privateOwnerDir(t), "owner.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lease, err := owner.Hold()
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- owner.Close() }()
+	deadline := time.Now().Add(time.Second)
+	for owner.lifetime.TryRLock() {
+		owner.lifetime.RUnlock()
+		if time.Now().After(deadline) {
+			lease.Close()
+			t.Fatal("close did not start")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if nested, err := owner.Hold(); err == nil {
+		nested.Close()
+		lease.Close()
+		t.Fatal("nested lease acquired during close")
+	}
+	lease.Close()
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+}
