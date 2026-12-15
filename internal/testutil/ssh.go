@@ -112,6 +112,10 @@ func SSHServer(t testing.TB, root string, execute func(string) (string, uint32))
 
 // QuotaServer emulates the fixed read-only commands of the quota collector.
 func QuotaServer(t testing.TB, account string, limit int64) sftptransport.Config {
+	return QuotaServerWithUsage(t, account, limit, 1024)
+}
+
+func QuotaServerWithUsage(t testing.TB, account string, limit, used int64) sftptransport.Config {
 	t.Helper()
 	root := strings.TrimSuffix(account, "/") + "/regions"
 	return SSHServer(t, root, func(command string) (string, uint32) {
@@ -132,7 +136,7 @@ func QuotaServer(t testing.TB, account string, limit int64) sftptransport.Config
 		case strings.Contains(command, "'quota' 'status'"):
 			return fmt.Sprintf("Quotas on %s:\n Enabled: yes\n Mode: squota\n Inconsistent: no\n Override limits: no\n", account), 0
 		case strings.Contains(command, "'qgroup' 'show'"):
-			return fmt.Sprintf("qgroupid rfer excl max_rfer max_excl\n0/256 1024 1024 %d none %s\n", limit, account), 0
+			return fmt.Sprintf("qgroupid rfer excl max_rfer max_excl\n0/256 %d %d %d none %s\n", used, used, limit, account), 0
 		case strings.Contains(command, "'/usr/bin/cat'"):
 			return "1 0 0:1 / / rw - btrfs /dev/test rw\n", 0
 		default:

@@ -45,10 +45,31 @@ var (
 	ErrExternalUsageStale = errors.New("Tier 2 external usage measurement is missing or stale")
 )
 
-const Tier2HardLimit int64 = 80_000_000_000
-const Tier2HighWater int64 = 75_000_000_000
+const Tier2HardLimit int64 = 30_000_000_000
+const Tier2HighWater int64 = 28_000_000_000
 const Tier3HardLimit int64 = 3_000_000_000_000
 const ExternalUsageFreshness = 60 * time.Second
+
+func validateTier2Limits(tier Tier, hard, high int64) error {
+	if tier == USA && (hard != Tier2HardLimit || high != Tier2HighWater) {
+		return errors.New("Tier 2 quota must use the configured hard limit and high-water mark")
+	}
+	return nil
+}
+
+func checkTier2Limits(tx *sql.Tx, tier Tier) error {
+	if tier != USA {
+		return nil
+	}
+	var hard, high int64
+	if err := tx.QueryRow(`SELECT hard_limit,high_water FROM tier_quota WHERE tier=?`, int(tier)).Scan(&hard, &high); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	return validateTier2Limits(tier, hard, high)
+}
 
 type Key struct {
 	Dimension string
@@ -628,6 +649,9 @@ func (s *Store) readyMove(key Key, destination Tier, storedBytes int64, sha256, 
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkTier2Limits(tx, destination); err != nil {
+		return err
+	}
 	var reservedTier int
 	var reservedBytes int64
 	if err := tx.QueryRow(`SELECT tier,bytes FROM quota_reservations WHERE reservation_id=?`, reservationID).Scan(&reservedTier, &reservedBytes); err != nil {
@@ -949,8 +973,8 @@ func (s *Store) ConfigureQuota(tier Tier, hardLimit, highWater, observedBytes in
 	if tier < India || tier > Drive || hardLimit <= 0 || highWater < 0 || highWater > hardLimit || observedBytes < 0 {
 		return errors.New("invalid quota configuration or observed usage")
 	}
-	if tier == USA && (hardLimit != Tier2HardLimit || highWater != Tier2HighWater) {
-		return errors.New("Tier 2 quota must use the configured hard limit and high-water mark")
+	if err := validateTier2Limits(tier, hardLimit, highWater); err != nil {
+		return err
 	}
 	if tier == Drive && (hardLimit != Tier3HardLimit || highWater != Tier3HardLimit) {
 		return errors.New("Tier 3 quota must use the configured 3 TB hard limit")
@@ -1098,6 +1122,9 @@ func (s *Store) TryReserve(tier Tier, id string, bytes int64, critical bool, at 
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkTier2Limits(tx, tier); err != nil {
+		return err
+	}
 	if tier == USA || tier == Drive {
 		var measuredAt int64
 		if err := tx.QueryRow(`SELECT external_measured_at FROM tier_quota WHERE tier=?`, int(tier)).Scan(&measuredAt); err != nil {
@@ -1159,6 +1186,9 @@ func (s *Store) CommitReservation(id string, actualBytes int64) error {
 	}
 	if actualBytes > reserved {
 		return ErrHardLimit
+	}
+	if err := checkTier2Limits(tx, Tier(tier)); err != nil {
+		return err
 	}
 	result, err := tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes+?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=? AND used_bytes+external_bytes+(reserved_bytes-?)+?<=hard_limit`, actualBytes, reserved, tier, reserved, reserved, actualBytes)
 	if err != nil {

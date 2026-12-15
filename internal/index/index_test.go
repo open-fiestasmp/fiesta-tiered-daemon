@@ -571,16 +571,42 @@ func TestTier2QuotaCannotBeRaisedAboveConfiguredCeiling(t *testing.T) {
 	}
 }
 
+func TestTier2RejectsLegacyQuotaBeforeReservingOrCommitting(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now()
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "existing", 1024, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE tier_quota SET hard_limit=80000000000,high_water=75000000000 WHERE tier=?`, int(USA)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "legacy", 1, false, now); err == nil {
+		t.Fatal("legacy quota accepted a new reservation")
+	}
+	if err := store.CommitReservation("existing", 1024); err == nil {
+		t.Fatal("legacy quota accepted a reservation commit")
+	}
+	if _, err := store.GetReservation("existing"); err != nil {
+		t.Fatalf("failed commit lost reservation: %v", err)
+	}
+}
+
 func TestTier2ReservationsIncludeFreshGitStagingUsage(t *testing.T) {
 	store := openTestStore(t)
 	now := time.Now()
-	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 64_000_000_000); err != nil {
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 24_000_000_000); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.TryReserve(USA, "without-staging-sample", 1, false, now); !errors.Is(err, ErrExternalUsageStale) {
 		t.Fatalf("reservation without staging sample = %v, want ErrExternalUsageStale", err)
 	}
-	if err := store.ReconcileExternalUsage(USA, 10_000_000_000, now); err != nil {
+	if err := store.ReconcileExternalUsage(USA, 3_000_000_000, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.TryReserve(USA, "at-high-water", 1_000_000_000, false, now); err != nil {
@@ -589,14 +615,14 @@ func TestTier2ReservationsIncludeFreshGitStagingUsage(t *testing.T) {
 	if err := store.TryReserve(USA, "over-high-water", 1, false, now); !errors.Is(err, ErrHighWater) {
 		t.Fatalf("reservation above high water = %v, want ErrHighWater", err)
 	}
-	if err := store.TryReserve(USA, "over-hard-limit", 15_000_000_001, true, now); !errors.Is(err, ErrHardLimit) {
+	if err := store.TryReserve(USA, "over-hard-limit", 2_000_000_001, true, now); !errors.Is(err, ErrHardLimit) {
 		t.Fatalf("critical reservation above hard limit = %v, want ErrHardLimit", err)
 	}
 	quota, err := store.GetQuota(USA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if quota.ExternalBytes != 10_000_000_000 || !quota.ExternalMeasuredAt.Equal(now) {
+	if quota.ExternalBytes != 3_000_000_000 || !quota.ExternalMeasuredAt.Equal(now) {
 		t.Fatalf("external usage snapshot = %#v", quota)
 	}
 }

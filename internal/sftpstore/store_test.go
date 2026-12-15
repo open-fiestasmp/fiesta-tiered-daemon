@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path"
 	"path/filepath"
@@ -34,6 +35,29 @@ func TestPutRequiresMatchingRemoteQuotaBeforeCreatingStage(t *testing.T) {
 	entries, err := os.ReadDir(remote.local(config.Root))
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("quota failure created remote data: %v", err)
+	}
+}
+
+func TestPutCountsAllRemoteAccountUsageAgainstThirtyGB(t *testing.T) {
+	for _, used := range []int64{index.Tier2HighWater, index.Tier2HardLimit, index.Tier2HardLimit + 1} {
+		t.Run(fmt.Sprint(used), func(t *testing.T) {
+			source, key, _ := fixture(t)
+			account := "/srv/fiesta"
+			config := testutil.QuotaServerWithUsage(t, account, index.Tier2HardLimit, used)
+			remote := &localRemote{root: t.TempDir()}
+			if err := os.MkdirAll(remote.local(config.Root), 0700); err != nil {
+				t.Fatal(err)
+			}
+			store := newStore(config.Root, func(context.Context) (remoteFS, error) { return remote, nil })
+			store.quotaConfig, store.authority, store.accountRoot = &config, config.Authority(), account
+			if _, err := store.Put(context.Background(), source, key); err == nil || !strings.Contains(err.Error(), "quota") {
+				t.Fatalf("upload with %d account bytes = %v, want quota block", used, err)
+			}
+			entries, err := os.ReadDir(remote.local(config.Root))
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("quota failure created remote data: %v", err)
+			}
+		})
 	}
 }
 
