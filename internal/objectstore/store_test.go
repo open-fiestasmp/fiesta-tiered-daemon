@@ -121,6 +121,52 @@ func TestConcurrentPutsPublishOneVerifiedObject(t *testing.T) {
 	}
 }
 
+func TestObjectOperationsRejectSymlinkedParents(t *testing.T) {
+	source, key, _ := fixture(t)
+	store, err := New(filepath.Join(t.TempDir(), "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(store.root, "objects", key.Dimension)
+	if err := os.Rename(parent, parent+".real"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(parent+".real", parent); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := store.Verify(ctx, key, manifest.BundleSHA256); err == nil {
+		t.Fatal("verified through a symlink")
+	}
+	if _, err := store.Fetch(ctx, key, t.TempDir(), manifest.BundleSHA256, testLedger(t, 1)); err == nil {
+		t.Fatal("fetched through a symlink")
+	}
+	if _, err := store.Put(ctx, source, key); err == nil {
+		t.Fatal("published through a symlink")
+	}
+	if err := store.RemoveVerified(ctx, key, manifest.BundleSHA256); err == nil {
+		t.Fatal("removed through a symlink")
+	}
+	ref := localspace.Reference{Source: "local", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ, BundleSHA256: manifest.BundleSHA256}
+	if lease, err := store.HoldVerified(ctx, ref); err == nil {
+		lease.Close()
+		t.Fatal("leased through a symlink")
+	}
+	if err := os.Remove(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(parent+".real", parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Verify(ctx, key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("original object changed: %v", err)
+	}
+}
+
 func TestFetchAndDeleteSerializeForRemoteOnlyObject(t *testing.T) {
 	source, key, want := fixture(t)
 	store, err := New(filepath.Join(t.TempDir(), "tier2"))

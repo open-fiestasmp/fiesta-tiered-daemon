@@ -118,6 +118,9 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (M
 	if err != nil {
 		return Manifest{}, err
 	}
+	if _, err := s.checkedObjectPath(key); err != nil && !errors.Is(err, ErrObjectAbsent) {
+		return Manifest{}, err
+	}
 	parent := filepath.Join(s.root, "objects", key.Dimension)
 	if err := ensureDirectory(parent); err != nil {
 		return Manifest{}, err
@@ -290,7 +293,10 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedB
 		return Prepared{}, err
 	}
 	defer unlock()
-	object := objectPath(s.root, key)
+	object, err := s.checkedObjectPath(key)
+	if err != nil {
+		return Prepared{}, err
+	}
 	manifest, err := verifyObject(ctx, object, key)
 	if err != nil {
 		return Prepared{}, err

@@ -92,8 +92,8 @@ func (o *Owner) Verify() error {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if o.closed {
-		return errors.New("daemon lifecycle lock is closed")
+	if o.closed || o.dir == nil || o.file == nil {
+		return errors.New("daemon lifecycle lock is not open")
 	}
 	var dir, namedDir, file, namedFile unix.Stat_t
 	if unix.Fstat(int(o.dir.Fd()), &dir) != nil || unix.Lstat(filepath.Dir(o.path), &namedDir) != nil ||
@@ -122,5 +122,8 @@ func (o *Owner) Close() error {
 		return nil
 	}
 	o.closed = true
+	if o.file == nil || o.dir == nil {
+		return nil
+	}
 	return errors.Join(o.file.Close(), o.dir.Close())
 }

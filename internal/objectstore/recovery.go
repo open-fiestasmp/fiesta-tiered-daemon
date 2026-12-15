@@ -36,7 +36,12 @@ func (s *Store) HoldVerified(ctx context.Context, ref localspace.Reference) (loc
 	if err != nil {
 		return nil, err
 	}
-	manifest, err := verifyObject(ctx, objectPath(s.root, key), key)
+	path, err := s.checkedObjectPath(key)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	manifest, err := verifyObject(ctx, path, key)
 	if err != nil || manifest.BundleSHA256 != strings.ToLower(ref.BundleSHA256) {
 		unlock()
 		if err != nil {

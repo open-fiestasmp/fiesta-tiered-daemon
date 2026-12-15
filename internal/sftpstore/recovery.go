@@ -41,7 +41,12 @@ func (s *Store) HoldVerified(ctx context.Context, ref localspace.Reference) (loc
 		return nil, err
 	}
 	defer remote.Close()
-	manifest, err := verifyRemote(ctx, remote, s.objectPath(key), key)
+	path, err := s.checkedObjectPath(remote, key)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	manifest, err := verifyRemote(ctx, remote, path, key)
 	if err != nil || manifest.BundleSHA256 != strings.ToLower(ref.BundleSHA256) {
 		unlock()
 		if err != nil {

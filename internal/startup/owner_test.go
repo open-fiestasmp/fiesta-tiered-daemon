@@ -107,3 +107,16 @@ func TestOwnerRejectsUnsafePaths(t *testing.T) {
 		t.Fatal("symlink lock accepted")
 	}
 }
+
+func TestZeroOwnerCannotHoldLifecycleLock(t *testing.T) {
+	var owner Owner
+	if err := owner.Verify(); err == nil {
+		t.Fatal("uninitialized owner verified")
+	}
+	if _, err := owner.Hold(); err == nil {
+		t.Fatal("uninitialized owner accepted a lease")
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

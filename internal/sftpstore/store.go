@@ -117,7 +117,7 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 	s.putMu.Lock()
 	defer s.putMu.Unlock()
 	final := s.objectPath(key)
-	if _, err := remote.Lstat(final); err == nil {
+	if _, err := s.checkedObjectPath(remote, key); err == nil {
 		existing, verifyErr := verifyRemote(ctx, remote, final, key)
 		if verifyErr != nil {
 			return objectstore.Manifest{}, verifyErr
@@ -126,7 +126,7 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 			return objectstore.Manifest{}, errors.New("a different Tier 2 object already exists")
 		}
 		return existing, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, objectstore.ErrObjectAbsent) {
 		return objectstore.Manifest{}, err
 	}
 	if s.quotaConfig != nil {
@@ -270,7 +270,10 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 		return objectstore.Prepared{}, err
 	}
 	defer remote.Close()
-	remoteDir := s.objectPath(key)
+	remoteDir, err := s.checkedObjectPath(remote, key)
+	if err != nil {
+		return objectstore.Prepared{}, err
+	}
 	manifest, err := verifyRemote(ctx, remote, remoteDir, key)
 	if err != nil {
 		return objectstore.Prepared{}, err

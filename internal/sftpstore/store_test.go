@@ -476,6 +476,62 @@ func TestVerifyDistinguishesAbsentObjectFromMissingManifest(t *testing.T) {
 	}
 }
 
+func TestRemoteOperationsRejectSymlinkedParentsAndMissingRoot(t *testing.T) {
+	source, key, _ := fixture(t)
+	remote := &localRemote{root: t.TempDir()}
+	if err := os.Mkdir(remote.local("/tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	ctx := context.Background()
+	manifest, err := store.Put(ctx, source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := remote.local(path.Join("/tier2/objects", key.Dimension))
+	if err := os.Rename(parent, parent+".real"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(parent+".real", parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Verify(ctx, key, manifest.BundleSHA256); err == nil || errors.Is(err, objectstore.ErrObjectAbsent) {
+		t.Fatalf("symlink verification = %v", err)
+	}
+	if _, err := store.Fetch(ctx, key, t.TempDir(), manifest.BundleSHA256, testLedger(t, 1)); err == nil {
+		t.Fatal("fetched through a symlink")
+	}
+	if _, err := store.Put(ctx, source, key); err == nil {
+		t.Fatal("published through a symlink")
+	}
+	if err := store.RemoveVerified(ctx, key, manifest.BundleSHA256); err == nil {
+		t.Fatal("removed through a symlink")
+	}
+	ref := localspace.Reference{Source: "tier2", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ, BundleSHA256: manifest.BundleSHA256}
+	if lease, err := store.HoldVerified(ctx, ref); err == nil {
+		lease.Close()
+		t.Fatal("leased through a symlink")
+	}
+	if err := os.Remove(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(parent+".real", parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Verify(ctx, key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("original object changed: %v", err)
+	}
+	if err := os.Rename(remote.local("/tier2"), remote.local("/unavailable")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Verify(ctx, key, manifest.BundleSHA256); err == nil || errors.Is(err, objectstore.ErrObjectAbsent) {
+		t.Fatalf("unavailable store = %v", err)
+	}
+	if err := store.RemoveVerified(ctx, key, manifest.BundleSHA256); err == nil {
+		t.Fatal("unavailable store treated as an absent object")
+	}
+}
+
 func TestFetchPreservesMinimumLocalReserve(t *testing.T) {
 	source, key, _ := fixture(t)
 	remoteRoot := t.TempDir()
