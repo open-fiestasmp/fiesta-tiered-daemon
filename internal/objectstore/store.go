@@ -263,7 +263,10 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedB
 	if err != nil {
 		return Prepared{}, err
 	}
-	stage, err := ledger.NewStage(ctx, stagingRoot, size)
+	stage, err := ledger.NewStage(ctx, stagingRoot, size, localspace.Reference{
+		Source: "local", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ,
+		BundleSHA256: manifest.BundleSHA256,
+	})
 	if err != nil {
 		return Prepared{}, err
 	}

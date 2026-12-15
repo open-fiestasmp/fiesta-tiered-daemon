@@ -40,11 +40,19 @@ type Stage struct {
 
 // NewStage records the reservation before creating any files. A crash leaves
 // the record and a directory named for its ID for manual recovery.
-func (l *Ledger) NewStage(ctx context.Context, path string, bytes int64) (*Stage, error) {
+func (l *Ledger) NewStage(ctx context.Context, path string, bytes int64, ref Reference) (created *Stage, err error) {
 	if l == nil {
 		return nil, errors.New("a shared local-space ledger is required")
 	}
-	record, err := l.Reserve(ctx, path, bytes)
+	if err := l.beginStage(); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if created == nil {
+			l.endStage()
+		}
+	}()
+	record, err := l.Reserve(ctx, path, bytes, ref)
 	if err != nil {
 		return nil, err
 	}
@@ -90,8 +98,42 @@ func (l *Ledger) NewStage(ctx context.Context, path string, bytes int64) (*Stage
 		return nil, fmt.Errorf("open recall stage, reservation %s retained: %w", record.ID, err)
 	}
 	if err := stage.syncRoot(); err != nil {
-		return nil, errors.Join(err, stage.Cleanup())
+		_ = stage.stage.Close()
+		_ = dir.Close()
+		_ = root.Close()
+		return nil, fmt.Errorf("sync recall stage, reservation %s retained: %w", record.ID, err)
 	}
+	info, err := stage.stage.Stat()
+	if err != nil {
+		_ = stage.stage.Close()
+		_ = dir.Close()
+		_ = root.Close()
+		return nil, err
+	}
+	var stageStat unix.Stat_t
+	err = unix.Fstat(int(stage.stage.Fd()), &stageStat)
+	if err != nil || !info.IsDir() {
+		_ = stage.stage.Close()
+		_ = dir.Close()
+		_ = root.Close()
+		return nil, errors.New("unsupported recall stage metadata")
+	}
+	inode := strconv.FormatUint(stageStat.Ino, 10)
+	result, err := l.db.ExecContext(ctx, "UPDATE reservations SET stage_inode=? WHERE id=? AND stage_inode=''", inode, record.ID)
+	if err == nil {
+		var count int64
+		count, err = result.RowsAffected()
+		if err == nil && count != 1 {
+			err = errors.New("recall reservation changed")
+		}
+	}
+	if err != nil {
+		_ = stage.stage.Close()
+		_ = dir.Close()
+		_ = root.Close()
+		return nil, fmt.Errorf("record recall stage, reservation %s retained: %w", record.ID, err)
+	}
+	stage.record.StageInode = inode
 	return stage, nil
 }
 
@@ -132,7 +174,9 @@ func (s *Stage) Cleanup() error {
 		return fmt.Errorf("release recall reservation: %w", err)
 	}
 	s.done = true
-	return errors.Join(s.stage.Close(), s.dir.Close(), s.root.Close())
+	err = errors.Join(s.stage.Close(), s.dir.Close(), s.root.Close())
+	s.ledger.endStage()
+	return err
 }
 
 func (s *Stage) syncRoot() error {

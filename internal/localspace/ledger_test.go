@@ -6,9 +6,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 )
+
+func testReference() Reference {
+	return Reference{Source: "tier2", Dimension: "overworld", BundleSHA256: strings.Repeat("a", 64)}
+}
 
 func TestReservationsSurviveRestartAndShareCapacity(t *testing.T) {
 	root := t.TempDir()
@@ -18,7 +23,7 @@ func TestReservationsSurviveRestartAndShareCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	first.free = func(int) (uint64, error) { return 1000, nil }
-	r, err := first.Reserve(context.Background(), root, 500)
+	r, err := first.Reserve(context.Background(), root, 500, testReference())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,13 +40,13 @@ func TestReservationsSurviveRestartAndShareCapacity(t *testing.T) {
 	if err != nil || len(records) != 1 || records[0] != r {
 		t.Fatalf("records = %#v, %v", records, err)
 	}
-	if _, err := second.Reserve(context.Background(), root, 401); !errors.Is(err, ErrInsufficient) {
+	if _, err := second.Reserve(context.Background(), root, 401, testReference()); !errors.Is(err, ErrInsufficient) {
 		t.Fatalf("overcommitted after restart: %v", err)
 	}
 	if err := second.Release(context.Background(), r.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := second.Reserve(context.Background(), root, 900); err != nil {
+	if _, err := second.Reserve(context.Background(), root, 900, testReference()); err != nil {
 		t.Fatal(err)
 	}
 	if err := second.Release(context.Background(), r.ID); err == nil {
@@ -74,7 +79,7 @@ func TestConcurrentReservationsAcrossConnections(t *testing.T) {
 		wg.Add(1)
 		go func(ledger *Ledger) {
 			defer wg.Done()
-			_, err := ledger.Reserve(context.Background(), root, 300)
+			_, err := ledger.Reserve(context.Background(), root, 300, testReference())
 			results <- err
 		}([]*Ledger{first, second}[i%2])
 	}
@@ -102,15 +107,15 @@ func TestInvalidAndCanceledReservations(t *testing.T) {
 	defer ledger.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := ledger.Reserve(ctx, root, 1); !errors.Is(err, context.Canceled) {
+	if _, err := ledger.Reserve(ctx, root, 1, testReference()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled reservation: %v", err)
 	}
 	for _, path := range []string{"relative", root + "/../other"} {
-		if _, err := ledger.Reserve(context.Background(), path, 1); err == nil {
+		if _, err := ledger.Reserve(context.Background(), path, 1, testReference()); err == nil {
 			t.Errorf("accepted path %s", path)
 		}
 	}
-	if _, err := ledger.Reserve(context.Background(), root, 0); err == nil {
+	if _, err := ledger.Reserve(context.Background(), root, 0, testReference()); err == nil {
 		t.Fatal("accepted zero bytes")
 	}
 }
@@ -126,7 +131,7 @@ func TestStageCleanupUsesPinnedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ledger.Close()
-	stage, err := ledger.NewStage(context.Background(), root, 4096)
+	stage, err := ledger.NewStage(context.Background(), root, 4096, testReference())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,14 +184,14 @@ func TestLedgerRejectsAnotherOrReplacedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ledger.Close()
-	r, err := ledger.Reserve(context.Background(), root, 4096)
+	r, err := ledger.Reserve(context.Background(), root, 4096, testReference())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := ledger.Release(context.Background(), r.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ledger.Reserve(context.Background(), other, 4096); err == nil {
+	if _, err := ledger.Reserve(context.Background(), other, 4096, testReference()); err == nil {
 		t.Fatal("accepted a second staging root")
 	}
 	if err := os.Rename(root, root+"-old"); err != nil {
@@ -195,7 +200,7 @@ func TestLedgerRejectsAnotherOrReplacedRoot(t *testing.T) {
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ledger.Reserve(context.Background(), root, 4096); err == nil {
+	if _, err := ledger.Reserve(context.Background(), root, 4096, testReference()); err == nil {
 		t.Fatal("accepted a replaced staging root")
 	}
 }
@@ -211,7 +216,7 @@ func TestCleanupRejectsReplacedStage(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ledger.Close()
-	stage, err := ledger.NewStage(context.Background(), root, 4096)
+	stage, err := ledger.NewStage(context.Background(), root, 4096, testReference())
 	if err != nil {
 		t.Fatal(err)
 	}

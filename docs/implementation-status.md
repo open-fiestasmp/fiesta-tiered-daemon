@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-15 11:29 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-15 11:39 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -30,7 +30,7 @@ Updated 2026-12-15 11:29 IST. This repository is an isolated prototype. It is no
 - A daemon process, service unit, safe Paper helper plugin, player-movement IPC, live Chunky lock path/configuration, live proximity collection, verified Paper process/mount wiring, or production catalog wiring for the SFTP store.
 - A production guard, scheduler, and live-root wiring. The local source remover assumes caller-held player/FUSE/Chunky barriers and is only tested against temporary fixtures.
 - Live staging-root configuration and scheduling, integration that makes every writer reserve from the same index, and an operating-system quota on the USA host. Until these pieces are in place, the shared hard cap is not enforced.
-- A production configuration for the local-space ledger, reconciliation of abandoned reservations after crashes, and coordination with other local filesystem writers.
+- A production configuration for the local-space ledger, startup recovery orchestration, Tier 3 source leasing, and coordination with other local filesystem and source writers.
 - Integration with the existing Git world-archive staging process, the Tier 3 Drive uploader, remote quota reconciliation, and the enable script.
 - Stock Paper compatibility, remote SFTP outage/restart/corruption/full-disk tests, or real-client cold-load and latency checks.
 
@@ -65,3 +65,5 @@ On 2026-12-15 at 11:17 IST, the transfer quota adapter passed race-enabled tests
 The guard-stack regression also composes the Chunky lock, descriptor scan and quota adapter with a test Paper permit. It verifies that an open region is denied and that the barriers are released. The Paper permit and quota command output are fixtures.
 
 On 2026-12-15 at 11:29 IST, the full race-enabled Go suite, `go vet ./...`, and `git diff --check` passed after integrating the local-space ledger with all three recall paths. Tests cover concurrent reservations across SQLite connections, restart persistence, replaced staging roots, pinned-root cleanup, and local archive round trips. The ledger does not prevent uncoordinated writers from consuming disk space. It is not installed in production.
+
+On 2026-12-15 at 11:39 IST, the recall recovery prototype added a shared/exclusive process lock and records source references and stage inodes. Recovery requires exclusive access and a held, verified source before removing an identified stage or clearing a missing-stage reservation. Local and SFTP store adapters hold their respective object locks. Tests cover cross-process exclusion, unavailable sources, replaced stages and interrupted cleanup. The SFTP tests use a local adapter. Other source writers still need a shared barrier, and Tier 3 source leasing is not implemented.

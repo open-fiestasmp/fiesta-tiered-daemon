@@ -92,8 +92,15 @@ It reserves the bundle size plus metadata headroom before creating staging
 files. A successful `Prepared.Cleanup` removes and syncs the stage before
 releasing its reservation.
 
-After a crash, inspect the ledger's `List` results and the corresponding
-`.fiesta-recall-<id>` directories before releasing reservations. Stop the
-writers and verify that a stage is no longer in use first. The ledger never
-expires reservations automatically. Uncoordinated disk writers can still
-consume free space, so this is not a filesystem quota.
+After a crash, stop all writers and open the ledger with
+`localspace.OpenRecovery`. Its exclusive lock excludes cooperating writers.
+Inspect `List` and use `Recover` with a verifier that holds the complete
+authoritative source until cleanup ends. The local and SFTP stores provide
+`HoldVerified` adapters. A missing or changed source, a replaced stage, or
+an unrecorded existing stage blocks automatic cleanup. Tier 3 source leasing
+and production recovery orchestration remain unimplemented.
+
+The ledger never expires reservations automatically. The store adapters'
+locks cover their own process or store instance, so all other source writers
+must share an independent barrier. Uncoordinated disk writers can still
+consume free space, so the ledger is not a filesystem quota.

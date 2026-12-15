@@ -12,7 +12,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -21,24 +23,56 @@ import (
 
 var ErrInsufficient = errors.New("local disk reserve blocks recall")
 
+type Reference struct {
+	Source           string
+	Dimension        string
+	RegionX, RegionZ int64
+	BundleSHA256     string
+}
+
+var hashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func (r Reference) valid() bool {
+	return (r.Source == "local" || r.Source == "tier2" || r.Source == "tier3") &&
+		(r.Dimension == "overworld" || r.Dimension == "nether" || r.Dimension == "end") &&
+		hashPattern.MatchString(r.BundleSHA256)
+}
+
 type Reservation struct {
-	ID        string
-	Root      string
-	Device    string
-	Inode     string
-	Bytes     int64
-	CreatedAt time.Time
+	ID         string
+	Root       string
+	Device     string
+	Inode      string
+	StageInode string
+	Reference  Reference
+	Bytes      int64
+	CreatedAt  time.Time
 }
 
 type Ledger struct {
-	db      *sql.DB
-	reserve uint64
-	free    func(int) (uint64, error)
+	db        *sql.DB
+	reserve   uint64
+	free      func(int) (uint64, error)
+	lock      *os.File
+	recovery  bool
+	mu        sync.Mutex
+	recoverMu sync.Mutex
+	stages    int
+	closed    bool
 }
 
 // Open requires a private database shared by all cooperating recall writers.
 // Reservations survive process crashes and are never expired automatically.
 func Open(path string, minFree uint64) (*Ledger, error) {
+	return open(path, minFree, false)
+}
+
+// OpenRecovery excludes all cooperating writers until the ledger is closed.
+func OpenRecovery(path string, minFree uint64) (*Ledger, error) {
+	return open(path, minFree, true)
+}
+
+func open(path string, minFree uint64, recovery bool) (*Ledger, error) {
 	if !filepath.IsAbs(path) || filepath.Clean(path) != path || minFree == 0 {
 		return nil, errors.New("clean absolute ledger path and positive reserve are required")
 	}
@@ -47,6 +81,30 @@ func Open(path string, minFree uint64) (*Ledger, error) {
 	if err != nil || resolved != parent {
 		return nil, errors.New("ledger parent must exist without symlinks")
 	}
+	lockFD, err := unix.Open(path+".lock", unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, err
+	}
+	lock := os.NewFile(uintptr(lockFD), path+".lock")
+	lockMode := unix.LOCK_SH
+	if recovery {
+		lockMode = unix.LOCK_EX
+	}
+	var lockStat unix.Stat_t
+	if err := unix.Fstat(lockFD, &lockStat); err != nil || lockStat.Mode&unix.S_IFMT != unix.S_IFREG || lockStat.Mode&0077 != 0 {
+		_ = lock.Close()
+		return nil, errors.New("ledger lock must be a private regular file")
+	}
+	if err := unix.Flock(lockFD, lockMode|unix.LOCK_NB); err != nil {
+		_ = lock.Close()
+		return nil, fmt.Errorf("ledger is in use: %w", err)
+	}
+	keepLock := false
+	defer func() {
+		if !keepLock {
+			_ = lock.Close()
+		}
+	}()
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
 	if err == nil {
 		if err := file.Close(); err != nil {
@@ -68,7 +126,7 @@ func Open(path string, minFree uint64) (*Ledger, error) {
 	for _, query := range []string{
 		"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL", "PRAGMA synchronous=FULL",
 		"CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK(id=1), min_free TEXT NOT NULL, root TEXT, device TEXT, inode TEXT)",
-		"CREATE TABLE IF NOT EXISTS reservations (id TEXT PRIMARY KEY, root TEXT NOT NULL, device TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>0), created INTEGER NOT NULL)",
+		"CREATE TABLE IF NOT EXISTS reservations (id TEXT PRIMARY KEY, root TEXT NOT NULL, device TEXT NOT NULL, bytes INTEGER NOT NULL CHECK(bytes>0), created INTEGER NOT NULL, stage_inode TEXT NOT NULL DEFAULT '', source TEXT NOT NULL, dimension TEXT NOT NULL, region_x INTEGER NOT NULL, region_z INTEGER NOT NULL, bundle_hash TEXT NOT NULL)",
 	} {
 		if _, err := db.Exec(query); err != nil {
 			return fail(err)
@@ -84,10 +142,38 @@ func Open(path string, minFree uint64) (*Ledger, error) {
 	if stored != strconv.FormatUint(minFree, 10) {
 		return fail(errors.New("ledger reserve differs from configured reserve"))
 	}
-	return &Ledger{db: db, reserve: minFree, free: availableBytes}, nil
+	keepLock = true
+	return &Ledger{db: db, reserve: minFree, free: availableBytes, lock: lock, recovery: recovery}, nil
 }
 
-func (l *Ledger) Close() error { return l.db.Close() }
+func (l *Ledger) Close() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil
+	}
+	if l.stages != 0 {
+		return errors.New("cannot close ledger while recall stages are active")
+	}
+	l.closed = true
+	return errors.Join(l.db.Close(), l.lock.Close())
+}
+
+func (l *Ledger) beginStage() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed || l.recovery {
+		return errors.New("writer ledger is not open")
+	}
+	l.stages++
+	return nil
+}
+
+func (l *Ledger) endStage() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.stages--
+}
 
 func (l *Ledger) MinFree() uint64 { return l.reserve }
 
@@ -105,7 +191,10 @@ func availableBytes(fd int) (uint64, error) {
 // Reserve accounts for the full outstanding allocation even after files have
 // been written. One ledger is bound to one staging root, including its inode,
 // so separate subvolumes cannot accidentally maintain independent budgets.
-func (l *Ledger) Reserve(ctx context.Context, root string, bytes int64) (Reservation, error) {
+func (l *Ledger) Reserve(ctx context.Context, root string, bytes int64, ref Reference) (Reservation, error) {
+	if l.recovery || !ref.valid() {
+		return Reservation{}, errors.New("a valid recall reference and writer ledger are required")
+	}
 	if bytes <= 0 || !filepath.IsAbs(root) || filepath.Clean(root) != root {
 		return Reservation{}, errors.New("clean absolute staging root and positive bytes are required")
 	}
@@ -168,9 +257,9 @@ func (l *Ledger) Reserve(ctx context.Context, root string, bytes int64) (Reserva
 	if _, err := rand.Read(random[:]); err != nil {
 		return Reservation{}, err
 	}
-	r := Reservation{ID: hex.EncodeToString(random[:]), Root: root, Device: device, Inode: inode, Bytes: bytes, CreatedAt: time.Now().UTC()}
-	if _, err := tx.ExecContext(ctx, "INSERT INTO reservations(id,root,device,bytes,created) VALUES(?,?,?,?,?)",
-		r.ID, r.Root, r.Device, r.Bytes, r.CreatedAt.UnixNano()); err != nil {
+	r := Reservation{ID: hex.EncodeToString(random[:]), Root: root, Device: device, Inode: inode, Reference: ref, Bytes: bytes, CreatedAt: time.Now().UTC()}
+	if _, err := tx.ExecContext(ctx, "INSERT INTO reservations(id,root,device,bytes,created,source,dimension,region_x,region_z,bundle_hash) VALUES(?,?,?,?,?,?,?,?,?,?)",
+		r.ID, r.Root, r.Device, r.Bytes, r.CreatedAt.UnixNano(), ref.Source, ref.Dimension, ref.RegionX, ref.RegionZ, ref.BundleSHA256); err != nil {
 		return Reservation{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -200,7 +289,7 @@ func (l *Ledger) Release(ctx context.Context, id string) error {
 }
 
 func (l *Ledger) List(ctx context.Context) ([]Reservation, error) {
-	rows, err := l.db.QueryContext(ctx, "SELECT r.id,r.root,r.device,s.inode,r.bytes,r.created FROM reservations r CROSS JOIN settings s WHERE s.id=1 ORDER BY r.created,r.id")
+	rows, err := l.db.QueryContext(ctx, "SELECT r.id,r.root,r.device,s.inode,r.bytes,r.created,r.stage_inode,r.source,r.dimension,r.region_x,r.region_z,r.bundle_hash FROM reservations r CROSS JOIN settings s WHERE s.id=1 ORDER BY r.created,r.id")
 	if err != nil {
 		return nil, err
 	}
@@ -209,7 +298,7 @@ func (l *Ledger) List(ctx context.Context) ([]Reservation, error) {
 	for rows.Next() {
 		var r Reservation
 		var created int64
-		if err := rows.Scan(&r.ID, &r.Root, &r.Device, &r.Inode, &r.Bytes, &created); err != nil {
+		if err := rows.Scan(&r.ID, &r.Root, &r.Device, &r.Inode, &r.Bytes, &created, &r.StageInode, &r.Reference.Source, &r.Reference.Dimension, &r.Reference.RegionX, &r.Reference.RegionZ, &r.Reference.BundleSHA256); err != nil {
 			return nil, err
 		}
 		r.CreatedAt = time.Unix(0, created).UTC()

@@ -283,7 +283,10 @@ func readTar(ctx context.Context, input io.Reader, stagingRoot string, key index
 	if err != nil {
 		return err
 	}
-	stage, err := ledger.NewStage(ctx, stagingRoot, size)
+	stage, err := ledger.NewStage(ctx, stagingRoot, size, localspace.Reference{
+		Source: "tier3", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ,
+		BundleSHA256: manifest.BundleSHA256,
+	})
 	if err != nil {
 		return err
 	}
