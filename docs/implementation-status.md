@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-15 11:39 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-15 14:24 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -17,7 +17,7 @@ Updated 2026-12-15 11:39 IST. This repository is an isolated prototype. It is no
 - A FUSE prototype that favors durable remote markers over partial local restores, serializes operations by region, and requires a startup-recovery preflight before mounting. Remote-only unlinks restore the complete region before deleting the requested local member, then sync the parent directory; failed restores preserve the remote marker.
 - An isolated Tier 1-to-Tier 2 transfer coordinator with retry paths for interrupted copies and removals. It revalidates the bundle under the guard, checks the access timestamp atomically when publishing the ready marker, verifies the complete Tier 2 bundle, and leaves the source authoritative until that marker is durable. Synthetic tests cover denied gates, staged-copy source changes, access races, and recovery after a partial unlink.
 - A Chunky lock adapter that uses the same whole-file POSIX record lock as FiestaChunky's Java `FileChannel` task lock. `ChunkyGuard` holds this lock together with the player/FUSE guard through source removal. The Go lock was tested across processes and against a Java `FileChannel` probe.
-- A quota guard adapter collects a fresh local Btrfs quota proof while the base permit is held. It requires a subvolume covering all Fiesta-managed files on that host. A remote collector and authenticated proof transport remain unimplemented.
+- A quota guard adapter collects a fresh local Btrfs quota proof while the base permit is held. It requires a subvolume covering all Fiesta-managed files on that host. The remote collector checks the same proof over host-key-pinned SSH and binds it to the account and Tier 2 root. The transfer guard collects it before acquiring the Paper and Chunky barriers and rejects expired proofs.
 - A Linux descriptor scanner reads both open descriptors and file mappings through a pidfd-protected process check. A guard adapter translates verified Paper-visible mount paths to backing paths while the base Paper permit is held. It fails on scan errors and requires the base guard to verify the process and mount topology. No live Paper guard or mount configuration is supplied.
 - A side-effect-free eviction gate evaluator. It trusts caller-supplied snapshots; the caller must hold player movement, FUSE/Paper file-access, and Chunky-writer barriers while final validation and removal run. It now requires a fresh parsed OS-quota proof equal to the 80 GB hard cap with capacity for the candidate; the quota collector is not connected to a live daemon, so missing evidence blocks eviction.
 - An index query that enumerates unfinished moves and a startup reconciler that can finish interrupted Tier 1-to-Tier 2 operations before the FUSE mount preflight. The mount-catalog wrapper fails closed on reconciliation errors, and the reconciler deliberately blocks unresolved Tier 3 and recall states because those recovery paths are not implemented.
@@ -25,7 +25,7 @@ Updated 2026-12-15 11:39 IST. This repository is an isolated prototype. It is no
 
 ## Not implemented
 
-- A production catalog that connects the SQLite index, FUSE, SFTP store, and transfer coordinator. No remote handshake, live host quota, shared staging accounting, or remote crash durability has been tested.
+- A production catalog that connects the SQLite index, FUSE, SFTP store, and transfer coordinator. Pinned SSH and a disposable remote Btrfs quota were tested over loopback. Live host quota enforcement, shared staging accounting, and remote crash durability remain unverified.
 - Production catalog wiring for startup reconciliation and crash recovery across all transfer and restore phases. The helper currently handles Tier 1-to-Tier 2 moves only; Tier 3 and recall states keep mount blocked.
 - A daemon process, service unit, safe Paper helper plugin, player-movement IPC, live Chunky lock path/configuration, live proximity collection, verified Paper process/mount wiring, or production catalog wiring for the SFTP store.
 - A production guard, scheduler, and live-root wiring. The local source remover assumes caller-held player/FUSE/Chunky barriers and is only tested against temporary fixtures.
@@ -67,3 +67,5 @@ The guard-stack regression also composes the Chunky lock, descriptor scan and qu
 On 2026-12-15 at 11:29 IST, the full race-enabled Go suite, `go vet ./...`, and `git diff --check` passed after integrating the local-space ledger with all three recall paths. Tests cover concurrent reservations across SQLite connections, restart persistence, replaced staging roots, pinned-root cleanup, and local archive round trips. The ledger does not prevent uncoordinated writers from consuming disk space. It is not installed in production.
 
 On 2026-12-15 at 11:39 IST, the recall recovery prototype added a shared/exclusive process lock and records source references and stage inodes. Recovery requires exclusive access and a held, verified source before removing an identified stage or clearing a missing-stage reservation. Local and SFTP store adapters hold their respective object locks. Tests cover cross-process exclusion, unavailable sources, replaced stages and interrupted cleanup. The SFTP tests use a local adapter. Other source writers still need a shared barrier, and Tier 3 source leasing is not implemented.
+
+On 2026-12-15 at 14:24 IST, the remote quota collector passed the disposable Btrfs integration test over a pinned loopback SSH connection. The filesystem rejected writes beyond the test quota. The full race-enabled Go suite and vet passed. A read-only check of the shared USA host refused the unprovisioned quota scope. No production transfer or eviction was enabled.
