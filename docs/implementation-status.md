@@ -60,3 +60,5 @@ On 2026-12-15 at 05:54 IST, the full race-enabled Go suite, `go vet ./...`, and 
 On 2026-12-15 at 11:11 IST, the full race-enabled Go suite, `go vet ./...`, and `git diff --check` passed after adding the Linux descriptor scanner and guard adapter. Tests used real local processes and file mappings, including deleted files, and checked path translation and failed process scans. These tests do not establish Paper movement barriers or live FUSE topology. No production eviction was enabled.
 
 On 2026-12-15 at 11:17 IST, the transfer quota adapter passed race-enabled tests and `go vet ./...`. Fixtures cover a valid proof, disabled quotas and cancellation. It is not connected to Luna or production eviction.
+
+The guard-stack regression also composes the Chunky lock, descriptor scan and quota adapter with a test Paper permit. It verifies that an open region is denied and that the barriers are released. The Paper permit and quota command output are fixtures.
