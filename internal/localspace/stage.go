@@ -33,6 +33,7 @@ type Stage struct {
 	record Reservation
 	root   *os.Root
 	dir    *os.File
+	stage  *os.File
 	mu     sync.Mutex
 	done   bool
 }
@@ -72,6 +73,22 @@ func (l *Ledger) NewStage(ctx context.Context, path string, bytes int64) (*Stage
 		_ = root.Close()
 		return nil, release(err)
 	}
+	stage.stage, err = root.Open(stage.name())
+	if err == nil {
+		opened, statErr := stage.stage.Stat()
+		current, linkErr := root.Lstat(stage.name())
+		if statErr != nil || linkErr != nil || !current.IsDir() || !os.SameFile(opened, current) {
+			_ = stage.stage.Close()
+			err = errors.New("recall stage changed while opening")
+		}
+	}
+	if err != nil {
+		// The directory may have been replaced. Keep the reservation for
+		// manual recovery rather than deleting an unverified path.
+		_ = dir.Close()
+		_ = root.Close()
+		return nil, fmt.Errorf("open recall stage, reservation %s retained: %w", record.ID, err)
+	}
 	if err := stage.syncRoot(); err != nil {
 		return nil, errors.Join(err, stage.Cleanup())
 	}
@@ -83,7 +100,7 @@ func (s *Stage) name() string { return ".fiesta-recall-" + s.record.ID }
 // Path is valid in this process until Cleanup. It remains bound to the
 // reserved directory even if its original pathname is renamed.
 func (s *Stage) Path() string {
-	return filepath.Join("/proc/self/fd", strconv.FormatUint(uint64(s.dir.Fd()), 10), s.name())
+	return filepath.Join("/proc/self/fd", strconv.FormatUint(uint64(s.stage.Fd()), 10)) + "/."
 }
 
 // Cleanup removes the stage through the pinned directory handle, then syncs
@@ -93,6 +110,17 @@ func (s *Stage) Cleanup() error {
 	defer s.mu.Unlock()
 	if s.done {
 		return nil
+	}
+	current, err := s.root.Lstat(s.name())
+	if err != nil {
+		return fmt.Errorf("inspect recall stage before cleanup: %w", err)
+	}
+	original, err := s.stage.Stat()
+	if err != nil {
+		return err
+	}
+	if !current.IsDir() || !os.SameFile(current, original) {
+		return errors.New("recall stage changed before cleanup")
 	}
 	if err := s.root.RemoveAll(s.name()); err != nil {
 		return err
@@ -104,7 +132,7 @@ func (s *Stage) Cleanup() error {
 		return fmt.Errorf("release recall reservation: %w", err)
 	}
 	s.done = true
-	return errors.Join(s.dir.Close(), s.root.Close())
+	return errors.Join(s.stage.Close(), s.dir.Close(), s.root.Close())
 }
 
 func (s *Stage) syncRoot() error {

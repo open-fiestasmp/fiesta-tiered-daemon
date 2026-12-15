@@ -130,7 +130,7 @@ func TestStageCleanupUsesPinnedRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	name := filepath.Base(stage.Path())
+	name := stage.name()
 	moved := filepath.Join(parent, "moved")
 	if err := os.Rename(root, moved); err != nil {
 		t.Fatal(err)
@@ -197,5 +197,48 @@ func TestLedgerRejectsAnotherOrReplacedRoot(t *testing.T) {
 	}
 	if _, err := ledger.Reserve(context.Background(), root, 4096); err == nil {
 		t.Fatal("accepted a replaced staging root")
+	}
+}
+
+func TestCleanupRejectsReplacedStage(t *testing.T) {
+	parent := t.TempDir()
+	root := filepath.Join(parent, "staging")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	ledger, err := Open(filepath.Join(parent, "ledger.db"), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger.Close()
+	stage, err := ledger.NewStage(context.Background(), root, 4096)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, stage.name())
+	if err := os.Rename(path, path+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Cleanup(); err == nil {
+		t.Fatal("removed a replacement stage")
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("replacement stage was removed: %v", err)
+	}
+	records, err := ledger.List(context.Background())
+	if err != nil || len(records) != 1 {
+		t.Fatalf("reservation lost: %#v, %v", records, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+"-moved", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := stage.Cleanup(); err != nil {
+		t.Fatal(err)
 	}
 }
