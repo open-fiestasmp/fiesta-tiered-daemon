@@ -21,12 +21,13 @@ import (
 )
 
 type Config struct {
-	Address        string
-	Username       string
-	IdentityFile   string
-	HostKeySHA256  string
-	Root           string
-	ConnectTimeout time.Duration
+	Address          string
+	Username         string
+	IdentityFile     string
+	HostKeySHA256    string
+	HostKeyAlgorithm string
+	Root             string
+	ConnectTimeout   time.Duration
 }
 
 // Authority identifies the authenticated account on the pinned host.
@@ -75,6 +76,9 @@ func (c Config) Validate() error {
 	}
 	if !validFingerprint(c.HostKeySHA256) {
 		return errors.New("a pinned SHA-256 host-key fingerprint is required")
+	}
+	if _, err := hostKeyAlgorithms(c.HostKeyAlgorithm); err != nil {
+		return err
 	}
 	if !path.IsAbs(c.Root) || path.Clean(c.Root) != c.Root || c.Root == "/" || strings.Contains(c.Root, "//") {
 		return errors.New("SFTP root must be a clean absolute path below the filesystem root")
@@ -152,9 +156,15 @@ func DialSSH(ctx context.Context, config Config) (*ssh.Client, error) {
 	} else {
 		_ = conn.SetDeadline(time.Now().Add(config.ConnectTimeout))
 	}
+	algorithms, err := hostKeyAlgorithms(config.HostKeyAlgorithm)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	sshConfig := &ssh.ClientConfig{
-		User: config.Username,
-		Auth: []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		User:              config.Username,
+		Auth:              []ssh.AuthMethod{ssh.PublicKeys(signer)},
+		HostKeyAlgorithms: algorithms,
 		HostKeyCallback: func(_ string, _ net.Addr, key ssh.PublicKey) error {
 			return VerifyHostKey(config.HostKeySHA256, key)
 		},
@@ -172,6 +182,22 @@ func DialSSH(ctx context.Context, config Config) (*ssh.Client, error) {
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return sshClient, nil
+}
+
+// A fingerprint identifies a key, not its algorithm. Prefer Ed25519 when the
+// operator has not specified the type of the pinned key.
+func hostKeyAlgorithms(keyType string) ([]string, error) {
+	switch keyType {
+	case "":
+		return []string{ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384,
+			ssh.KeyAlgoECDSA521, ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}, nil
+	case ssh.KeyAlgoED25519, ssh.KeyAlgoECDSA256, ssh.KeyAlgoECDSA384, ssh.KeyAlgoECDSA521:
+		return []string{keyType}, nil
+	case ssh.KeyAlgoRSA:
+		return []string{ssh.KeyAlgoRSASHA512, ssh.KeyAlgoRSASHA256}, nil
+	default:
+		return nil, errors.New("unsupported SSH host-key type")
+	}
 }
 
 func VerifyHostKey(expected string, key ssh.PublicKey) error {

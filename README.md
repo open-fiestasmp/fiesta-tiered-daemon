@@ -157,6 +157,10 @@ files on exit. This test does not exercise the live USA host or its quota.
 Build `./cmd/fiesta-tier-quota-check` and run it with `-config` pointing to
 an owned private JSON file. The fields are `address`, `username`,
 `identity_file`, `host_key_sha256`, `account_root`, and `tier_root`.
+The optional `host_key_algorithm` selects the pinned key type when the server
+offers multiple keys. Use the key type from the trusted host-key record, such as
+`ssh-ed25519` or `ecdsa-sha2-nistp256`. Without it, the client prefers Ed25519.
+The fingerprint must still match the negotiated key exactly.
 Keep this file and the SSH identity outside the repository. Obtain the host
 fingerprint and approved account subvolume from the host owner. The command
 runs read-only checks over pinned SSH and exits nonzero if it cannot verify

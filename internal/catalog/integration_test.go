@@ -343,6 +343,91 @@ func TestMountedCatalogRestoresWholeBundle(t *testing.T) {
 	}
 }
 
+func TestMountedUnlinkRestoresSidecarsBeforeRemovingRemoteTerrain(t *testing.T) {
+	if os.Getenv("FIESTA_TEST_FUSE") != "1" {
+		t.Skip("requires a disposable FUSE mount")
+	}
+	f := newFixture(t)
+	ctx := context.Background()
+	root, err := regionfs.NewRoot(filepath.Join(f.root, "region"), f.catalog(t, "region"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := t.TempDir()
+	server, err := regionfs.Mount(mount, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := server.Unmount(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := os.Remove(filepath.Join(mount, "r.-1.-1.mca")); err != nil {
+		t.Fatalf("unlink remote terrain: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "region", "r.-1.-1.mca")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("terrain remains after unlink: %v", err)
+	}
+	for name, want := range f.files {
+		if name == "region/r.-1.-1.mca" {
+			continue
+		}
+		got, err := os.ReadFile(filepath.Join(f.root, name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("restored sidecar %s differs: %v", name, err)
+		}
+	}
+	region, err := f.db.Get(f.key)
+	if err != nil || region.State != index.Active || region.RemoteReady || region.PendingReady {
+		t.Fatalf("region state after unlink = %+v, %v", region, err)
+	}
+	if _, err := f.store.Verify(ctx, f.key, region.SHA256); err != nil {
+		t.Fatalf("retained remote copy failed verification: %v", err)
+	}
+}
+
+type unavailableFetcher struct{}
+
+func (unavailableFetcher) Fetch(context.Context, index.Key, string, string, *localspace.Ledger) (objectstore.Prepared, error) {
+	return objectstore.Prepared{}, errors.New("remote unavailable")
+}
+
+func TestMountedUnlinkPreservesRemoteOnOutage(t *testing.T) {
+	if os.Getenv("FIESTA_TEST_FUSE") != "1" {
+		t.Skip("requires a disposable FUSE mount")
+	}
+	f := newFixture(t)
+	f.restorer.Source = unavailableFetcher{}
+	root, err := regionfs.NewRoot(filepath.Join(f.root, "region"), f.catalog(t, "region"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := t.TempDir()
+	server, err := regionfs.Mount(mount, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := server.Unmount(); err != nil {
+			t.Error(err)
+		}
+	}()
+	if err := os.Remove(filepath.Join(mount, "r.-1.-1.mca")); err == nil {
+		t.Fatal("unlink succeeded while the remote source was unavailable")
+	}
+	region, err := f.db.Get(f.key)
+	if err != nil || !region.RemoteReady || region.PendingReady {
+		t.Fatalf("remote marker changed after failed unlink: %+v, %v", region, err)
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "region", "r.-1.-1.mca")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed unlink created a partial local terrain file: %v", err)
+	}
+	if _, err := f.store.Verify(context.Background(), f.key, region.SHA256); err != nil {
+		t.Fatalf("retained remote copy failed verification: %v", err)
+	}
+}
+
 func TestAccessTimeAndWritePreflight(t *testing.T) {
 	f := newFixture(t)
 	ctx := context.Background()

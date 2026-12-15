@@ -1,5 +1,14 @@
 # Implementation status
 
+At 17:57 IST on 2026-12-15, a read-only remote quota check authenticated with
+the explicitly pinned Ed25519 host key, then rejected the account scope during
+subvolume inspection. The shared filesystem separately reported quotas disabled.
+The client now supports selecting the pinned host-key algorithm, with a
+multi-key SSH regression test. Mounted FUSE tests also verified that removing
+remote-only terrain restores sidecars first, and that an outage preserves the
+remote marker and copy. The full race suite with FUSE enabled and `go vet` passed.
+No live world data was transferred or deleted.
+
 Updated 2026-12-15 14:24 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype

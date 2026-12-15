@@ -20,12 +20,13 @@ import (
 )
 
 type config struct {
-	Address       string `json:"address"`
-	Username      string `json:"username"`
-	IdentityFile  string `json:"identity_file"`
-	HostKeySHA256 string `json:"host_key_sha256"`
-	AccountRoot   string `json:"account_root"`
-	TierRoot      string `json:"tier_root"`
+	Address          string `json:"address"`
+	Username         string `json:"username"`
+	IdentityFile     string `json:"identity_file"`
+	HostKeySHA256    string `json:"host_key_sha256"`
+	HostKeyAlgorithm string `json:"host_key_algorithm"`
+	AccountRoot      string `json:"account_root"`
+	TierRoot         string `json:"tier_root"`
 }
 
 func readConfig(filename string) (config, error) {
@@ -67,6 +68,7 @@ func check(ctx context.Context, filename string, output io.Writer) error {
 	transport := sftptransport.Config{
 		Address: cfg.Address, Username: cfg.Username, IdentityFile: cfg.IdentityFile,
 		HostKeySHA256: cfg.HostKeySHA256, Root: cfg.TierRoot, ConnectTimeout: 5 * time.Second,
+		HostKeyAlgorithm: cfg.HostKeyAlgorithm,
 	}
 	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, transport, cfg.AccountRoot, index.Tier2HardLimit)
 	if err != nil {
