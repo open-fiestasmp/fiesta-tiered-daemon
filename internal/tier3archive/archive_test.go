@@ -14,6 +14,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 )
 
@@ -32,7 +33,7 @@ func TestPackUnpackPreservesWholeRegionBundle(t *testing.T) {
 	if packed.CompressedSize <= 0 || !validHash(packed.CompressedHash) {
 		t.Fatalf("invalid archive metadata: %+v", packed)
 	}
-	prepared, err := Unpack(context.Background(), packed.Path, t.TempDir(), zstd, key, packed.CompressedHash, packed.Manifest.BundleSHA256, 1)
+	prepared, err := Unpack(context.Background(), packed.Path, t.TempDir(), zstd, key, packed.CompressedHash, packed.Manifest.BundleSHA256, testLedger(t, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,10 +68,10 @@ func TestUnpackRejectsWrongArchiveHashAndInsufficientReserve(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Remove(packed.Path) })
-	if _, err := Unpack(context.Background(), packed.Path, t.TempDir(), zstd, key, "bad", packed.Manifest.BundleSHA256, 1); err == nil {
+	if _, err := Unpack(context.Background(), packed.Path, t.TempDir(), zstd, key, "bad", packed.Manifest.BundleSHA256, testLedger(t, 1)); err == nil {
 		t.Fatal("accepted an invalid archive hash")
 	}
-	if _, err := Unpack(context.Background(), packed.Path, t.TempDir(), zstd, key, packed.CompressedHash, packed.Manifest.BundleSHA256, 1<<62); err == nil {
+	if _, err := Unpack(context.Background(), packed.Path, t.TempDir(), zstd, key, packed.CompressedHash, packed.Manifest.BundleSHA256, testLedger(t, 1<<62)); err == nil {
 		t.Fatal("accepted a restore that exceeds the disk reserve")
 	}
 }
@@ -108,8 +109,11 @@ func TestReadTarRejectsUnexpectedPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	stage := t.TempDir()
-	prepared := objectstore.Prepared{Path: stage}
-	err = readTar(context.Background(), bytes.NewReader(archive.Bytes()), stage, key, manifest.BundleSHA256, 1<<40, 1, &prepared)
+	var prepared objectstore.Prepared
+	err = readTar(context.Background(), bytes.NewReader(archive.Bytes()), stage, key, manifest.BundleSHA256, testLedger(t, 1), &prepared)
+	if prepared.Path != "" {
+		defer prepared.Cleanup()
+	}
 	if err == nil {
 		t.Fatal("accepted an unexpected archive path")
 	}
@@ -148,4 +152,14 @@ func externalRegion() []byte {
 	binary.BigEndian.PutUint32(data[2*4096:2*4096+4], 1)
 	data[2*4096+4] = 0x82
 	return data
+}
+
+func testLedger(t *testing.T, reserve uint64) *localspace.Ledger {
+	t.Helper()
+	ledger, err := localspace.Open(filepath.Join(t.TempDir(), "ledger.db"), reserve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	return ledger
 }

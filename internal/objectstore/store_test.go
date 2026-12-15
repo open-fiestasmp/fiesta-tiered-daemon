@@ -13,6 +13,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 )
 
 func fixture(t *testing.T) (string, index.Key, map[string][]byte) {
@@ -71,7 +72,7 @@ func TestPutFetchAndVerifyWholeRegionBundle(t *testing.T) {
 	if err != nil || second.BundleSHA256 != manifest.BundleSHA256 {
 		t.Fatalf("idempotent put = %#v, err=%v", second, err)
 	}
-	prepared, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256)
+	prepared, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256, testLedger(t, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,13 +144,14 @@ func TestFetchAndDeleteSerializeForRemoteOnlyObject(t *testing.T) {
 	}
 	defer release()
 	stagingRoot := t.TempDir()
+	ledger := testLedger(t, 1)
 	type fetchResult struct {
 		prepared Prepared
 		err      error
 	}
 	fetched := make(chan fetchResult, 1)
 	go func() {
-		prepared, err := store.Fetch(context.Background(), key, stagingRoot, manifest.BundleSHA256)
+		prepared, err := store.Fetch(context.Background(), key, stagingRoot, manifest.BundleSHA256, ledger)
 		fetched <- fetchResult{prepared: prepared, err: err}
 	}()
 	deleted := make(chan error, 1)
@@ -246,7 +248,17 @@ func TestInvalidDimensionCannotEscapeObjectRoot(t *testing.T) {
 	if _, err := store.Verify(context.Background(), key, ""); err == nil || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("invalid dimension verification error = %v", err)
 	}
-	if _, err := store.Fetch(context.Background(), key, t.TempDir(), ""); err == nil || errors.Is(err, os.ErrNotExist) {
+	if _, err := store.Fetch(context.Background(), key, t.TempDir(), "", testLedger(t, 1)); err == nil || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("invalid dimension fetch error = %v", err)
 	}
+}
+
+func testLedger(t *testing.T, reserve uint64) *localspace.Ledger {
+	t.Helper()
+	ledger, err := localspace.Open(filepath.Join(t.TempDir(), "ledger.db"), reserve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	return ledger
 }

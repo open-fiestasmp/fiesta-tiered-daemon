@@ -1,0 +1,117 @@
+package localspace
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+
+	"golang.org/x/sys/unix"
+)
+
+// StageSize includes room for the manifest, directory entries and allocation
+// rounding in addition to the region members.
+func StageSize(rawBytes int64, files int) (int64, error) {
+	const overhead = int64(1 << 20)
+	const perFile = int64(8192)
+	if rawBytes <= 0 || files <= 0 || int64(files) > (math.MaxInt64-overhead)/perFile {
+		return 0, errors.New("invalid recall size")
+	}
+	extra := overhead + int64(files)*perFile
+	if rawBytes > math.MaxInt64-extra {
+		return 0, errors.New("recall size overflows")
+	}
+	return rawBytes + extra, nil
+}
+
+type Stage struct {
+	ledger *Ledger
+	record Reservation
+	root   *os.Root
+	dir    *os.File
+	mu     sync.Mutex
+	done   bool
+}
+
+// NewStage records the reservation before creating any files. A crash leaves
+// the record and a directory named for its ID for manual recovery.
+func (l *Ledger) NewStage(ctx context.Context, path string, bytes int64) (*Stage, error) {
+	if l == nil {
+		return nil, errors.New("a shared local-space ledger is required")
+	}
+	record, err := l.Reserve(ctx, path, bytes)
+	if err != nil {
+		return nil, err
+	}
+	release := func(cause error) error {
+		return errors.Join(cause, l.Release(context.Background(), record.ID))
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, release(err)
+	}
+	dir, err := root.Open(".")
+	if err != nil {
+		_ = root.Close()
+		return nil, release(err)
+	}
+	var stat unix.Stat_t
+	err = unix.Fstat(int(dir.Fd()), &stat)
+	if err != nil || strconv.FormatUint(uint64(stat.Dev), 10) != record.Device || strconv.FormatUint(stat.Ino, 10) != record.Inode {
+		_ = dir.Close()
+		_ = root.Close()
+		return nil, release(errors.New("staging filesystem changed"))
+	}
+	stage := &Stage{ledger: l, record: record, root: root, dir: dir}
+	if err := root.Mkdir(stage.name(), 0700); err != nil {
+		_ = dir.Close()
+		_ = root.Close()
+		return nil, release(err)
+	}
+	if err := stage.syncRoot(); err != nil {
+		return nil, errors.Join(err, stage.Cleanup())
+	}
+	return stage, nil
+}
+
+func (s *Stage) name() string { return ".fiesta-recall-" + s.record.ID }
+
+// Path is valid in this process until Cleanup. It remains bound to the
+// reserved directory even if its original pathname is renamed.
+func (s *Stage) Path() string {
+	return filepath.Join("/proc/self/fd", strconv.FormatUint(uint64(s.dir.Fd()), 10), s.name())
+}
+
+// Cleanup removes the stage through the pinned directory handle, then syncs
+// the parent before releasing the reservation. Failed cleanup retains it.
+func (s *Stage) Cleanup() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return nil
+	}
+	if err := s.root.RemoveAll(s.name()); err != nil {
+		return err
+	}
+	if err := s.syncRoot(); err != nil {
+		return err
+	}
+	if err := s.ledger.Release(context.Background(), s.record.ID); err != nil {
+		return fmt.Errorf("release recall reservation: %w", err)
+	}
+	s.done = true
+	return errors.Join(s.dir.Close(), s.root.Close())
+}
+
+func (s *Stage) syncRoot() error {
+	dir, err := s.root.Open(".")
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}

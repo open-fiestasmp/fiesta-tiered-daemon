@@ -14,10 +14,9 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 )
@@ -54,7 +53,6 @@ type Store struct {
 	root         string
 	open         openRemote
 	minFreeBytes int64
-	freeBytes    func(string) (uint64, error)
 	putMu        sync.Mutex
 	mu           sync.Mutex
 	locks        map[index.Key]chan struct{}
@@ -76,7 +74,7 @@ func New(config sftptransport.Config) (*Store, error) {
 }
 
 func newStore(root string, open openRemote) *Store {
-	return &Store{root: root, open: open, locks: make(map[index.Key]chan struct{}), freeBytes: availableBytes}
+	return &Store{root: root, open: open, locks: make(map[index.Key]chan struct{})}
 }
 
 func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (objectstore.Manifest, error) {
@@ -225,7 +223,7 @@ func (s *Store) Verify(ctx context.Context, key index.Key, expected string) (obj
 	return manifest, nil
 }
 
-func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected string) (objectstore.Prepared, error) {
+func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected string, ledger *localspace.Ledger) (result objectstore.Prepared, err error) {
 	if err := validKey(key); err != nil {
 		return objectstore.Prepared{}, err
 	}
@@ -250,32 +248,29 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 	if manifest.BundleSHA256 != strings.ToLower(expected) {
 		return objectstore.Prepared{}, errors.New("Tier 2 bundle hash does not match the trusted index")
 	}
-	if err := ensureLocalDir(stagingRoot); err != nil {
-		return objectstore.Prepared{}, err
+	if ledger == nil || ledger.MinFree() < uint64(s.minFreeBytes) || s.minFreeBytes < 0 {
+		return objectstore.Prepared{}, errors.New("local disk reserve ledger is missing or too small")
 	}
-	free, err := s.freeBytes(stagingRoot)
-	if err != nil {
-		return objectstore.Prepared{}, fmt.Errorf("check local recall space: %w", err)
-	}
-	if manifest.RawBytes > int64(^uint64(0)>>1)-s.minFreeBytes || free < uint64(manifest.RawBytes+s.minFreeBytes) {
-		return objectstore.Prepared{}, errors.New("local disk reserve blocks Tier 2 recall")
-	}
-	stage, err := os.MkdirTemp(stagingRoot, ".fiesta-tier2-fetch-")
+	size, err := localspace.StageSize(manifest.RawBytes, len(manifest.Files))
 	if err != nil {
 		return objectstore.Prepared{}, err
 	}
-	prepared := objectstore.Prepared{Path: stage, Manifest: manifest}
+	stage, err := ledger.NewStage(ctx, stagingRoot, size)
+	if err != nil {
+		return objectstore.Prepared{}, err
+	}
+	prepared := objectstore.NewPrepared(stage, manifest)
 	failed := true
 	defer func() {
 		if failed {
-			_ = prepared.Cleanup()
+			err = errors.Join(err, prepared.Cleanup())
 		}
 	}()
 	for _, file := range manifest.Files {
 		if err := ctx.Err(); err != nil {
 			return objectstore.Prepared{}, err
 		}
-		componentDir := pathJoinLocal(stage, file.Component)
+		componentDir := pathJoinLocal(prepared.Path, file.Component)
 		if err := os.Mkdir(componentDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return objectstore.Prepared{}, err
 		}
@@ -291,7 +286,7 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 			return objectstore.Prepared{}, err
 		}
 	}
-	if err := writeLocalManifest(stage, manifest); err != nil {
+	if err := writeLocalManifest(prepared.Path, manifest); err != nil {
 		return objectstore.Prepared{}, err
 	}
 	failed = false
@@ -512,11 +507,3 @@ func randomStageName() (string, error) {
 }
 
 func pathJoinLocal(parts ...string) string { return path.Join(parts...) }
-
-func availableBytes(root string) (uint64, error) {
-	var stat unix.Statfs_t
-	if err := unix.Statfs(root, &stat); err != nil {
-		return 0, err
-	}
-	return stat.Bavail * uint64(stat.Bsize), nil
-}

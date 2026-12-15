@@ -1,6 +1,6 @@
 # Implementation status
 
-Updated 2026-12-15 11:11 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
+Updated 2026-12-15 11:29 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
 ## Present in the prototype
 
@@ -12,6 +12,7 @@ Updated 2026-12-15 11:11 IST. This repository is an isolated prototype. It is no
 - A whole-region scanner for terrain, entities, POI, and external `.mcc` chunk files. It checks stable file metadata, hashes, region headers, sidecar references, and canonical names.
 - A local filesystem object store that stages and verifies complete bundles. Per-region fetch/verify/put/delete operations serialize within the daemon process so object cleanup cannot remove a bundle during recall. It does not connect to another host.
 - A pinned-host-key SSH/SFTP client and Tier 2 store. It requires the OpenSSH `fsync` and POSIX rename extensions, uploads full region bundles to a unique staging directory, verifies every member before publication, and reads the published object back before returning. Fetch checks that estimated post-fetch free space stays above 15 GiB. This is a point-in-time check, not a reservation; concurrent restores or unrelated writes can consume the space. A loopback SSH test checks key pinning and fails closed when the SFTP server lacks `fsync`; bundle-transfer tests use a local filesystem adapter. A separate read-only check on 2026-12-12 confirmed SFTP `statvfs` works on Luna, but no prototype bundle upload or live quota enforcement has been tested.
+- A SQLite local-space ledger reserves recall staging across cooperating processes. The ledger binds to one staging root and retains reservations across crashes for manual review. Local, SFTP and Tier 3 recalls require a ledger and release reservations after removing and syncing staging. The staging root and private ledger must be shared by all recall writers. Other filesystem writers can still consume space.
 - A local Tier 3 archive codec that packs/restores a whole region bundle as a Zstd level-19 archive with an embedded manifest. It rechecks source stability, hashes restored members, rejects unexpected tar paths, and checks local free space before extraction. Round-trip tests include terrain, entities, POI, and `.mcc` sidecars. It does not upload to Drive or provide remote quota accounting.
 - A FUSE prototype that favors durable remote markers over partial local restores, serializes operations by region, and requires a startup-recovery preflight before mounting. Remote-only unlinks restore the complete region before deleting the requested local member, then sync the parent directory; failed restores preserve the remote marker.
 - An isolated Tier 1-to-Tier 2 transfer coordinator with retry paths for interrupted copies and removals. It revalidates the bundle under the guard, checks the access timestamp atomically when publishing the ready marker, verifies the complete Tier 2 bundle, and leaves the source authoritative until that marker is durable. Synthetic tests cover denied gates, staged-copy source changes, access races, and recovery after a partial unlink.
@@ -29,7 +30,7 @@ Updated 2026-12-15 11:11 IST. This repository is an isolated prototype. It is no
 - A daemon process, service unit, safe Paper helper plugin, player-movement IPC, live Chunky lock path/configuration, live proximity collection, verified Paper process/mount wiring, or production catalog wiring for the SFTP store.
 - A production guard, scheduler, and live-root wiring. The local source remover assumes caller-held player/FUSE/Chunky barriers and is only tested against temporary fixtures.
 - Live staging-root configuration and scheduling, integration that makes every writer reserve from the same index, and an operating-system quota on the USA host. Until these pieces are in place, the shared hard cap is not enforced.
-- A durable local-space reservation shared by concurrent region recalls.
+- A production configuration for the local-space ledger, reconciliation of abandoned reservations after crashes, and coordination with other local filesystem writers.
 - Integration with the existing Git world-archive staging process, the Tier 3 Drive uploader, remote quota reconciliation, and the enable script.
 - Stock Paper compatibility, remote SFTP outage/restart/corruption/full-disk tests, or real-client cold-load and latency checks.
 
@@ -62,3 +63,5 @@ On 2026-12-15 at 11:11 IST, the full race-enabled Go suite, `go vet ./...`, and 
 On 2026-12-15 at 11:17 IST, the transfer quota adapter passed race-enabled tests and `go vet ./...`. Fixtures cover a valid proof, disabled quotas and cancellation. It is not connected to Luna or production eviction.
 
 The guard-stack regression also composes the Chunky lock, descriptor scan and quota adapter with a test Paper permit. It verifies that an open region is denied and that the barriers are released. The Paper permit and quota command output are fixtures.
+
+On 2026-12-15 at 11:29 IST, the full race-enabled Go suite, `go vet ./...`, and `git diff --check` passed after integrating the local-space ledger with all three recall paths. Tests cover concurrent reservations across SQLite connections, restart persistence, replaced staging roots, pinned-root cleanup, and local archive round trips. The ledger does not prevent uncoordinated writers from consuming disk space. It is not installed in production.

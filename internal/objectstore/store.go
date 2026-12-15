@@ -18,6 +18,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 )
 
 type File struct {
@@ -42,10 +43,18 @@ type Manifest struct {
 type Prepared struct {
 	Path     string
 	Manifest Manifest
+	stage    *localspace.Stage
+}
+
+func NewPrepared(stage *localspace.Stage, manifest Manifest) Prepared {
+	return Prepared{Path: stage.Path(), Manifest: manifest, stage: stage}
 }
 
 func (p Prepared) Cleanup() error {
-	return os.RemoveAll(p.Path)
+	if p.stage == nil {
+		return errors.New("prepared recall has no staging reservation")
+	}
+	return p.stage.Cleanup()
 }
 
 type Store struct {
@@ -227,7 +236,7 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expectedBundl
 
 // Fetch verifies every stored member and returns a complete temporary bundle.
 // The caller must keep it staged until it can install the whole bundle safely.
-func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedBundleSHA256 string) (Prepared, error) {
+func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedBundleSHA256 string, ledger *localspace.Ledger) (result Prepared, err error) {
 	if err := validateKey(key); err != nil {
 		return Prepared{}, err
 	}
@@ -242,9 +251,6 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedB
 		return Prepared{}, err
 	}
 	defer unlock()
-	if err := ensureDirectory(stagingRoot); err != nil {
-		return Prepared{}, err
-	}
 	object := objectPath(s.root, key)
 	manifest, err := verifyObject(ctx, object, key)
 	if err != nil {
@@ -253,22 +259,26 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedB
 	if manifest.BundleSHA256 != strings.ToLower(expectedBundleSHA256) {
 		return Prepared{}, errors.New("bundle SHA-256 does not match the trusted index")
 	}
-	stage, err := os.MkdirTemp(stagingRoot, ".fiesta-restore-")
+	size, err := localspace.StageSize(manifest.RawBytes, len(manifest.Files))
 	if err != nil {
 		return Prepared{}, err
 	}
-	prepared := Prepared{Path: stage, Manifest: manifest}
+	stage, err := ledger.NewStage(ctx, stagingRoot, size)
+	if err != nil {
+		return Prepared{}, err
+	}
+	prepared := NewPrepared(stage, manifest)
 	complete := false
 	defer func() {
-		if !complete {
-			_ = prepared.Cleanup()
+		if !complete && prepared.Path != "" {
+			err = errors.Join(err, prepared.Cleanup())
 		}
 	}()
 	for _, file := range manifest.Files {
 		if err := ctx.Err(); err != nil {
 			return Prepared{}, err
 		}
-		componentDir := filepath.Join(stage, file.Component)
+		componentDir := filepath.Join(prepared.Path, file.Component)
 		if err := ensureDirectory(componentDir); err != nil {
 			return Prepared{}, err
 		}
@@ -276,10 +286,10 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedB
 			return Prepared{}, fmt.Errorf("fetch %s/%s: %w", file.Component, file.Filename, err)
 		}
 	}
-	if err := writeManifest(stage, manifest); err != nil {
+	if err := writeManifest(prepared.Path, manifest); err != nil {
 		return Prepared{}, err
 	}
-	if err := syncDirectory(stage); err != nil {
+	if err := syncDirectory(prepared.Path); err != nil {
 		return Prepared{}, err
 	}
 	complete = true

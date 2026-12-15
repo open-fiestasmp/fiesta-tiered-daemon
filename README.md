@@ -82,3 +82,18 @@ any existing filesystem quotas.
 go test -c -o /tmp/fiesta-osquota-test ./internal/osquota
 sudo tests/check-btrfs-quota.sh /tmp/fiesta-osquota-test
 ```
+
+### Local recall space
+
+The recall paths require a shared `localspace.Ledger`. Place its SQLite
+database in a private directory and use the same existing staging root for
+every cooperating writer. The ledger binds to the root's device and inode.
+It reserves the bundle size plus metadata headroom before creating staging
+files. A successful `Prepared.Cleanup` removes and syncs the stage before
+releasing its reservation.
+
+After a crash, inspect the ledger's `List` results and the corresponding
+`.fiesta-recall-<id>` directories before releasing reservations. Stop the
+writers and verify that a stage is no longer in use first. The ledger never
+expires reservations automatically. Uncoordinated disk writers can still
+consume free space, so this is not a filesystem quota.

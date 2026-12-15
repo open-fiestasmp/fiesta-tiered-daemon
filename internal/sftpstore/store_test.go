@@ -13,6 +13,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 )
 
@@ -141,7 +142,7 @@ func TestPutVerifyFetchAndRemoveBundle(t *testing.T) {
 	if err != nil || second.BundleSHA256 != manifest.BundleSHA256 {
 		t.Fatalf("idempotent put = %#v, %v", second, err)
 	}
-	prepared, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256)
+	prepared, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256, testLedger(t, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -191,8 +192,9 @@ func TestFetchAndDeleteSerializeForRemoteOnlyObject(t *testing.T) {
 	}
 	fetched := make(chan fetchResult, 1)
 	stagingRoot := t.TempDir()
+	ledger := testLedger(t, 1)
 	go func() {
-		prepared, err := store.Fetch(context.Background(), key, stagingRoot, manifest.BundleSHA256)
+		prepared, err := store.Fetch(context.Background(), key, stagingRoot, manifest.BundleSHA256, ledger)
 		fetched <- fetchResult{prepared: prepared, err: err}
 	}()
 	deleted := make(chan error, 1)
@@ -439,8 +441,7 @@ func TestFetchPreservesMinimumLocalReserve(t *testing.T) {
 		t.Fatal(err)
 	}
 	store.minFreeBytes = 100
-	store.freeBytes = func(string) (uint64, error) { return uint64(manifest.RawBytes + 99), nil }
-	if _, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256); err == nil || !strings.Contains(err.Error(), "reserve") {
+	if _, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256, testLedger(t, 99)); err == nil || !strings.Contains(err.Error(), "reserve") {
 		t.Fatalf("Fetch error = %v", err)
 	}
 }
@@ -480,4 +481,14 @@ func TestEnsureRemoteDirsRejectsSymlink(t *testing.T) {
 	if err := ensureRemoteDirs(remote, "/linked/child"); err == nil {
 		t.Fatal("accepted symlink in remote root path")
 	}
+}
+
+func testLedger(t *testing.T, reserve uint64) *localspace.Ledger {
+	t.Helper()
+	ledger, err := localspace.Open(filepath.Join(t.TempDir(), "ledger.db"), reserve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	return ledger
 }

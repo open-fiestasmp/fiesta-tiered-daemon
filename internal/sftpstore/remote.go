@@ -460,30 +460,3 @@ func writeLocalManifest(root string, manifest objectstore.Manifest) error {
 	}
 	return file.Close()
 }
-
-func ensureLocalDir(root string) error {
-	if !path.IsAbs(root) || path.Clean(root) != root || root == "/" {
-		return errors.New("local staging directory must be a clean absolute path below root")
-	}
-	current := ""
-	for _, component := range strings.Split(strings.TrimPrefix(root, "/"), "/") {
-		current = path.Join(current, component)
-		if !strings.HasPrefix(current, "/") {
-			current = "/" + current
-		}
-		info, err := os.Lstat(current)
-		if errors.Is(err, os.ErrNotExist) {
-			if err := os.Mkdir(current, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-				return err
-			}
-			info, err = os.Lstat(current)
-		}
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("local staging path contains a non-directory or symlink")
-		}
-	}
-	return nil
-}
