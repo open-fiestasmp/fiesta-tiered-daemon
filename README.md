@@ -26,6 +26,12 @@ The SFTP store has only been exercised through a temporary local-filesystem adap
 
 ## Transfer ordering
 
+The isolated `FUSEGuard` holds the mount's exclusive gate alongside a
+`PaperPermit`. Wrap it with `DescriptorGuard` so the descriptor scan runs after
+the gate is held. The gate blocks new FUSE operations, while the descriptor
+scan checks handles already open. This adapter is not connected to a live
+mount or a Paper movement permit.
+
 For a move to a remote tier, the caller must:
 
 1. Scan the complete region bundle and reserve the destination bytes.

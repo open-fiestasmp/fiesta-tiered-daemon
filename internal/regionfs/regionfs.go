@@ -76,6 +76,26 @@ func (r *Root) LockEviction() func() {
 	return r.gate.Unlock
 }
 
+// LockEvictionContext waits for in-flight FUSE operations without leaving a
+// blocked goroutine holding the gate after the caller's deadline.
+func (r *Root) LockEvictionContext(ctx context.Context) (func(), error) {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if r.gate.TryLock() {
+			return r.gate.Unlock, nil
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
 func Mount(mountpoint string, root *Root) (*fuse.Server, error) {
 	if err := root.catalog.PrepareMount(context.Background()); err != nil {
 		return nil, fmt.Errorf("catalog pre-mount recovery check failed: %w", err)
