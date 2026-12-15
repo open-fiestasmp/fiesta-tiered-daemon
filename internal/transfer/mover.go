@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -67,6 +66,7 @@ type Mover struct {
 	Index   Index
 	Tier2   Tier2Store
 	Guard   Guard
+	Offline OfflineGuard
 	Source  SourceRemover
 	IdleTTL time.Duration
 	Now     func() time.Time
@@ -161,7 +161,7 @@ func (m *Mover) moveActive(ctx context.Context, root string, region index.Region
 				}
 				hasReservation = false
 			}
-		} else if !errors.Is(verifyErr, os.ErrNotExist) {
+		} else if !errors.Is(verifyErr, objectstore.ErrObjectAbsent) {
 			return Result{}, fmt.Errorf("inspect existing Tier 2 copy: %w", verifyErr)
 		} else if reservation.Bytes < bytes {
 			if err := m.Index.ReleaseReservation(reservationID); err != nil {
@@ -251,7 +251,7 @@ func (m *Mover) resumeMove(ctx context.Context, root string, region index.Region
 		return Result{}, errors.New("in-progress transfer reservation is smaller than its source bundle")
 	}
 	stored, err := m.Tier2.Verify(ctx, key, region.SHA256)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, objectstore.ErrObjectAbsent) {
 		stored, err = m.Tier2.Put(ctx, root, key)
 		if err == nil {
 			stored, err = m.Tier2.Verify(ctx, key, region.SHA256)
@@ -447,7 +447,7 @@ func (m *Mover) abandonIfActive(ctx context.Context, key index.Key, hash, reserv
 		return cause
 	}
 	if validHash(hash) {
-		if err := m.Tier2.RemoveVerified(ctx, key, hash); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := m.Tier2.RemoveVerified(ctx, key, hash); err != nil && !errors.Is(err, objectstore.ErrObjectAbsent) {
 			return errors.Join(cause, fmt.Errorf("verified Tier 2 cleanup failed; reservation retained: %w", err))
 		}
 	}

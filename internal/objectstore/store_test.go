@@ -215,6 +215,29 @@ func TestVerifyRejectsTamperedAndUnexpectedObjectFiles(t *testing.T) {
 	}
 }
 
+func TestMissingManifestIsNotAnAbsentObject(t *testing.T) {
+	source, key, _ := fixture(t)
+	store, err := New(filepath.Join(t.TempDir(), "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(objectPath(store.root, key), "manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{
+		func() error { _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); return err }(),
+		store.RemoveVerified(context.Background(), key, manifest.BundleSHA256),
+	} {
+		if !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrObjectAbsent) {
+			t.Fatalf("missing manifest error = %v", err)
+		}
+	}
+}
+
 func TestRemoveVerifiedRequiresMatchingTrustedManifest(t *testing.T) {
 	source, key, _ := fixture(t)
 	store, err := New(filepath.Join(t.TempDir(), "tier2"))

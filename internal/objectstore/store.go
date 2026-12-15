@@ -21,6 +21,10 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 )
 
+// ErrObjectAbsent means the object directory itself is absent. A missing
+// member or manifest in an existing object is corruption, not absence.
+var ErrObjectAbsent = errors.New("region object directory is absent")
+
 type File struct {
 	Component string    `json:"component"`
 	Filename  string    `json:"filename"`
@@ -191,7 +195,11 @@ func (s *Store) Verify(ctx context.Context, key index.Key, expectedBundleSHA256 
 	if !validHash(expectedBundleSHA256) {
 		return Manifest{}, errors.New("trusted bundle SHA-256 is required")
 	}
-	manifest, err := verifyObject(ctx, objectPath(s.root, key), key)
+	path, err := s.checkedObjectPath(key)
+	if err != nil {
+		return Manifest{}, err
+	}
+	manifest, err := verifyObject(ctx, path, key)
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -216,7 +224,11 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expectedBundl
 	if !validHash(expectedBundleSHA256) {
 		return errors.New("trusted bundle SHA-256 is required")
 	}
-	manifest, err := verifyObject(ctx, objectPath(s.root, key), key)
+	path, err := s.checkedObjectPath(key)
+	if err != nil {
+		return err
+	}
+	manifest, err := verifyObject(ctx, path, key)
 	if err != nil {
 		return err
 	}
@@ -232,6 +244,33 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expectedBundl
 		return err
 	}
 	return syncDirectory(parent)
+}
+
+func (s *Store) checkedObjectPath(key index.Key) (string, error) {
+	resolved, err := filepath.EvalSymlinks(s.root)
+	if err != nil || resolved != s.root {
+		return "", errors.New("region object store root is unavailable or unsafe")
+	}
+	info, err := os.Lstat(s.root)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("region object store root is not a real directory")
+	}
+	for _, parent := range []string{filepath.Join(s.root, "objects"), filepath.Join(s.root, "objects", key.Dimension)} {
+		info, err := os.Lstat(parent)
+		if errors.Is(err, os.ErrNotExist) && filepath.Base(parent) == key.Dimension {
+			break
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("region object store parent is unavailable or unsafe")
+		}
+	}
+	path := objectPath(s.root, key)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return "", errors.Join(ErrObjectAbsent, err)
+	} else if err != nil {
+		return "", err
+	}
+	return path, nil
 }
 
 // Fetch verifies every stored member and returns a complete temporary bundle.

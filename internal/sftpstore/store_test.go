@@ -448,6 +448,34 @@ func TestVerifyRejectsCorruptRemoteMember(t *testing.T) {
 	}
 }
 
+func TestVerifyDistinguishesAbsentObjectFromMissingManifest(t *testing.T) {
+	source, key, _ := fixture(t)
+	remoteRoot := t.TempDir()
+	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &localRemote{root: remoteRoot}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(remote.local(path.Join(store.objectPath(key), "manifest.json"))); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Verify(context.Background(), key, manifest.BundleSHA256)
+	if !errors.Is(err, os.ErrNotExist) || errors.Is(err, objectstore.ErrObjectAbsent) {
+		t.Fatalf("missing manifest = %v", err)
+	}
+	if err := os.RemoveAll(remote.local(store.objectPath(key))); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Verify(context.Background(), key, manifest.BundleSHA256)
+	if !errors.Is(err, objectstore.ErrObjectAbsent) {
+		t.Fatalf("absent object = %v", err)
+	}
+}
+
 func TestFetchPreservesMinimumLocalReserve(t *testing.T) {
 	source, key, _ := fixture(t)
 	remoteRoot := t.TempDir()

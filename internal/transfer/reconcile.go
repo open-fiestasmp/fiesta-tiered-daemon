@@ -15,16 +15,21 @@ type InFlightIndex interface {
 }
 
 type RecallRestorer interface {
-	Restore(context.Context, index.Key) error
+	RestoreAt(context.Context, string, index.Key) error
+}
+
+type OfflineMoveRecovery interface {
+	RecoverOffline(context.Context, string, index.Key) error
 }
 
 // StartupReconciler must run before FUSE or Paper can access the world, while
 // other tier writers are stopped. Unsupported states fail closed.
 type StartupReconciler struct {
-	Index  InFlightIndex
-	Mover  *Mover
-	Recall RecallRestorer
-	Roots  map[string]string
+	Index   InFlightIndex
+	Mover   OfflineMoveRecovery
+	Recall  RecallRestorer
+	Offline OfflineGuard
+	Roots   map[string]string
 }
 
 func (r *StartupReconciler) Reconcile(ctx context.Context) error {
@@ -41,7 +46,7 @@ func (r *StartupReconciler) Reconcile(ctx context.Context) error {
 	for _, region := range pending {
 		move := region.State == index.MigratingT2 && region.Tier == index.India
 		recall := region.State == index.RecallingT1 && region.Tier == index.USA &&
-			region.RemoteReady && !region.PendingReady && r.Recall != nil
+			region.RemoteReady && !region.PendingReady && r.Recall != nil && r.Offline != nil
 		if !move && !recall {
 			return fmt.Errorf("cannot mount world with unresolved %s region %s/%d/%d", region.State, region.Dimension, region.RegionX, region.RegionZ)
 		}
@@ -56,11 +61,19 @@ func (r *StartupReconciler) Reconcile(ctx context.Context) error {
 		}
 		switch region.State {
 		case index.MigratingT2:
-			if _, err := r.Mover.Move(ctx, r.Roots[region.Dimension], region.Key); err != nil {
+			if err := r.Mover.RecoverOffline(ctx, r.Roots[region.Dimension], region.Key); err != nil {
 				return fmt.Errorf("recover %s region %d,%d before mount: %w", region.Dimension, region.RegionX, region.RegionZ, err)
 			}
 		case index.RecallingT1:
-			if err := r.Recall.Restore(ctx, region.Key); err != nil {
+			permit, err := r.Offline.AcquireOffline(ctx, r.Roots[region.Dimension], region.Key)
+			if err != nil {
+				return fmt.Errorf("guard offline recall: %w", err)
+			}
+			if permit == nil {
+				return errors.New("offline recall guard returned no permit")
+			}
+			err = errors.Join(r.Recall.RestoreAt(ctx, r.Roots[region.Dimension], region.Key), permit.Close())
+			if err != nil {
 				return fmt.Errorf("recall %s region %d,%d before mount: %w", region.Dimension, region.RegionX, region.RegionZ, err)
 			}
 		}
@@ -70,9 +83,11 @@ func (r *StartupReconciler) Reconcile(ctx context.Context) error {
 		}
 		moved := region.State == index.MigratingT2 && current.Tier == index.USA &&
 			current.State == index.Warm && current.RemoteReady && !current.PendingReady
+		rolledBack := region.State == index.MigratingT2 && !region.PendingReady &&
+			current.Tier == index.India && current.State == index.Active && !current.RemoteReady && !current.PendingReady
 		restored := region.State == index.RecallingT1 && current.Tier == index.India &&
 			current.State == index.Active && !current.RemoteReady && !current.PendingReady
-		if !moved && !restored {
+		if !moved && !rolledBack && !restored {
 			return fmt.Errorf("recovery left %s region %d,%d unresolved", region.Dimension, region.RegionX, region.RegionZ)
 		}
 	}

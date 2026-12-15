@@ -42,6 +42,14 @@ type regionLock struct {
 	refs int
 }
 
+// RestoreAt ensures startup recovery uses the same backing root as its guard.
+func (r *Restorer) RestoreAt(ctx context.Context, root string, key index.Key) error {
+	if r == nil || !validRoot(root) || r.Roots[key.Dimension] != root {
+		return errors.New("recall root does not match the guarded backing root")
+	}
+	return r.Restore(ctx, key)
+}
+
 func (r *Restorer) Restore(ctx context.Context, key index.Key) (err error) {
 	if r == nil || r.Index == nil || r.Source == nil || r.Ledger == nil {
 		return errors.New("recall is not configured")

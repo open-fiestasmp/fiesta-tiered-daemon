@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -263,7 +264,10 @@ func TestStartupResumesInstalledRecall(t *testing.T) {
 		t.Fatal("mount accepted unresolved recall")
 	}
 	db.fail = false
-	recovery := &transfer.StartupReconciler{Index: f.db, Mover: &transfer.Mover{}, Recall: f.restorer,
+	if err := f.restorer.RestoreAt(context.Background(), t.TempDir(), f.key); err == nil {
+		t.Fatal("recall accepted a root different from the guarded root")
+	}
+	recovery := &transfer.StartupReconciler{Index: f.db, Mover: &transfer.Mover{}, Recall: f.restorer, Offline: fixtureOfflineGuard{},
 		Roots: map[string]string{"overworld": f.root}}
 	c, err := startup.NewCatalog(f.catalog(t, "region"), recovery)
 	if err != nil {
@@ -273,6 +277,12 @@ func TestStartupResumesInstalledRecall(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.verifyLocal(t)
+}
+
+type fixtureOfflineGuard struct{}
+
+func (fixtureOfflineGuard) AcquireOffline(context.Context, string, index.Key) (io.Closer, error) {
+	return io.NopCloser(strings.NewReader("")), nil
 }
 
 type unavailable struct{}

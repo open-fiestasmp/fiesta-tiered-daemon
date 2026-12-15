@@ -239,7 +239,21 @@ func (s *Store) Verify(ctx context.Context, key index.Key, expected string) (obj
 		return objectstore.Manifest{}, err
 	}
 	defer remote.Close()
-	manifest, err := verifyRemote(ctx, remote, s.objectPath(key), key)
+	root := s.objectPath(key)
+	if err := verifyRemoteDirs(remote, path.Join(s.root, "objects")); err != nil {
+		return objectstore.Manifest{}, fmt.Errorf("inspect Tier 2 object parent: %w", err)
+	}
+	if info, err := remote.Lstat(path.Dir(root)); err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
+		return objectstore.Manifest{}, errors.New("unsafe Tier 2 dimension directory")
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return objectstore.Manifest{}, err
+	}
+	if _, err := remote.Lstat(root); errors.Is(err, os.ErrNotExist) {
+		return objectstore.Manifest{}, errors.Join(objectstore.ErrObjectAbsent, err)
+	} else if err != nil {
+		return objectstore.Manifest{}, err
+	}
+	manifest, err := verifyRemote(ctx, remote, root, key)
 	if err != nil {
 		return objectstore.Manifest{}, err
 	}
@@ -340,6 +354,9 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected stri
 	}
 	defer remote.Close()
 	root := s.objectPath(key)
+	if err := verifyRemoteDirs(remote, path.Dir(root)); err != nil {
+		return fmt.Errorf("inspect Tier 2 object parent before removal: %w", err)
+	}
 	manifest, err := verifyRemote(ctx, remote, root, key)
 	if err != nil {
 		inspection, inspectErr := inspectRemoteForRemoval(ctx, remote, root, key, expected)

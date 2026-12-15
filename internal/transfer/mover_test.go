@@ -161,6 +161,7 @@ func TestStartupReconcileFinishesReadyMoveBeforeMount(t *testing.T) {
 		t.Fatal("initial move succeeded despite the injected source-cleanup interruption")
 	}
 	fixture.mover.Source = FilesystemSourceRemover{}
+	fixture.mover.Offline = testOfflineGuard{}
 	reconciler := &StartupReconciler{
 		Index: fixture.db,
 		Mover: fixture.mover,

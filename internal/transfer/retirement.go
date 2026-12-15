@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"sync"
 	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/eviction"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 )
 
 type RetirementIndex interface {
@@ -94,7 +94,7 @@ func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retir
 		return fmt.Errorf("retirement guard denied: %v", decision.Reasons)
 	}
 	// Removal is idempotent when an earlier attempt lost its acknowledgement.
-	if err := r.Store.RemoveVerified(ctx, requested.Key, requested.StoredSHA256); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := r.Store.RemoveVerified(ctx, requested.Key, requested.StoredSHA256); err != nil && !errors.Is(err, objectstore.ErrObjectAbsent) {
 		return fmt.Errorf("remove retained copy: %w", err)
 	}
 	if err := r.Index.CompleteRetirement(requested); err != nil {
