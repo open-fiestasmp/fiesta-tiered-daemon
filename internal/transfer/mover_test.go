@@ -252,14 +252,16 @@ func TestMoveAbortsIfAccessChangesBeforeReadyMarker(t *testing.T) {
 }
 
 type moveFixture struct {
-	root   string
-	key    index.Key
-	db     *index.Store
-	store  *objectstore.Store
-	guard  *testGuard
-	source *testSourceRemover
-	mover  *Mover
-	now    time.Time
+	root      string
+	dbPath    string
+	storeRoot string
+	key       index.Key
+	db        *index.Store
+	store     *objectstore.Store
+	guard     *testGuard
+	source    *testSourceRemover
+	mover     *Mover
+	now       time.Time
 }
 
 func newMoveFixture(t *testing.T) *moveFixture {
@@ -275,7 +277,8 @@ func newMoveFixture(t *testing.T) *moveFixture {
 	if err := os.WriteFile(regionPath, make([]byte, 8192), 0600); err != nil {
 		t.Fatal(err)
 	}
-	db, err := index.Open(filepath.Join(t.TempDir(), "index", "region_index.db"))
+	dbPath := filepath.Join(t.TempDir(), "index", "region_index.db")
+	db, err := index.Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +308,8 @@ func newMoveFixture(t *testing.T) *moveFixture {
 	if err := db.ReconcileExternalUsage(index.USA, 0, now.Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	store, err := objectstore.New(filepath.Join(t.TempDir(), "tier2"))
+	storeRoot := filepath.Join(t.TempDir(), "tier2")
+	store, err := objectstore.New(storeRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +340,7 @@ func newMoveFixture(t *testing.T) *moveFixture {
 		IdleTTL: 4 * time.Hour,
 		Now:     func() time.Time { return now },
 	}
-	return &moveFixture{root: root, key: key, db: db, store: store, guard: guard, source: source, mover: mover, now: now}
+	return &moveFixture{root: root, dbPath: dbPath, storeRoot: storeRoot, key: key, db: db, store: store, guard: guard, source: source, mover: mover, now: now}
 }
 
 type testGuard struct{ evidence eviction.Evidence }

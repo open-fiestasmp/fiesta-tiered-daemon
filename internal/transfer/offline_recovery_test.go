@@ -5,9 +5,11 @@ import (
 	"errors"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
@@ -119,5 +121,70 @@ func TestOfflineRecoveryPreservesReadyMoveWhenRemoteFails(t *testing.T) {
 	region, err := f.db.Get(f.key)
 	if err != nil || region.State != index.MigratingT2 || !region.PendingReady {
 		t.Fatalf("pending marker lost: %+v, %v", region, err)
+	}
+}
+
+type exitAfterRemoval struct{}
+
+func (exitAfterRemoval) RemoveIfUnchanged(ctx context.Context, root string, key index.Key, files []index.BundleFile, missing bool) error {
+	if err := (FilesystemSourceRemover{}).RemoveIfUnchanged(ctx, root, key, files, missing); err != nil {
+		return err
+	}
+	os.Exit(23)
+	return nil
+}
+
+func TestOfflineRecoveryAfterProcessExit(t *testing.T) {
+	key := index.Key{Dimension: "overworld"}
+	if os.Getenv("FIESTA_TEST_RECOVERY_CHILD") == "1" {
+		db, err := index.Open(os.Getenv("FIESTA_TEST_RECOVERY_DB"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		store, err := objectstore.New(os.Getenv("FIESTA_TEST_RECOVERY_STORE"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := Mover{Index: db, Tier2: store, Source: exitAfterRemoval{}, Offline: testOfflineGuard{}}
+		if err := m.RecoverOffline(context.Background(), os.Getenv("FIESTA_TEST_RECOVERY_ROOT"), key); err != nil {
+			t.Fatal(err)
+		}
+		t.Fatal("child did not exit at the recovery boundary")
+	}
+	f := newMoveFixture(t)
+	entities := filepath.Join(f.root, "entities")
+	if err := os.MkdirAll(entities, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(entities, "r.0.0.mca"), make([]byte, 8192), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.mover.Source = f.source
+	f.source.failAfterFirstRemoval = true
+	if _, err := f.mover.Move(context.Background(), f.root, f.key); err == nil {
+		t.Fatal("expected interrupted source cleanup")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestOfflineRecoveryAfterProcessExit$")
+	cmd.Env = append(os.Environ(), "FIESTA_TEST_RECOVERY_CHILD=1", "FIESTA_TEST_RECOVERY_DB="+f.dbPath,
+		"FIESTA_TEST_RECOVERY_STORE="+f.storeRoot, "FIESTA_TEST_RECOVERY_ROOT="+f.root)
+	output, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 23 {
+		t.Fatalf("child exit = %v, output = %s", err, output)
+	}
+	region, err := f.db.Get(f.key)
+	if err != nil || region.State != index.MigratingT2 || !region.PendingReady {
+		t.Fatalf("crash marker = %+v, %v", region, err)
+	}
+	f.mover.Source = FilesystemSourceRemover{}
+	f.mover.Offline = testOfflineGuard{}
+	if err := f.mover.RecoverOffline(context.Background(), f.root, f.key); err != nil {
+		t.Fatal(err)
+	}
+	region, err = f.db.Get(f.key)
+	if err != nil || region.State != index.Warm || !region.RemoteReady || region.PendingReady {
+		t.Fatalf("recovered region = %+v, %v", region, err)
 	}
 }
