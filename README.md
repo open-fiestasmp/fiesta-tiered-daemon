@@ -50,6 +50,8 @@ For recall, reserve local space first, fetch the entire bundle to a temporary di
 
 Offline recovery requires the daemon lifecycle lock, the Paper startup lock, the Chunky writer lock, a stopped managed Paper service, and backing roots without FUSE mounts. All other writers must be excluded by the operator. Hold the lifecycle lock through the entire daemon and mount lifetime. These checks are not configured for production.
 
+FUSE handle releases can finish while the eviction gate is held. A handle remains visible to the gate until its final access timestamp is recorded; a failed record blocks eviction. SFTP region operations share a process-wide lock for the same pinned account and root. Other processes still require an independent writer barrier.
+
 The coordinator requires a quota proof bound to the same pinned host, account, and Tier 2 root as the store before removing source files. The remote quota guard collects the proof before taking the Paper and Chunky barriers, and rejects it if it expires. The coordinator is only an isolated prototype: its production guard, remote transport, scheduler, and startup reconciler are not wired to a production catalog. The source remover requires caller-held barriers and has only been exercised against temporary fixtures. The Chunky lock adapter is tested against separate Go processes and Java `FileChannel`, but has no live lock path or production caller. These tests do not establish that transfers run today or that Paper, quota, player, and FUSE barriers can be safely acquired in production.
 
 ## Blockers before a production trial
@@ -133,6 +135,14 @@ FIESTA_TEST_FUSE=1 FIESTA_TEST_PAPER_JAR=/path/to/paper-bundler.jar \
 
 The test uses synthetic local data. It does not establish remote quota
 enforcement, production safety or player latency.
+
+### Disposable OpenSSH transfer check
+
+Run `tests/check-openssh-sftp.sh` on Linux with OpenSSH server and client
+installed. It starts a loopback-only SSH server with temporary keys, transfers
+synthetic region bundles, checks a held source lease, fetches and verifies the
+bundle, then removes the test object. It cleans up the server and temporary
+files on exit. This test does not exercise the live USA host or its quota.
 
 ### Remote quota verification
 

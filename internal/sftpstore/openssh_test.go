@@ -1,0 +1,70 @@
+package sftpstore
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
+)
+
+func TestOpenSSHRoundTrip(t *testing.T) {
+	if os.Getenv("FIESTA_TEST_OPENSSH") != "1" {
+		t.Skip("requires the disposable OpenSSH server")
+	}
+	cfg := sftptransport.Config{
+		Address: os.Getenv("FIESTA_TEST_SFTP_ADDRESS"), Username: os.Getenv("FIESTA_TEST_SFTP_USER"),
+		IdentityFile: os.Getenv("FIESTA_TEST_SFTP_IDENTITY"), HostKeySHA256: os.Getenv("FIESTA_TEST_SFTP_FINGERPRINT"),
+		Root: os.Getenv("FIESTA_TEST_SFTP_ROOT"), ConnectTimeout: 5 * time.Second,
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	store := newStore(cfg.Root, func(ctx context.Context) (remoteFS, error) {
+		session, err := sftptransport.Dial(ctx, cfg)
+		if err != nil {
+			return nil, err
+		}
+		return &sftpFS{session: session}, nil
+	})
+	source, key, files := fixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	manifest, err := store.Put(ctx, source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref := localspace.Reference{Source: "tier2", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ, BundleSHA256: manifest.BundleSHA256}
+	lease, err := store.HoldVerified(ctx, ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	blocked, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+	err = store.RemoveVerified(blocked, key, manifest.BundleSHA256)
+	stop()
+	if err == nil {
+		t.Fatal("removed a leased remote object")
+	}
+	if err := lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := store.Fetch(ctx, key, t.TempDir(), manifest.BundleSHA256, testLedger(t, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Cleanup()
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(prepared.Path, name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("restored %s differs: %v", name, err)
+		}
+	}
+	if err := store.RemoveVerified(ctx, key, manifest.BundleSHA256); err != nil {
+		t.Fatal(err)
+	}
+}
