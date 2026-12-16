@@ -91,7 +91,11 @@ type Runtime struct {
 // dedicated verified remote quota and prearranged mount directories. The
 // caller must keep all world writers managed by the Paper startup gate.
 func Start(ctx context.Context, cfg Config) (*Runtime, error) {
-	return start(ctx, cfg, dependencies{
+	return start(ctx, cfg, productionDependencies())
+}
+
+func productionDependencies() dependencies {
+	return dependencies{
 		quota: func(ctx context.Context, c Config) error {
 			_, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, c.Remote, c.AccountRoot, index.Tier2HardLimit)
 			return err
@@ -107,7 +111,7 @@ func Start(ctx context.Context, cfg Config) (*Runtime, error) {
 			}
 			return set, err
 		},
-	})
+	}
 }
 
 func start(ctx context.Context, cfg Config, deps dependencies) (_ *Runtime, err error) {

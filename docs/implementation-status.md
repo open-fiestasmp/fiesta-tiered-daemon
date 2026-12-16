@@ -130,3 +130,16 @@ SFTP endpoint left the remote marker intact, and six concurrent reads recovered
 after the endpoint returned. A loopback client received the saved chunk 3.758 s
 after login. This measured local test infrastructure, including the SSH server,
 and does not establish real Luna latency or production readiness.
+
+## Graceful restart and full runtime — 2026-12-17
+
+The disposable test now starts the real runtime with nine FUSE mounts, moves a
+complete synthetic region bundle through loopback OpenSSH under a Btrfs quota,
+and checks every restored member. It stops Paper, checks that its control socket
+is gone, remounts and starts Paper again with the same control directory. The
+full runtime and Paper guard tests passed locally. The synthetic cold read took
+about 86 ms on loopback.
+
+The live host still reported Btrfs quotas disabled at the read-only check.
+Production offload remains disabled. A dedicated, owner-approved quota covering
+all Fiesta storage is required before a live pilot.

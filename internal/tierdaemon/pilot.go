@@ -24,8 +24,15 @@ const PilotMaxBytes int64 = 64 << 20
 // selection or scheduling. Paper and all other world writers must use the
 // verified integration and barriers, even when AllowPilot is enabled.
 func (r *Runtime) Pilot(ctx context.Context, key index.Key) (transfer.Result, error) {
+	return r.pilotRegion(ctx, key, 4*time.Hour)
+}
+
+func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.Duration) (transfer.Result, error) {
 	if r == nil {
 		return transfer.Result{}, errors.New("runtime is required")
+	}
+	if idleTTL <= 0 {
+		return transfer.Result{}, errors.New("positive pilot idle duration is required")
 	}
 	r.lifetime.RLock()
 	defer r.lifetime.RUnlock()
@@ -47,8 +54,8 @@ func (r *Runtime) Pilot(ctx context.Context, key index.Key) (transfer.Result, er
 	}
 	if region.Tier != index.India || region.State != index.Active || region.Pinned ||
 		region.RemoteReady || region.PendingReady || region.LastAccessed.IsZero() ||
-		time.Since(region.LastAccessed) < 4*time.Hour {
-		return transfer.Result{}, errors.New("pilot requires an unpinned local region idle for at least four hours")
+		time.Since(region.LastAccessed) < idleTTL {
+		return transfer.Result{}, errors.New("pilot requires an unpinned local region idle for the required duration")
 	}
 	files, err := bundle.ScanRegion(ctx, r.cfg.Backing[key.Dimension], key)
 	if err != nil {
@@ -101,7 +108,8 @@ func (r *Runtime) Pilot(ctx context.Context, key index.Key) (transfer.Result, er
 	if err := permit.Close(); err != nil {
 		return transfer.Result{}, fmt.Errorf("release pilot preflight guard: %w", err)
 	}
-	mover := &transfer.Mover{Index: r.index, Tier2: boundedStore{r.store}, Guard: guard, Source: transfer.FilesystemSourceRemover{}}
+	mover := &transfer.Mover{Index: r.index, Tier2: boundedStore{r.store}, Guard: guard,
+		Source: transfer.FilesystemSourceRemover{}, IdleTTL: idleTTL}
 	return mover.Move(ctx, r.cfg.Backing[key.Dimension], key)
 }
 

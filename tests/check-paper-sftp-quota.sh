@@ -102,7 +102,13 @@ export FIESTA_TEST_SFTP_USER=root FIESTA_TEST_SFTP_IDENTITY="$root/client"
 export FIESTA_TEST_SFTP_FINGERPRINT="$(ssh-keygen -lf "$root/host.pub" -E sha256 | awk '{print $2}')"
 export FIESTA_TEST_SFTP_ACCOUNT="$root/mount/account" FIESTA_TEST_SFTP_ROOT="$root/mount/account/regions"
 cd "$repo/internal/transfer"
-if ! "$test_binary" -test.run '^TestPaperGuardDisposable$' -test.timeout 420s -test.v; then
-  tail -n 30 "$root/sshd.log" >&2
-  exit 1
+if [[ ${FIESTA_RUNTIME_ONLY:-} != 1 ]]; then
+  if ! "$test_binary" -test.run '^TestPaperGuardDisposable$' -test.timeout 420s -test.v; then
+    tail -n 30 "$root/sshd.log" >&2
+    exit 1
+  fi
+fi
+if [[ -n ${FIESTA_RUNTIME_TEST_BINARY:-} ]]; then
+  runtime_binary=$(realpath -e -- "$FIESTA_RUNTIME_TEST_BINARY")
+  FIESTA_TEST_RUNTIME_E2E=1 "$runtime_binary" -test.run '^TestRuntimePaperSFTPDisposable$' -test.timeout 420s -test.v
 fi
