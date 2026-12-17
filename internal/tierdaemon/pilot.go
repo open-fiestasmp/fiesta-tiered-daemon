@@ -24,7 +24,7 @@ const PilotMaxBytes int64 = 64 << 20
 // selection or scheduling. Paper and all other world writers must use the
 // verified integration and barriers, even when AllowPilot is enabled.
 func (r *Runtime) Pilot(ctx context.Context, key index.Key) (transfer.Result, error) {
-	return r.pilotRegion(ctx, key, 4*time.Hour)
+	return r.pilotRegion(ctx, key, pilotIdleTime)
 }
 
 func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.Duration) (transfer.Result, error) {

@@ -1,4 +1,4 @@
-// fiesta-tier-runtime mounts a prepared world and accepts explicit local pilots.
+// fiesta-tier-runtime mounts a prepared world and accepts private control requests.
 package main
 
 import (
@@ -89,9 +89,20 @@ func readConfig(path string) (tierdaemon.Config, error) {
 }
 
 type response struct {
-	State       index.State `json:"state,omitempty"`
-	StoredBytes int64       `json:"stored_bytes,omitempty"`
-	Error       string      `json:"error,omitempty"`
+	State       index.State      `json:"state,omitempty"`
+	StoredBytes int64            `json:"stored_bytes,omitempty"`
+	Plan        *tierdaemon.Plan `json:"plan,omitempty"`
+	Error       string           `json:"error,omitempty"`
+}
+
+type planRequest struct {
+	TargetFreeBytes uint64 `json:"target_free_bytes"`
+}
+
+type pilotRequest struct {
+	Dimension string `json:"Dimension"`
+	RegionX   *int64 `json:"RegionX"`
+	RegionZ   *int64 `json:"RegionZ"`
 }
 
 func privateState(path string) error {
@@ -139,21 +150,33 @@ func handle(ctx context.Context, conn *net.UnixConn, runtime *tierdaemon.Runtime
 	if !scanner.Scan() {
 		return
 	}
-	var key index.Key
-	decoder := json.NewDecoder(bytes.NewReader(scanner.Bytes()))
+	data := scanner.Bytes()
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil || fields == nil {
+		_ = json.NewEncoder(conn).Encode(response{Error: "invalid control request"})
+		return
+	}
+	var reply response
+	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&key); err != nil {
-		_ = json.NewEncoder(conn).Encode(response{Error: "invalid pilot request"})
-		return
-	}
-	if err := decoder.Decode(&struct{}{}); err != io.EOF {
-		_ = json.NewEncoder(conn).Encode(response{Error: "invalid pilot request"})
-		return
-	}
-	result, err := runtime.Pilot(ctx, key)
-	reply := response{State: result.State, StoredBytes: result.StoredBytes}
-	if err != nil {
-		reply.Error = err.Error()
+	if _, ok := fields["target_free_bytes"]; ok {
+		var request planRequest
+		if err := decoder.Decode(&request); err != nil || request.TargetFreeBytes == 0 {
+			reply.Error = "invalid plan request"
+		} else if plan, err := runtime.Plan(ctx, request.TargetFreeBytes); err != nil {
+			reply.Error = err.Error()
+		} else {
+			reply.Plan = &plan
+		}
+	} else {
+		var request pilotRequest
+		if err := decoder.Decode(&request); err != nil || request.Dimension == "" || request.RegionX == nil || request.RegionZ == nil {
+			reply.Error = "invalid pilot request"
+		} else if result, err := runtime.Pilot(ctx, index.Key{Dimension: request.Dimension, RegionX: *request.RegionX, RegionZ: *request.RegionZ}); err != nil {
+			reply.Error = err.Error()
+		} else {
+			reply.State, reply.StoredBytes = result.State, result.StoredBytes
+		}
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_ = json.NewEncoder(conn).Encode(reply)
@@ -215,7 +238,7 @@ func serve(ctx context.Context, filename string) error {
 	}
 }
 
-func pilot(ctx context.Context, state string, key index.Key, output io.Writer) error {
+func controlRequest(ctx context.Context, state string, request any, output io.Writer) error {
 	if err := privateState(state); err != nil {
 		return err
 	}
@@ -235,7 +258,7 @@ func pilot(ctx context.Context, state string, key index.Key, output io.Writer) e
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
-	if err := json.NewEncoder(conn).Encode(key); err != nil {
+	if err := json.NewEncoder(conn).Encode(request); err != nil {
 		return err
 	}
 	var reply response
@@ -248,9 +271,13 @@ func pilot(ctx context.Context, state string, key index.Key, output io.Writer) e
 	return json.NewEncoder(output).Encode(reply)
 }
 
+func pilot(ctx context.Context, state string, key index.Key, output io.Writer) error {
+	return controlRequest(ctx, state, key, output)
+}
+
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: fiesta-tier-runtime serve|pilot [flags] -execute")
+		fmt.Fprintln(os.Stderr, "usage: fiesta-tier-runtime serve|pilot|plan [flags]")
 		os.Exit(2)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -280,8 +307,17 @@ func main() {
 			os.Exit(2)
 		}
 		err = pilot(ctx, *state, index.Key{Dimension: *dimension, RegionX: *x, RegionZ: *z}, os.Stdout)
+	case "plan":
+		state := flags.String("state", "", "absolute private state directory")
+		target := flags.Uint64("target-free-bytes", 0, "desired local free space in bytes")
+		_ = flags.Parse(os.Args[2:])
+		if *state == "" || *target == 0 || flags.NArg() != 0 || *execute {
+			flags.Usage()
+			os.Exit(2)
+		}
+		err = controlRequest(ctx, *state, planRequest{TargetFreeBytes: *target}, os.Stdout)
 	default:
-		fmt.Fprintln(os.Stderr, "expected serve or pilot")
+		fmt.Fprintln(os.Stderr, "expected serve, pilot or plan")
 		os.Exit(2)
 	}
 	if err != nil {

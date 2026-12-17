@@ -79,7 +79,16 @@ approved. When explicitly enabled, the private same-user socket accepts
 hours of idle evidence, a fresh quota proof, and the live Paper, descriptor,
 FUSE and Chunky barriers. New regions are indexed during the next offline
 startup. Local access timestamps are reset conservatively on startup. Failed staged moves require guarded recovery before mounting again.
-The runtime has no automatic retirement or scheduling.
+The runtime has no automatic retirement or scheduling. The private
+`plan -state /absolute/state -target-free-bytes BYTES` command reports a
+read-only candidate list when local free space is below the requested target.
+The target must be between the configured local reserve and filesystem capacity.
+The plan considers at most 64 MiB of indexed cold, unpinned bundles and
+accounts for shared remote usage, reservations, and the remote free-space
+reserve. It skips remote measurement when local space already meets the target.
+Logical sizes may differ from actual reclaimed blocks. A plan does not verify
+the live quota or writer barriers and cannot authorize a move. Each explicit
+pilot rechecks all guards and the current source data.
 
 Stop Paper and other writers before stopping the runtime. If unmounting fails
 or Paper is still running, the process retains its mounts and retries cleanup.

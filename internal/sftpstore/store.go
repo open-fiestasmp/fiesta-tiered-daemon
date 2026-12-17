@@ -48,7 +48,8 @@ type remoteFS interface {
 
 type openRemote func(context.Context) (remoteFS, error)
 
-const uploadHeadroomBytes uint64 = 1 << 20
+// UploadHeadroomBytes is retained for manifests and staging metadata.
+const UploadHeadroomBytes uint64 = 1 << 20
 
 type regionLock struct {
 	gate chan struct{}
@@ -194,8 +195,8 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 			return objectstore.Manifest{}, fmt.Errorf("verify remote quota before upload: %w", err)
 		}
 		if proof.Authority() != s.authority || proof.TierRoot() != s.root || proof.Path() != s.accountRoot ||
-			proof.UsedBytes() > index.Tier2HighWater-int64(uploadHeadroomBytes) ||
-			manifest.RawBytes > index.Tier2HighWater-int64(uploadHeadroomBytes)-proof.UsedBytes() {
+			proof.UsedBytes() > index.Tier2HighWater-int64(UploadHeadroomBytes) ||
+			manifest.RawBytes > index.Tier2HighWater-int64(UploadHeadroomBytes)-proof.UsedBytes() {
 			return objectstore.Manifest{}, errors.New("remote quota does not cover this upload")
 		}
 	}
@@ -228,10 +229,10 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 	}
 	required := uint64(manifest.RawBytes)
 	reserve := uint64(s.minFreeBytes)
-	if required > ^uint64(0)-reserve-uploadHeadroomBytes {
+	if required > ^uint64(0)-reserve-UploadHeadroomBytes {
 		return objectstore.Manifest{}, errors.New("Tier 2 upload size overflows free-space accounting")
 	}
-	required += reserve + uploadHeadroomBytes
+	required += reserve + UploadHeadroomBytes
 	if freeBytes < required {
 		return objectstore.Manifest{}, errors.New("Tier 2 disk reserve blocks upload")
 	}

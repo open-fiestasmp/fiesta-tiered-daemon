@@ -633,7 +633,7 @@ func TestPutPreservesMinimumRemoteReserve(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(remoteRoot, "tier2"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	remote := &localRemote{root: remoteRoot, freeBytes: uint64(manifest.RawBytes) + 1000 + uploadHeadroomBytes - 1}
+	remote := &localRemote{root: remoteRoot, freeBytes: uint64(manifest.RawBytes) + 1000 + UploadHeadroomBytes - 1}
 	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
 	store.minFreeBytes = 1000
 	if _, err := store.Put(context.Background(), source, key); err == nil || !strings.Contains(err.Error(), "reserve") {

@@ -245,6 +245,31 @@ func TestEvictionCandidatesExcludePinnedSmallAndRecentRegions(t *testing.T) {
 	}
 }
 
+func TestBoundedCandidatesExcludePendingAndRetiringCopies(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now()
+	for i := int64(0); i < 5; i++ {
+		region := testRegion(i, 0, 8192+i*1000)
+		region.LastAccessed = now.Add(-time.Hour)
+		if err := store.InsertLocal(region); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(`UPDATE regions SET pending_ready=1 WHERE region_x=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO remote_retirements VALUES('overworld',2,0,2,8192,?,?)`, testHash, unix(now)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.BoundedEvictionCandidates(now, 10, 11000)
+	if err != nil || len(rows) != 1 || rows[0].RegionX != 0 {
+		t.Fatalf("bounded candidates: %#v %v", rows, err)
+	}
+	if _, err := store.BoundedEvictionCandidates(now, 1, 8191); err == nil {
+		t.Fatal("accepted invalid byte bound")
+	}
+}
+
 func TestTierTransitionsAreConditionalAndPreserveHash(t *testing.T) {
 	store := openTestStore(t)
 	region := testRegion(4, -2, 16384)

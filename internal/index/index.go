@@ -581,12 +581,22 @@ func (s *Store) SetPinned(key Key, pinned bool) error {
 }
 
 func (s *Store) EvictionCandidates(cutoff time.Time, limit int) ([]Region, error) {
-	if limit < 1 {
-		return nil, errors.New("candidate limit must be positive")
+	return s.BoundedEvictionCandidates(cutoff, limit, 1<<63-1)
+}
+
+// BoundedEvictionCandidates excludes pending and retiring copies and limits
+// candidates by their indexed bundle size. The mover must still recheck them.
+func (s *Store) BoundedEvictionCandidates(cutoff time.Time, limit int, maxBytes int64) ([]Region, error) {
+	if limit < 1 || maxBytes < 8192 {
+		return nil, errors.New("positive candidate limit and at least 8192 bytes are required")
 	}
 	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at
-		FROM regions WHERE tier=1 AND state='ACTIVE' AND pinned=0 AND remote_ready=0 AND last_accessed>0 AND last_accessed<=? AND raw_bytes>=8192 AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-fA-F]*'
-		ORDER BY raw_bytes DESC, last_accessed ASC LIMIT ?`, unix(cutoff), limit)
+		FROM regions WHERE tier=1 AND state='ACTIVE' AND pinned=0 AND remote_ready=0 AND pending_ready=0
+		AND last_accessed>0 AND last_accessed<=? AND raw_bytes BETWEEN 8192 AND ?
+		AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-fA-F]*'
+		AND NOT EXISTS (SELECT 1 FROM remote_retirements x WHERE x.dimension=regions.dimension
+			AND x.region_x=regions.region_x AND x.region_z=regions.region_z)
+		ORDER BY last_accessed ASC, raw_bytes DESC, dimension, region_x, region_z LIMIT ?`, unix(cutoff), maxBytes, limit)
 	if err != nil {
 		return nil, err
 	}

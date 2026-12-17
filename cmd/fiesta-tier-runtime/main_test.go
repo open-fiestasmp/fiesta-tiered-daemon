@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/tierdaemon"
 )
 
 func TestPrivateConfig(t *testing.T) {
@@ -98,5 +99,51 @@ func TestPilotControlSocket(t *testing.T) {
 	}
 	if err := pilot(ctx, dir, index.Key{}, &out); err == nil {
 		t.Fatal("accepted non-private socket")
+	}
+}
+
+func TestPlanControlSocket(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "tier-control.sock")
+	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	if err := os.Chmod(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		conn, err := listener.AcceptUnix()
+		if err != nil {
+			done <- err
+			return
+		}
+		defer conn.Close()
+		var request planRequest
+		if err = json.NewDecoder(conn).Decode(&request); err == nil && request.TargetFreeBytes != 42<<30 {
+			err = os.ErrInvalid
+		}
+		if err == nil {
+			err = json.NewEncoder(conn).Encode(response{Plan: &tierdaemon.Plan{TargetFreeBytes: request.TargetFreeBytes}})
+		}
+		done <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var out bytes.Buffer
+	if err := controlRequest(ctx, dir, planRequest{TargetFreeBytes: 42 << 30}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var reply response
+	if err := json.Unmarshal(out.Bytes(), &reply); err != nil || reply.Plan == nil || reply.Plan.TargetFreeBytes != 42<<30 {
+		t.Fatalf("plan reply %q: %v", out.String(), err)
 	}
 }
