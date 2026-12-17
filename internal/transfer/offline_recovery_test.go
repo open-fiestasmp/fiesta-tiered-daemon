@@ -22,6 +22,84 @@ func (testOfflineGuard) AcquireOffline(context.Context, string, index.Key) (io.C
 	return io.NopCloser(strings.NewReader("")), nil
 }
 
+type stagedFixtureStore struct {
+	Tier2Store
+	stages    []objectstore.UploadStage
+	discarded bool
+}
+
+func (s *stagedFixtureStore) UploadStages(context.Context) ([]objectstore.UploadStage, error) {
+	return s.stages, nil
+}
+
+func (s *stagedFixtureStore) DiscardUploadStage(_ context.Context, _ objectstore.UploadStage, _ string) error {
+	s.discarded = true
+	s.stages = nil
+	return nil
+}
+
+func (s *stagedFixtureStore) CheckStaging(context.Context) error {
+	if len(s.stages) != 0 {
+		return errors.New("stage remains")
+	}
+	return nil
+}
+
+func TestStartupRecoversOnlyIndexedUploadStages(t *testing.T) {
+	for _, failure := range []string{"none", "no guard", "no reservation", "changed source", "wrong hash", "pinned"} {
+		t.Run(failure, func(t *testing.T) {
+			f := newMoveFixture(t)
+			ctx := context.Background()
+			files, err := bundle.ScanRegion(ctx, f.root, f.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.db.ReplaceManifest(f.key, files); err != nil {
+				t.Fatal(err)
+			}
+			if failure != "no reservation" {
+				if err := f.db.TryReserve(index.USA, reservationID(f.key), 8192, false, f.now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			region, err := f.db.Get(f.key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stage := objectstore.UploadStage{Name: strings.Repeat("a", 32), Key: f.key, BundleSHA256: region.SHA256}
+			store := &stagedFixtureStore{Tier2Store: f.mover.Tier2, stages: []objectstore.UploadStage{stage}}
+			f.mover.Tier2 = store
+			if failure != "no guard" {
+				f.mover.Offline = testOfflineGuard{}
+			}
+			switch failure {
+			case "changed source":
+				if err := os.WriteFile(filepath.Join(f.root, "region", "r.0.0.mca"), bytesWithMarker(8192, 8191), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong hash":
+				store.stages[0].BundleSHA256 = strings.Repeat("1", 64)
+			case "pinned":
+				if err := f.db.SetPinned(f.key, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			r := StartupReconciler{Index: f.db, Mover: f.mover, Roots: map[string]string{"overworld": f.root}}
+			err = r.Reconcile(ctx)
+			if failure == "none" {
+				if err != nil || !store.discarded {
+					t.Fatalf("reconcile = %v, discarded = %v", err, store.discarded)
+				}
+				if _, err := f.db.GetReservation(reservationID(f.key)); !errors.Is(err, index.ErrNotFound) {
+					t.Fatalf("reservation not released: %v", err)
+				}
+			} else if err == nil || store.discarded {
+				t.Fatalf("unsafe recovery = %v, discarded = %v", err, store.discarded)
+			}
+		})
+	}
+}
+
 func beginUnreadyMove(t *testing.T, f *moveFixture, copyRemote bool) {
 	t.Helper()
 	ctx := context.Background()

@@ -40,7 +40,6 @@ type remoteFS interface {
 	Rename(string, string) error
 	Remove(string) error
 	RemoveDirectory(string) error
-	RemoveAll(string) error
 	Chmod(string, os.FileMode) error
 	Chtimes(string, time.Time, time.Time) error
 	Close() error
@@ -239,14 +238,11 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 	if err := remote.Mkdir(stage); err != nil {
 		return objectstore.Manifest{}, err
 	}
-	keepStage := false
-	defer func() {
-		if !keepStage {
-			if cleanupErr := remote.RemoveAll(stage); cleanupErr != nil {
-				err = errors.Join(err, fmt.Errorf("clean up Tier 2 staging; review the remaining stage: %w", cleanupErr))
-			}
-		}
-	}()
+	// Keep interrupted uploads for guarded startup recovery. The manifest must
+	// exist before any member is written so recovery can identify the source.
+	if err := writeRemoteManifest(remote, path.Join(stage, "manifest.json"), manifest); err != nil {
+		return objectstore.Manifest{}, fmt.Errorf("write Tier 2 stage manifest; review incomplete stage: %w", err)
+	}
 	for _, file := range manifest.Files {
 		if err := ctx.Err(); err != nil {
 			return objectstore.Manifest{}, err
@@ -258,9 +254,6 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 		if err := uploadFile(ctx, remote, pathJoinLocal(dimensionRoot, file.Component, file.Filename), path.Join(componentDir, file.Filename), file); err != nil {
 			return objectstore.Manifest{}, fmt.Errorf("upload %s/%s: %w", file.Component, file.Filename, err)
 		}
-	}
-	if err := writeRemoteManifest(remote, path.Join(stage, "manifest.json"), manifest); err != nil {
-		return objectstore.Manifest{}, err
 	}
 	checked, err := verifyRemote(ctx, remote, stage, key)
 	if err != nil {
@@ -279,13 +272,16 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 	}
 	if err := remote.Rename(stage, final); err != nil {
 		if _, statErr := remote.Lstat(final); statErr == nil {
+			// A lost rename acknowledgement is safe to retry through recovery.
+			// Leave any surviving stage intact for the guarded cleanup path.
 			if existing, verifyErr := verifyRemote(ctx, remote, final, key); verifyErr == nil && existing.BundleSHA256 == manifest.BundleSHA256 {
-				return existing, nil
+				if _, stageErr := remote.Lstat(stage); errors.Is(stageErr, os.ErrNotExist) {
+					return existing, nil
+				}
 			}
 		}
 		return objectstore.Manifest{}, err
 	}
-	keepStage = true
 	committed, err := verifyRemote(ctx, remote, final, key)
 	if err != nil {
 		return objectstore.Manifest{}, err

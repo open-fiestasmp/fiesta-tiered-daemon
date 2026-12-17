@@ -44,7 +44,15 @@ For a move to a remote tier, the caller must:
 4. Atomically publish the ready marker and account for the verified copy, conditional on the access timestamp still matching the one checked under the barrier.
 5. Remove only source members that still match the durable manifest, sync their directories, then call `CommitMove`.
 
-If the process stops before the ready marker, Tier 1 remains authoritative. The reservation and any published copy are retained for recovery. Before mounting, the offline reconciler verifies the local manifest and removes only the matching remote copy. An unknown reservation, changed source, or unfinished upload stage blocks startup for review. Do not remove a stage until all writers are stopped and the source and remote data have been checked. After the marker is durable, recovery verifies Tier 2 and finishes idempotent source cleanup before committing. Never remove the only verified copy.
+If the process stops before the ready marker, Tier 1 remains authoritative.
+The reservation and any published copy are retained for recovery. Before
+mounting, the offline reconciler verifies the local manifest and removes only
+the matching remote copy. SFTP uploads write the manifest first. Recovery
+checks the index, reservation, local source and each present staged member
+before removing an unpublished stage. Unknown or changed data and incomplete
+manifests require manual review. After the marker is durable, recovery verifies
+Tier 2 and finishes idempotent source cleanup before committing. Never remove
+the only verified copy.
 
 For recall, reserve local space first, fetch the entire bundle to a temporary directory, verify every file and the bundle manifest, install it, then call `CommitRecall`. The Linux installer uses same-filesystem hard links without overwriting local files, and verifies content, ownership, mode and timestamps. A failed install leaves the remote marker for startup recovery. The index retains a retirement record and quota charge for the remote copy. A guarded retirer checks the full local bundle under the writer barriers before removing the matching remote copy. Interrupted removal can be retried. New moves of that region remain blocked until retirement completes. The quota sample must be refreshed after removal.
 

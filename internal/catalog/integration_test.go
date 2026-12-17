@@ -268,7 +268,7 @@ func TestStartupResumesInstalledRecall(t *testing.T) {
 	if err := f.restorer.RestoreAt(context.Background(), t.TempDir(), f.key); err == nil {
 		t.Fatal("recall accepted a root different from the guarded root")
 	}
-	recovery := &transfer.StartupReconciler{Index: f.db, Mover: &transfer.Mover{Tier2: f.store}, Recall: f.restorer, Offline: fixtureOfflineGuard{},
+	recovery := &transfer.StartupReconciler{Index: f.db, Mover: &transfer.Mover{Index: f.db, Tier2: f.store}, Recall: f.restorer, Offline: fixtureOfflineGuard{},
 		Roots: map[string]string{"overworld": f.root}}
 	c, err := startup.NewCatalog(f.catalog(t, "region"), recovery)
 	if err != nil {

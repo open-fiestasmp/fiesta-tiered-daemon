@@ -24,16 +24,32 @@ func TestOpenSSHRoundTrip(t *testing.T) {
 	if err := cfg.Validate(); err != nil {
 		t.Fatal(err)
 	}
+	interrupt := true
 	store := newStore(cfg.Root, func(ctx context.Context) (remoteFS, error) {
 		session, err := sftptransport.Dial(ctx, cfg)
 		if err != nil {
 			return nil, err
 		}
-		return &sftpFS{session: session}, nil
+		var remote remoteFS = &sftpFS{session: session}
+		if interrupt {
+			remote = interruptedRemote{remote}
+		}
+		return remote, nil
 	})
 	source, key, files := fixture(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	if _, err := store.Put(ctx, source, key); err == nil {
+		t.Fatal("interrupted upload succeeded")
+	}
+	interrupt = false
+	stages, err := store.UploadStages(ctx)
+	if err != nil || len(stages) != 1 || stages[0].Key != key || stages[0].Empty {
+		t.Fatalf("interrupted stages = %+v, %v", stages, err)
+	}
+	if err := store.DiscardUploadStage(ctx, stages[0], source); err != nil {
+		t.Fatalf("recover interrupted upload: %v", err)
+	}
 	manifest, err := store.Put(ctx, source, key)
 	if err != nil {
 		t.Fatal(err)

@@ -140,6 +140,17 @@ func writeRemoteManifest(remote remoteFS, destination string, manifest objectsto
 }
 
 func readRemoteManifest(remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
+	manifest, err := readStageManifest(remote, root)
+	if err != nil {
+		return objectstore.Manifest{}, err
+	}
+	if err := validateManifest(manifest, key); err != nil {
+		return objectstore.Manifest{}, err
+	}
+	return manifest, nil
+}
+
+func readStageManifest(remote remoteFS, root string) (objectstore.Manifest, error) {
 	info, err := remote.Lstat(root)
 	if err != nil {
 		return objectstore.Manifest{}, err
@@ -180,6 +191,10 @@ func readRemoteManifest(remote remoteFS, root string, key index.Key) (objectstor
 		if err == nil {
 			return objectstore.Manifest{}, errors.New("Tier 2 manifest has trailing JSON")
 		}
+		return objectstore.Manifest{}, err
+	}
+	key := index.Key{Dimension: manifest.Dimension, RegionX: manifest.RegionX, RegionZ: manifest.RegionZ}
+	if err := validKey(key); err != nil {
 		return objectstore.Manifest{}, err
 	}
 	if err := validateManifest(manifest, key); err != nil {

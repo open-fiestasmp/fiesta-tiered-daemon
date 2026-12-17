@@ -647,12 +647,11 @@ func TestPutPreservesMinimumRemoteReserve(t *testing.T) {
 
 type failedUploadRemote struct{ remoteFS }
 
-func (failedUploadRemote) Create(string) (remoteFile, error) {
+func (r failedUploadRemote) Create(name string) (remoteFile, error) {
+	if path.Base(name) == "manifest.json" {
+		return r.remoteFS.Create(name)
+	}
 	return nil, errors.New("injected upload failure")
-}
-
-func (failedUploadRemote) RemoveAll(string) error {
-	return errors.New("injected cleanup failure")
 }
 
 func TestPutPreservesAndBlocksOnInterruptedStages(t *testing.T) {
@@ -669,8 +668,8 @@ func TestPutPreservesAndBlocksOnInterruptedStages(t *testing.T) {
 		return remote, nil
 	})
 	ctx := context.Background()
-	if _, err := store.Put(ctx, source, key); err == nil || !strings.Contains(err.Error(), "cleanup failure") {
-		t.Fatalf("upload cleanup error = %v", err)
+	if _, err := store.Put(ctx, source, key); err == nil || !strings.Contains(err.Error(), "upload failure") {
+		t.Fatalf("upload error = %v", err)
 	}
 	staging := remote.local("/tier2/.staging")
 	entries, err := os.ReadDir(staging)

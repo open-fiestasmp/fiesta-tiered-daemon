@@ -21,7 +21,7 @@ type RecallRestorer interface {
 }
 
 type OfflineMoveRecovery interface {
-	CheckStaging(context.Context) error
+	RecoverUploadsOffline(context.Context, map[string]string) error
 	RecoverOffline(context.Context, string, index.Key) error
 	RecoverStagedOffline(context.Context, string, index.Key) error
 }
@@ -43,8 +43,8 @@ func (r *StartupReconciler) Reconcile(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := r.Mover.CheckStaging(ctx); err != nil {
-		return fmt.Errorf("check Tier 2 staging before mount: %w", err)
+	if err := r.Mover.RecoverUploadsOffline(ctx, r.Roots); err != nil {
+		return fmt.Errorf("recover Tier 2 staging before mount: %w", err)
 	}
 	pending, err := r.Index.InFlightMoves()
 	if err != nil {

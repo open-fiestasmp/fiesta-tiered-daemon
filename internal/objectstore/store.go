@@ -44,6 +44,14 @@ type Manifest struct {
 	Files        []File `json:"files"`
 }
 
+// UploadStage identifies an unpublished transfer without trusting its contents.
+type UploadStage struct {
+	Name         string
+	Key          index.Key
+	BundleSHA256 string
+	Empty        bool
+}
+
 type Prepared struct {
 	Path     string
 	Manifest Manifest
