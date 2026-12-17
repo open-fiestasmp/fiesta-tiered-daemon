@@ -31,6 +31,58 @@ func openTestStoreWithOptions(t *testing.T, options Options) *Store {
 	return store
 }
 
+func TestTier2LimitRequiresExplicitPolicyAndMatchingIndex(t *testing.T) {
+	for _, limit := range []int64{-1, 1, Tier2HardLimit + 1, 79_999_999_999, 100_000_000_001} {
+		if _, err := Tier2LimitsFor(limit); err == nil {
+			t.Fatalf("accepted limit %d", limit)
+		}
+	}
+	for _, limit := range []int64{0, Tier2HardLimit, 80_000_000_000, 100_000_000_000} {
+		limits, err := Tier2LimitsFor(limit)
+		if err != nil || (limit >= 80_000_000_000 && (limits.Hard != limit || limits.High != limit-5_000_000_000)) ||
+			(limit < 80_000_000_000 && (limits.Hard != Tier2HardLimit || limits.High != Tier2HighWater)) {
+			t.Fatalf("limit %d: %+v, %v", limit, limits, err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "index.db")
+	limits, _ := Tier2LimitsFor(80_000_000_000)
+	store, err := OpenWithOptions(path, Options{Tier2LimitBytes: limits.Hard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err == nil {
+		t.Fatal("accepted a different policy")
+	}
+	if err := store.ConfigureQuota(USA, limits.Hard, limits.High, 0); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "within", limits.High, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "over", 1, false, now); !errors.Is(err, ErrHighWater) {
+		t.Fatalf("over high-water: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if wrong, err := Open(path); err == nil {
+		wrong.Close()
+		t.Fatal("opened an index under the wrong policy")
+	}
+	store, err = OpenWithOptions(path, Options{Tier2LimitBytes: limits.Hard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if quota, err := store.GetQuota(USA); err != nil || quota.ReservedBytes != limits.High {
+		t.Fatalf("quota after reopen: %+v, %v", quota, err)
+	}
+}
+
 func testRegion(x, z int64, bytes int64) Region {
 	now := time.Unix(1_800_000_000, 0)
 	return Region{

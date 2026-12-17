@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -84,6 +85,15 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 		Backing:      map[string]string{}, Visible: map[string]string{}, Remote: remote, AccountRoot: account,
 		MinFreeBytes: 15 << 30, AllowPilot: true,
 	}
+	if raw := os.Getenv("FIESTA_TEST_TIER2_LIMIT_BYTES"); raw != "" {
+		cfg.Tier2LimitBytes, err = strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := index.Tier2LimitsFor(cfg.Tier2LimitBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, dir := range []string{server, cfg.StateDirectory, cfg.StagingRoot, cfg.ControlDirectory} {
 		mkdir(dir)
 	}
@@ -99,7 +109,7 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 	}
 	write(cfg.ChunkyLock, nil)
 	write(filepath.Join(cfg.ControlDirectory, "control.lock"), nil)
-	db, err := index.Open(filepath.Join(cfg.StateDirectory, "region-index.db"))
+	db, err := index.OpenWithOptions(filepath.Join(cfg.StateDirectory, "region-index.db"), index.Options{Tier2LimitBytes: cfg.Tier2LimitBytes})
 	if err != nil {
 		t.Fatal(err)
 	}

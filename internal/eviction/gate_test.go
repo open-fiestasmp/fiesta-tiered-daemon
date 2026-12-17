@@ -1,6 +1,7 @@
 package eviction
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,16 +13,42 @@ import (
 const quotaStatusFixture = "Quotas on /srv/fiesta:\n  Enabled: yes\n  Mode: squota\n  Inconsistent: no\n  Override limits: no\n"
 
 func quotaProof(at time.Time, used string) osquota.Proof {
-	output := "qgroupid rfer excl max_rfer max_excl path\n0/256 " + used + " " + used + " 30000000000 none /srv/fiesta\n"
+	return quotaProofWithLimit(at, used, index.Tier2HardLimit)
+}
+
+func quotaProofWithLimit(at time.Time, used string, limit int64) osquota.Proof {
+	output := fmt.Sprintf("qgroupid rfer excl max_rfer max_excl path\n0/256 %s %s %d none /srv/fiesta\n", used, used, limit)
 	subvolume, err := osquota.ParseBtrfsSubvolume("/srv/fiesta", "256", "Subvolume ID: 256\n", "256")
 	if err != nil {
 		panic(err)
 	}
-	proof, err := osquota.ParseBtrfsSimpleQuota(quotaStatusFixture, output, subvolume, index.Tier2HardLimit, at)
+	proof, err := osquota.ParseBtrfsSimpleQuota(quotaStatusFixture, output, subvolume, limit, at)
 	if err != nil {
 		panic(err)
 	}
 	return proof
+}
+
+func TestEvaluateRequiresExplicitMatchingLargerQuota(t *testing.T) {
+	candidate, evidence := validInputs()
+	limits, _ := index.Tier2LimitsFor(80_000_000_000)
+	evidence.Tier2HardLimit, evidence.Tier2HighWater = limits.Hard, limits.High
+	evidence.OSQuota = quotaProofWithLimit(evidence.Now.Add(-time.Second), "20000000000", limits.Hard)
+	if Evaluate(candidate, evidence).Eligible {
+		t.Fatal("accepted a larger quota without explicit configuration")
+	}
+	evidence.ConfiguredTier2Limit = limits.Hard
+	if decision := Evaluate(candidate, evidence); !decision.Eligible {
+		t.Fatalf("matching quota denied: %+v", decision)
+	}
+	evidence.OSQuota = quotaProof(evidence.Now.Add(-time.Second), "20000000000")
+	if Evaluate(candidate, evidence).Eligible {
+		t.Fatal("accepted an OS quota for the wrong limit")
+	}
+	evidence.ConfiguredTier2Limit = 79_000_000_000
+	if Evaluate(candidate, evidence).Eligible {
+		t.Fatal("accepted an invalid configured quota")
+	}
 }
 
 func validInputs() (Candidate, Evidence) {

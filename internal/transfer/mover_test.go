@@ -21,14 +21,27 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
 
-func moverQuotaProof(t *testing.T) (osquota.Proof, sftptransport.Config) {
+func moverQuotaProof(t *testing.T, limit int64) (osquota.Proof, sftptransport.Config) {
 	t.Helper()
-	config := testutil.QuotaServer(t, "/srv/fiesta", index.Tier2HardLimit)
-	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(context.Background(), config, "/srv/fiesta", index.Tier2HardLimit)
+	config := testutil.QuotaServer(t, "/srv/fiesta", limit)
+	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(context.Background(), config, "/srv/fiesta", limit)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return proof, config
+}
+
+func TestMoveWithExplicitLargerQuota(t *testing.T) {
+	fixture := newMoveFixtureWithLimit(t, 80_000_000_000)
+	fixture.mover.Source = FilesystemSourceRemover{}
+	result, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key)
+	if err != nil || result.State != index.Warm {
+		t.Fatalf("move: %+v, %v", result, err)
+	}
+	quota, err := fixture.db.GetQuota(index.USA)
+	if err != nil || quota.HardLimit != 80_000_000_000 || quota.HighWater != 75_000_000_000 {
+		t.Fatalf("quota: %+v, %v", quota, err)
+	}
 }
 
 func TestMovePublishesVerifiedMarkerBeforeRemovingSource(t *testing.T) {
@@ -328,7 +341,16 @@ type moveFixture struct {
 
 func newMoveFixture(t *testing.T) *moveFixture {
 	t.Helper()
-	proof, config := moverQuotaProof(t)
+	return newMoveFixtureWithLimit(t, 0)
+}
+
+func newMoveFixtureWithLimit(t *testing.T, limit int64) *moveFixture {
+	t.Helper()
+	limits, err := index.Tier2LimitsFor(limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, config := moverQuotaProof(t, limits.Hard)
 	now := time.Now().UTC()
 	key := index.Key{Dimension: "overworld", RegionX: 0, RegionZ: 0}
 	root := filepath.Join(t.TempDir(), "world")
@@ -340,7 +362,7 @@ func newMoveFixture(t *testing.T) *moveFixture {
 		t.Fatal(err)
 	}
 	dbPath := filepath.Join(t.TempDir(), "index", "region_index.db")
-	db, err := index.Open(dbPath)
+	db, err := index.OpenWithOptions(dbPath, index.Options{Tier2LimitBytes: limit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -364,7 +386,7 @@ func newMoveFixture(t *testing.T) *moveFixture {
 	if err := db.InsertLocal(region); err != nil {
 		t.Fatal(err)
 	}
-	if err := db.ConfigureQuota(index.USA, index.Tier2HardLimit, index.Tier2HighWater, 0); err != nil {
+	if err := db.ConfigureQuota(index.USA, limits.Hard, limits.High, 0); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.ReconcileExternalUsage(index.USA, 0, now.Add(-time.Second)); err != nil {

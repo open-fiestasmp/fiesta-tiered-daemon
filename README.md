@@ -124,7 +124,7 @@ The coordinator requires a quota proof bound to the same pinned host, account, a
 ## Blockers before a production trial
 
 - Read-only capacity checks on 2026-12-12 found limited headroom on the shared USA filesystem after preserving the 15 GiB free-space reserve. No Fiesta-specific allocation is verified; recheck before any transfer and require room for the complete candidate bundle.
-- The prototype uses a 30 GB Tier 2 hard cap and a 28 GB high-water mark. Before each upload, the SFTP store requires the server's `statvfs` extension and preserves a 15 GiB free-space reserve; uploads are serialized within one store instance. The SFTP store also requires a fresh pinned SSH proof of the dedicated account subvolume and its 30 GB hard limit before creating a stage. The OS quota must cover the shared Fiesta account's proxy, queue, backups, staging, and offload files together. The account must be configured to keep all those files in the subvolume.
+- The prototype defaults to a 30 GB Tier 2 hard cap and a 28 GB high-water mark. Before each upload, the SFTP store requires the server's `statvfs` extension and preserves a 15 GiB free-space reserve; uploads are serialized within one store instance. The SFTP store also requires a fresh pinned SSH proof of the dedicated account subvolume and its configured hard limit before creating a stage. The OS quota must cover the shared Fiesta account's proxy, queue, backups, staging, and offload files together. The account must be configured to keep all those files in the subvolume.
 - Before any transfer, the usage sample must cover all Fiesta-owned data sharing the USA disk, including proxy, queue, backups, object storage, and Git staging. The remote filesystem is shared and no Fiesta-specific OS quota has been verified, so production offload remains disabled.
 - No retained check verifies a WireGuard path between the India and USA nodes.
 - The catalog and recall installer are exercised with an isolated SQLite index, object store and disposable FUSE mount. They are not wired to a production process or live remote transport.
@@ -235,10 +235,17 @@ The optional `host_key_algorithm` selects the pinned key type when the server
 offers multiple keys. Use the key type from the trusted host-key record, such as
 `ssh-ed25519` or `ecdsa-sha2-nistp256`. Without it, the client prefers Ed25519.
 The fingerprint must still match the negotiated key exactly.
+The runtime, bootstrap and quota checker also accept `tier2_limit_bytes`.
+Omitting it selects 30,000,000,000 bytes with a 28,000,000,000-byte high-water
+mark. After the host owner approves a larger allocation and the matching
+dedicated OS quota is provisioned, the setting may be 80–100 billion bytes.
+The high-water mark is 5 billion bytes below that limit. Use the same setting
+for all three tools. Existing indexes with a different policy are rejected;
+changing an allocation requires a separately reviewed index migration.
 Keep this file and the SSH identity outside the repository. Obtain the host
 fingerprint and approved account subvolume from the host owner. The command
 runs read-only checks over pinned SSH and exits nonzero if it cannot verify
-the dedicated subvolume, its 30,000,000,000-byte simple quota, or the Tier 2
+the dedicated subvolume, its configured simple quota, or the Tier 2
 root. It prints a JSON result with the measured limit and usage on success.
 
 The account subvolume must contain all Fiesta-managed data, including proxy,

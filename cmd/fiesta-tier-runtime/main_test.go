@@ -44,6 +44,11 @@ func TestPrivateConfig(t *testing.T) {
 	if cfg.Automatic != nil {
 		t.Fatal("automatic transfers enabled by default")
 	}
+	write(`{"tier2_limit_bytes":80000000000}`, 0600)
+	cfg, err = readConfig(path)
+	if err != nil || cfg.Tier2LimitBytes != 80_000_000_000 || cfg.AllowPilot {
+		t.Fatalf("quota config: %+v %v", cfg, err)
+	}
 	write(`{"allow_pilot":true,"automatic":{"target_free_bytes":17179869184,"interval_seconds":900}}`, 0600)
 	cfg, err = readConfig(path)
 	if err != nil || cfg.Automatic == nil || cfg.Automatic.TargetFreeBytes != 16<<30 || cfg.Automatic.IntervalSeconds != 900 {

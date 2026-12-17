@@ -25,6 +25,7 @@ type config struct {
 	ChunkyLock       string            `json:"chunky_lock"`
 	PaperService     string            `json:"paper_service"`
 	Roots            map[string]string `json:"roots"`
+	Tier2LimitBytes  int64             `json:"tier2_limit_bytes"`
 }
 
 func readConfig(path string) (config, error) {
@@ -71,6 +72,9 @@ func realDirectory(path string) error {
 }
 
 func validate(cfg config) error {
+	if _, err := index.Tier2LimitsFor(cfg.Tier2LimitBytes); err != nil {
+		return err
+	}
 	for _, dir := range []string{cfg.StateDirectory, cfg.ControlDirectory} {
 		if err := realDirectory(dir); err != nil {
 			return err
@@ -125,7 +129,7 @@ func run(ctx context.Context, path string, output io.Writer) (err error) {
 	if err != nil {
 		return err
 	}
-	db, openErr := index.Open(filepath.Join(cfg.StateDirectory, "region-index.db"))
+	db, openErr := index.OpenWithOptions(filepath.Join(cfg.StateDirectory, "region-index.db"), index.Options{Tier2LimitBytes: cfg.Tier2LimitBytes})
 	if err := errors.Join(openErr, permit.Close()); err != nil {
 		if db != nil {
 			_ = db.Close()

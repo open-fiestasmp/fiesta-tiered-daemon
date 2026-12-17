@@ -57,6 +57,7 @@ type Evidence struct {
 	GitStagingBytes        int64
 	Tier2HardLimit         int64
 	Tier2HighWater         int64
+	ConfiguredTier2Limit   int64
 	OSQuota                osquota.Proof
 	OSQuotaPath            string
 	ChunkyBarrierAt        time.Time
@@ -72,6 +73,7 @@ type Decision struct {
 // passes the dry-run gates. It does not collect evidence or mutate any state.
 func Evaluate(candidate Candidate, evidence Evidence) Decision {
 	var reasons []string
+	limits, limitsErr := index.Tier2LimitsFor(evidence.ConfiguredTier2Limit)
 	if !accessCold(candidate.LastAccessed, evidence) {
 		reasons = append(reasons, "region is not verified idle beyond the configured TTL")
 	}
@@ -123,7 +125,7 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 	}
 	if !fresh(evidence.Now, evidence.QuotaMeasuredAt) || !evidence.QuotaVerified {
 		reasons = append(reasons, "Tier 2 quota measurement is missing, stale, or unverified")
-	} else if evidence.Tier2HardLimit != index.Tier2HardLimit || evidence.Tier2HighWater != index.Tier2HighWater || evidence.Tier2UsedBytes < 0 || evidence.Tier2ReservedBytes < 0 || evidence.GitStagingBytes < 0 {
+	} else if limitsErr != nil || evidence.Tier2HardLimit != limits.Hard || evidence.Tier2HighWater != limits.High || evidence.Tier2UsedBytes < 0 || evidence.Tier2ReservedBytes < 0 || evidence.GitStagingBytes < 0 {
 		reasons = append(reasons, "shared Tier 2 quota does not match the enforced limits or has invalid usage")
 	} else {
 		usage := []int64{evidence.Tier2UsedBytes, evidence.Tier2ReservedBytes, evidence.GitStagingBytes, candidate.BundleBytes}
@@ -138,7 +140,7 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 		reasons = append(reasons, "OS-enforced Tier 2 quota measurement is missing, stale, or unverified")
 	} else if evidence.OSQuota.Path() != evidence.OSQuotaPath {
 		reasons = append(reasons, "OS-enforced Tier 2 quota does not match the configured subvolume path")
-	} else if evidence.OSQuota.LimitBytes() != index.Tier2HardLimit || evidence.OSQuota.UsedBytes() < 0 {
+	} else if limitsErr != nil || evidence.OSQuota.LimitBytes() != limits.Hard || evidence.OSQuota.UsedBytes() < 0 {
 		reasons = append(reasons, "OS-enforced Tier 2 quota does not match the hard limit or has invalid usage")
 	} else if exceeds(evidence.OSQuota.LimitBytes(), evidence.OSQuota.UsedBytes(), candidate.BundleBytes) {
 		reasons = append(reasons, "OS-enforced Tier 2 quota would be exceeded")

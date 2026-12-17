@@ -18,6 +18,15 @@ paper_jar=$(realpath -e -- "$3")
 repo=$(cd "$(dirname "$0")/.." && pwd)
 local_root=$(realpath -e -- "${FIESTA_TEST_LOCAL_ROOT:-$(dirname "$repo")}")
 [[ $local_root != / && -d $local_root ]] || { echo 'Invalid local test root' >&2; exit 2; }
+limit=${FIESTA_TEST_TIER2_LIMIT_BYTES:-30000000000}
+case "$limit" in
+  30000000000|80000000000|100000000000) ;;
+  *) echo 'Invalid disposable Tier 2 limit' >&2; exit 2 ;;
+esac
+if [[ $limit != 30000000000 && ${FIESTA_RUNTIME_ONLY:-} != 1 ]]; then
+  echo 'Larger quota tests require the runtime-only fixture' >&2
+  exit 2
+fi
 root=$(mktemp -d /tmp/fiesta-tier-e2e.XXXXXXXX)
 disk=$(mktemp "$local_root/.fiesta-tier-disk.XXXXXXXX")
 mounted=0
@@ -49,7 +58,7 @@ mount -o loop "$disk" "$root/mount"
 mounted=1
 btrfs quota enable --simple "$root/mount"
 btrfs subvolume create "$root/mount/account" >/dev/null
-btrfs qgroup limit 30000000000 "$root/mount/account"
+btrfs qgroup limit "$limit" "$root/mount/account"
 mkdir "$root/mount/account/regions"
 ssh-keygen -q -t ed25519 -N '' -f "$root/host"
 ssh-keygen -q -t ed25519 -N '' -f "$root/client"
@@ -97,6 +106,7 @@ else:
     raise SystemExit('disposable sshd did not start')
 PY
 export FIESTA_TEST_FUSE=1 FIESTA_TEST_PAPER_JAR="$paper_jar" FIESTA_TEST_QUOTA_SFTP=1
+export FIESTA_TEST_TIER2_LIMIT_BYTES="$limit"
 export FIESTA_TEST_LOCAL_ROOT="$local_root" FIESTA_TEST_SFTP_ADDRESS="127.0.0.1:$port"
 export FIESTA_TEST_SFTP_USER=root FIESTA_TEST_SFTP_IDENTITY="$root/client"
 export FIESTA_TEST_SFTP_FINGERPRINT="$(ssh-keygen -lf "$root/host.pub" -E sha256 | awk '{print $2}')"

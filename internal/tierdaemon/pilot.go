@@ -76,8 +76,9 @@ func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.D
 	if size == 0 {
 		return transfer.Result{}, errors.New("pilot bundle is empty")
 	}
+	limits := r.index.Tier2Limits()
 	if _, err := r.index.GetQuota(index.USA); errors.Is(err, index.ErrNotFound) {
-		if err := r.index.ConfigureQuota(index.USA, index.Tier2HardLimit, index.Tier2HighWater, 0); err != nil {
+		if err := r.index.ConfigureQuota(index.USA, limits.Hard, limits.High, 0); err != nil {
 			return transfer.Result{}, err
 		}
 	} else if err != nil {
@@ -95,7 +96,7 @@ func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.D
 	}
 	paper := &transfer.PaperGuard{ControlDirectory: r.cfg.ControlDirectory, Dimension: key.Dimension,
 		VisibleRoot: r.cfg.Visible[key.Dimension], BackingRoot: r.cfg.Backing[key.Dimension], Roots: roots}
-	guard := &transfer.RemoteQuotaGuard{Transport: r.cfg.Remote, AccountRoot: r.cfg.AccountRoot,
+	guard := &transfer.RemoteQuotaGuard{Transport: r.cfg.Remote, AccountRoot: r.cfg.AccountRoot, Tier2LimitBytes: limits.Hard,
 		Base: &transfer.ChunkyGuard{Lock: r.chunky, Base: &transfer.DescriptorGuard{Base: paper, Mounts: mounts}}}
 	var paths []string
 	for _, file := range files {

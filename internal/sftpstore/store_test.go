@@ -78,6 +78,31 @@ func TestPutCountsAllRemoteAccountUsageAgainstThirtyGB(t *testing.T) {
 	}
 }
 
+func TestPutUsesExplicitLimitAndHighWater(t *testing.T) {
+	limits, _ := index.Tier2LimitsFor(80_000_000_000)
+	for _, tc := range []struct {
+		name  string
+		used  int64
+		allow bool
+	}{{"available", 0, true}, {"at high water", limits.High, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			source, key, _ := fixture(t)
+			config := testutil.QuotaServerWithUsage(t, "/srv/fiesta", limits.Hard, tc.used)
+			remote := &localRemote{root: t.TempDir()}
+			if err := os.MkdirAll(remote.local(config.Root), 0700); err != nil {
+				t.Fatal(err)
+			}
+			store := newStore(config.Root, func(context.Context) (remoteFS, error) { return remote, nil })
+			store.quotaConfig, store.authority, store.accountRoot = &config, config.Authority(), "/srv/fiesta"
+			store.tier2Limits = limits
+			_, err := store.Put(context.Background(), source, key)
+			if (err == nil) != tc.allow {
+				t.Fatalf("put: %v, allowed %v", err, tc.allow)
+			}
+		})
+	}
+}
+
 type localRemote struct {
 	root                     string
 	freeBytes                uint64

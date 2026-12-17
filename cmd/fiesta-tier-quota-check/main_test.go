@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,9 +14,22 @@ import (
 )
 
 func TestCheckUsesPinnedRemoteQuota(t *testing.T) {
-	transport := testutil.QuotaServer(t, "/srv/fiesta", index.Tier2HardLimit)
+	for _, limit := range []int64{0, 80_000_000_000} {
+		t.Run(fmt.Sprint(limit), func(t *testing.T) {
+			testCheckUsesPinnedRemoteQuota(t, limit)
+		})
+	}
+}
+
+func testCheckUsesPinnedRemoteQuota(t *testing.T, limit int64) {
+	t.Helper()
+	limits, err := index.Tier2LimitsFor(limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := testutil.QuotaServer(t, "/srv/fiesta", limits.Hard)
 	cfg := config{Address: transport.Address, Username: transport.Username, IdentityFile: transport.IdentityFile,
-		HostKeySHA256: transport.HostKeySHA256, AccountRoot: "/srv/fiesta", TierRoot: transport.Root}
+		HostKeySHA256: transport.HostKeySHA256, AccountRoot: "/srv/fiesta", TierRoot: transport.Root, Tier2LimitBytes: limit}
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -34,7 +48,7 @@ func TestCheckUsesPinnedRemoteQuota(t *testing.T) {
 		UsedBytes  int64 `json:"used_bytes"`
 	}
 	if err := json.Unmarshal(output.Bytes(), &result); err != nil || !result.Verified ||
-		result.LimitBytes != index.Tier2HardLimit || result.UsedBytes != 1024 {
+		result.LimitBytes != limits.Hard || result.UsedBytes != 1024 {
 		t.Fatalf("unexpected result %s: %v", output.String(), err)
 	}
 }

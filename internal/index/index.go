@@ -50,14 +50,32 @@ const Tier2HighWater int64 = 28_000_000_000
 const Tier3HardLimit int64 = 3_000_000_000_000
 const ExternalUsageFreshness = 60 * time.Second
 
-func validateTier2Limits(tier Tier, hard, high int64) error {
-	if tier == USA && (hard != Tier2HardLimit || high != Tier2HighWater) {
+type Tier2Limits struct {
+	Hard int64
+	High int64
+}
+
+// Tier2LimitsFor defaults to the temporary 30 GB allocation. Larger
+// allocations require an explicit setting and a matching OS quota proof.
+func Tier2LimitsFor(hard int64) (Tier2Limits, error) {
+	switch {
+	case hard == 0 || hard == Tier2HardLimit:
+		return Tier2Limits{Tier2HardLimit, Tier2HighWater}, nil
+	case hard >= 80_000_000_000 && hard <= 100_000_000_000:
+		return Tier2Limits{hard, hard - 5_000_000_000}, nil
+	default:
+		return Tier2Limits{}, errors.New("Tier 2 limit must be 30 GB or explicitly approved between 80 and 100 GB")
+	}
+}
+
+func validateTier2Limits(tier Tier, hard, high int64, limits Tier2Limits) error {
+	if tier == USA && (hard != limits.Hard || high != limits.High) {
 		return errors.New("Tier 2 quota must use the configured hard limit and high-water mark")
 	}
 	return nil
 }
 
-func checkTier2Limits(tx *sql.Tx, tier Tier) error {
+func (s *Store) checkTier2Limits(tx *sql.Tx, tier Tier) error {
 	if tier != USA {
 		return nil
 	}
@@ -68,7 +86,7 @@ func checkTier2Limits(tx *sql.Tx, tier Tier) error {
 		}
 		return err
 	}
-	return validateTier2Limits(tier, hard, high)
+	return validateTier2Limits(tier, hard, high, s.tier2Limits)
 }
 
 type Key struct {
@@ -123,6 +141,7 @@ type Retirement struct {
 type Store struct {
 	db           *sql.DB
 	tier3Enabled bool
+	tier2Limits  Tier2Limits
 }
 
 func Open(path string) (*Store, error) {
@@ -130,10 +149,15 @@ func Open(path string) (*Store, error) {
 }
 
 type Options struct {
-	Tier3Enabled bool
+	Tier3Enabled    bool
+	Tier2LimitBytes int64
 }
 
 func OpenWithOptions(path string, options Options) (*Store, error) {
+	limits, err := Tier2LimitsFor(options.Tier2LimitBytes)
+	if err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("index path must be absolute")
 	}
@@ -148,15 +172,25 @@ func OpenWithOptions(path string, options Options) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
-	store := &Store{db: db, tier3Enabled: options.Tier3Enabled}
+	store := &Store{db: db, tier3Enabled: options.Tier3Enabled, tier2Limits: limits}
 	if err := store.init(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if quota, err := store.GetQuota(USA); err == nil {
+		if err := validateTier2Limits(USA, quota.HardLimit, quota.HighWater, limits); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	} else if !errors.Is(err, ErrNotFound) {
 		_ = db.Close()
 		return nil, err
 	}
 	return store, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error             { return s.db.Close() }
+func (s *Store) Tier2Limits() Tier2Limits { return s.tier2Limits }
 
 func (s *Store) init() error {
 	for _, statement := range []string{
@@ -733,7 +767,7 @@ func (s *Store) readyMove(key Key, destination Tier, storedBytes int64, sha256, 
 		return err
 	}
 	defer tx.Rollback()
-	if err := checkTier2Limits(tx, destination); err != nil {
+	if err := s.checkTier2Limits(tx, destination); err != nil {
 		return err
 	}
 	var reservedTier int
@@ -1057,7 +1091,7 @@ func (s *Store) ConfigureQuota(tier Tier, hardLimit, highWater, observedBytes in
 	if tier < India || tier > Drive || hardLimit <= 0 || highWater < 0 || highWater > hardLimit || observedBytes < 0 {
 		return errors.New("invalid quota configuration or observed usage")
 	}
-	if err := validateTier2Limits(tier, hardLimit, highWater); err != nil {
+	if err := validateTier2Limits(tier, hardLimit, highWater, s.tier2Limits); err != nil {
 		return err
 	}
 	if tier == Drive && (hardLimit != Tier3HardLimit || highWater != Tier3HardLimit) {
@@ -1206,7 +1240,7 @@ func (s *Store) TryReserve(tier Tier, id string, bytes int64, critical bool, at 
 		return err
 	}
 	defer tx.Rollback()
-	if err := checkTier2Limits(tx, tier); err != nil {
+	if err := s.checkTier2Limits(tx, tier); err != nil {
 		return err
 	}
 	if tier == USA || tier == Drive {
@@ -1271,7 +1305,7 @@ func (s *Store) CommitReservation(id string, actualBytes int64) error {
 	if actualBytes > reserved {
 		return ErrHardLimit
 	}
-	if err := checkTier2Limits(tx, Tier(tier)); err != nil {
+	if err := s.checkTier2Limits(tx, Tier(tier)); err != nil {
 		return err
 	}
 	result, err := tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes+?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=? AND used_bytes+external_bytes+(reserved_bytes-?)+?<=hard_limit`, actualBytes, reserved, tier, reserved, reserved, actualBytes)

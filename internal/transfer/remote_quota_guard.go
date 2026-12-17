@@ -14,9 +14,10 @@ import (
 
 // RemoteQuotaGuard collects the OS quota from the pinned Tier 2 host.
 type RemoteQuotaGuard struct {
-	Base        Guard
-	Transport   sftptransport.Config
-	AccountRoot string
+	Base            Guard
+	Transport       sftptransport.Config
+	AccountRoot     string
+	Tier2LimitBytes int64
 }
 
 func (g *RemoteQuotaGuard) Acquire(ctx context.Context, key index.Key, paths []string) (Permit, error) {
@@ -27,7 +28,11 @@ func (g *RemoteQuotaGuard) Acquire(ctx context.Context, key index.Key, paths []s
 		return nil, err
 	}
 	// Measure before blocking admissions or holding FUSE and Chunky locks.
-	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, g.Transport, g.AccountRoot, index.Tier2HardLimit)
+	limits, err := index.Tier2LimitsFor(g.Tier2LimitBytes)
+	if err != nil {
+		return nil, err
+	}
+	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, g.Transport, g.AccountRoot, limits.Hard)
 	if err != nil {
 		return nil, fmt.Errorf("collect remote Tier 2 quota: %w", err)
 	}
@@ -60,7 +65,11 @@ func (p *remoteQuotaPermit) Snapshot(ctx context.Context) (eviction.Evidence, er
 	return evidence, nil
 }
 
-func verifyRemoteQuota(store Tier2Store, evidence eviction.Evidence, now time.Time) error {
+func verifyRemoteQuota(store Tier2Store, evidence eviction.Evidence, now time.Time, limits index.Tier2Limits) error {
+	configured, err := index.Tier2LimitsFor(limits.Hard)
+	if err != nil || configured != limits {
+		return errors.New("invalid configured Tier 2 limits")
+	}
 	remote, ok := store.(interface {
 		RemoteLocation() (string, string, string)
 	})
@@ -74,7 +83,7 @@ func verifyRemoteQuota(store Tier2Store, evidence eviction.Evidence, now time.Ti
 	}
 	at := evidence.OSQuota.MeasuredAt()
 	if at.IsZero() || at.After(now) || now.Sub(at) > eviction.FreshEvidenceAge ||
-		evidence.OSQuota.LimitBytes() != index.Tier2HardLimit {
+		evidence.OSQuota.LimitBytes() != limits.Hard {
 		return errors.New("remote quota proof is stale or has the wrong limit")
 	}
 	return nil

@@ -41,6 +41,7 @@ type Config struct {
 	Backing, Visible                                                        map[string]string
 	Remote                                                                  sftptransport.Config
 	AccountRoot                                                             string
+	Tier2LimitBytes                                                         int64
 	MinFreeBytes                                                            uint64
 	AllowPilot                                                              bool
 	Automatic                                                               *AutomaticConfig
@@ -101,10 +102,16 @@ func Start(ctx context.Context, cfg Config) (*Runtime, error) {
 func productionDependencies() dependencies {
 	return dependencies{
 		quota: func(ctx context.Context, c Config) error {
-			_, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, c.Remote, c.AccountRoot, index.Tier2HardLimit)
+			limits, err := index.Tier2LimitsFor(c.Tier2LimitBytes)
+			if err != nil {
+				return err
+			}
+			_, err = osquota.CollectRemoteBtrfsSimpleQuota(ctx, c.Remote, c.AccountRoot, limits.Hard)
 			return err
 		},
-		store: func(c Config) (remoteStore, error) { return sftpstore.New(c.Remote, c.AccountRoot) },
+		store: func(c Config) (remoteStore, error) {
+			return sftpstore.NewWithLimit(c.Remote, c.AccountRoot, c.Tier2LimitBytes)
+		},
 		offline: func(ctx context.Context, g *transfer.OfflinePaperGuard) (offlineSession, error) {
 			return g.Begin(ctx)
 		},
@@ -168,7 +175,7 @@ func start(ctx context.Context, cfg Config, deps dependencies) (_ *Runtime, err 
 	if err := privateDatabase(indexPath); err != nil {
 		return fail(err)
 	}
-	r.index, err = index.Open(indexPath)
+	r.index, err = index.OpenWithOptions(indexPath, index.Options{Tier2LimitBytes: cfg.Tier2LimitBytes})
 	if err != nil {
 		return fail(err)
 	}
@@ -350,6 +357,9 @@ func requireNoStages(root string) error {
 }
 
 func validate(c Config) error {
+	if _, err := index.Tier2LimitsFor(c.Tier2LimitBytes); err != nil {
+		return err
+	}
 	if len(c.Backing) != len(dimensions) || len(c.Visible) != len(dimensions) ||
 		c.PaperService == "" || c.MinFreeBytes < 15<<30 ||
 		!filepath.IsAbs(c.ChunkyLock) || filepath.Clean(c.ChunkyLock) != c.ChunkyLock {

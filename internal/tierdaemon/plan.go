@@ -65,7 +65,8 @@ func (r *Runtime) Plan(ctx context.Context, targetFree uint64) (Plan, error) {
 	}
 	quota, err := r.index.GetQuota(index.USA)
 	if errors.Is(err, index.ErrNotFound) {
-		quota = index.Quota{HardLimit: index.Tier2HardLimit, HighWater: index.Tier2HighWater}
+		limits := r.index.Tier2Limits()
+		quota = index.Quota{HardLimit: limits.Hard, HighWater: limits.High}
 	} else if err != nil {
 		return Plan{}, err
 	}
@@ -74,7 +75,8 @@ func (r *Runtime) Plan(ctx context.Context, targetFree uint64) (Plan, error) {
 
 func buildPlan(db *index.Store, free, target, reserve uint64, q index.Quota, usage sftpstore.Usage, now time.Time) (Plan, error) {
 	plan := Plan{LocalFreeBytes: free, TargetFreeBytes: target, RemoteMeasured: true, Candidates: []Candidate{}}
-	if target < reserve || q.HardLimit != index.Tier2HardLimit || q.HighWater != index.Tier2HighWater ||
+	limits := db.Tier2Limits()
+	if target < reserve || q.HardLimit != limits.Hard || q.HighWater != limits.High ||
 		q.ReservedBytes < 0 || usage.Tier2LogicalBytes < 0 || usage.ExternalLogicalBytes < 0 ||
 		usage.MeasuredAt.IsZero() || usage.MeasuredAt.After(now) || now.Sub(usage.MeasuredAt) > index.ExternalUsageFreshness {
 		return Plan{}, errors.New("invalid or stale capacity evidence")

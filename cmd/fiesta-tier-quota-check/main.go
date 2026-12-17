@@ -27,6 +27,7 @@ type config struct {
 	HostKeyAlgorithm string `json:"host_key_algorithm"`
 	AccountRoot      string `json:"account_root"`
 	TierRoot         string `json:"tier_root"`
+	Tier2LimitBytes  int64  `json:"tier2_limit_bytes"`
 }
 
 func readConfig(filename string) (config, error) {
@@ -70,7 +71,11 @@ func check(ctx context.Context, filename string, output io.Writer) error {
 		HostKeySHA256: cfg.HostKeySHA256, Root: cfg.TierRoot, ConnectTimeout: 5 * time.Second,
 		HostKeyAlgorithm: cfg.HostKeyAlgorithm,
 	}
-	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, transport, cfg.AccountRoot, index.Tier2HardLimit)
+	limits, err := index.Tier2LimitsFor(cfg.Tier2LimitBytes)
+	if err != nil {
+		return err
+	}
+	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, transport, cfg.AccountRoot, limits.Hard)
 	if err != nil {
 		return fmt.Errorf("remote quota could not be verified: %w", err)
 	}

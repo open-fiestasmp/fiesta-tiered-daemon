@@ -14,14 +14,19 @@ import (
 // subvolume must cover every Fiesta-managed file on the quota host. Remote
 // hosts require an authenticated collector on that host.
 type QuotaGuard struct {
-	Base          Guard
-	SubvolumePath string
-	Runner        osquota.CommandRunner
+	Base            Guard
+	SubvolumePath   string
+	Runner          osquota.CommandRunner
+	Tier2LimitBytes int64
 }
 
 func (g *QuotaGuard) Acquire(ctx context.Context, key index.Key, paths []string) (Permit, error) {
 	if g == nil || g.Base == nil || g.SubvolumePath == "" {
 		return nil, errors.New("base guard and quota subvolume are required")
+	}
+	limits, err := index.Tier2LimitsFor(g.Tier2LimitBytes)
+	if err != nil {
+		return nil, err
 	}
 	permit, err := g.Base.Acquire(ctx, key, paths)
 	if err != nil {
@@ -34,13 +39,14 @@ func (g *QuotaGuard) Acquire(ctx context.Context, key index.Key, paths []string)
 	if runner == nil {
 		runner = osquota.ExecRunner{}
 	}
-	return &quotaPermit{Permit: permit, path: g.SubvolumePath, runner: runner}, nil
+	return &quotaPermit{Permit: permit, path: g.SubvolumePath, runner: runner, limit: limits.Hard}, nil
 }
 
 type quotaPermit struct {
 	Permit
 	path   string
 	runner osquota.CommandRunner
+	limit  int64
 }
 
 func (p *quotaPermit) Snapshot(ctx context.Context) (eviction.Evidence, error) {
@@ -48,7 +54,7 @@ func (p *quotaPermit) Snapshot(ctx context.Context) (eviction.Evidence, error) {
 	if err != nil {
 		return eviction.Evidence{}, err
 	}
-	proof, err := osquota.CollectBtrfsSimpleQuota(ctx, p.runner, p.path, index.Tier2HardLimit)
+	proof, err := osquota.CollectBtrfsSimpleQuota(ctx, p.runner, p.path, p.limit)
 	if err != nil {
 		return eviction.Evidence{}, fmt.Errorf("collect enforced Tier 2 quota: %w", err)
 	}

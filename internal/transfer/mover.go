@@ -21,6 +21,7 @@ import (
 var ErrNotIdle = errors.New("region did not pass the held eviction gate")
 
 type Index interface {
+	Tier2Limits() index.Tier2Limits
 	Get(index.Key) (index.Region, error)
 	HasRetirement(index.Key) (bool, error)
 	Manifest(index.Key) ([]index.BundleFile, error)
@@ -288,7 +289,7 @@ func (m *Mover) resumeReady(ctx context.Context, root string, region index.Regio
 	if err != nil {
 		return Result{}, fmt.Errorf("collect recovery evidence: %w", err)
 	}
-	if err := verifyRemoteQuota(m.Tier2, evidence, m.now()); err != nil {
+	if err := verifyRemoteQuota(m.Tier2, evidence, m.now(), m.Index.Tier2Limits()); err != nil {
 		return Result{}, err
 	}
 	current, err := m.Index.Get(key)
@@ -374,7 +375,7 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 	latest.FDScanVerified = latest.FDScanVerified && evidence.FDScanVerified
 	latest.OpenFDPaths = append(latest.OpenFDPaths, evidence.OpenFDPaths...)
 	evidence = latest
-	if err := verifyRemoteQuota(m.Tier2, evidence, m.now()); err != nil {
+	if err := verifyRemoteQuota(m.Tier2, evidence, m.now(), m.Index.Tier2Limits()); err != nil {
 		if begin {
 			return Result{}, abandon(err)
 		}
@@ -410,6 +411,7 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 	evidence.GitStagingBytes = quota.ExternalBytes
 	evidence.Tier2HardLimit = quota.HardLimit
 	evidence.Tier2HighWater = quota.HighWater
+	evidence.ConfiguredTier2Limit = m.Index.Tier2Limits().Hard
 	candidate := makeCandidate(key, current.LastAccessed, current.Pinned, currentFiles, paths, now)
 	idleTTL := m.idleTTL()
 	evidence.IdleTTL = idleTTL

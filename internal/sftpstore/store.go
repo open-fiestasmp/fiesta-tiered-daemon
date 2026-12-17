@@ -75,9 +75,18 @@ type Store struct {
 	accountRoot  string
 	open         openRemote
 	minFreeBytes int64
+	tier2Limits  index.Tier2Limits
 }
 
 func New(config sftptransport.Config, accountRoot string) (*Store, error) {
+	return NewWithLimit(config, accountRoot, 0)
+}
+
+func NewWithLimit(config sftptransport.Config, accountRoot string, hardLimit int64) (*Store, error) {
+	limits, err := index.Tier2LimitsFor(hardLimit)
+	if err != nil {
+		return nil, err
+	}
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
@@ -93,6 +102,7 @@ func New(config sftptransport.Config, accountRoot string) (*Store, error) {
 		return &sftpFS{session: session}, nil
 	})
 	store.minFreeBytes = 15 << 30
+	store.tier2Limits = limits
 	store.authority = config.Authority()
 	store.quotaConfig, store.accountRoot = &config, accountRoot
 	return store, nil
@@ -129,7 +139,8 @@ func (s *Store) CheckStaging(ctx context.Context) error {
 }
 
 func newStore(root string, open openRemote) *Store {
-	return &Store{root: root, open: open}
+	limits, _ := index.Tier2LimitsFor(0)
+	return &Store{root: root, open: open, tier2Limits: limits}
 }
 
 func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (result objectstore.Manifest, err error) {
@@ -189,13 +200,13 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 		return objectstore.Manifest{}, err
 	}
 	if s.quotaConfig != nil {
-		proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, *s.quotaConfig, s.accountRoot, index.Tier2HardLimit)
+		proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, *s.quotaConfig, s.accountRoot, s.tier2Limits.Hard)
 		if err != nil {
 			return objectstore.Manifest{}, fmt.Errorf("verify remote quota before upload: %w", err)
 		}
 		if proof.Authority() != s.authority || proof.TierRoot() != s.root || proof.Path() != s.accountRoot ||
-			proof.UsedBytes() > index.Tier2HighWater-int64(UploadHeadroomBytes) ||
-			manifest.RawBytes > index.Tier2HighWater-int64(UploadHeadroomBytes)-proof.UsedBytes() {
+			proof.UsedBytes() > s.tier2Limits.High-int64(UploadHeadroomBytes) ||
+			manifest.RawBytes > s.tier2Limits.High-int64(UploadHeadroomBytes)-proof.UsedBytes() {
 			return objectstore.Manifest{}, errors.New("remote quota does not cover this upload")
 		}
 	}

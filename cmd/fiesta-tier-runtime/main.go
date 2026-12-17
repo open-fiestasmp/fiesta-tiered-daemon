@@ -32,6 +32,7 @@ type config struct {
 	Backing          map[string]string `json:"backing"`
 	Visible          map[string]string `json:"visible"`
 	MinFreeBytes     uint64            `json:"min_free_bytes"`
+	Tier2LimitBytes  int64             `json:"tier2_limit_bytes"`
 	AllowPilot       bool              `json:"allow_pilot"`
 	Automatic        *struct {
 		TargetFreeBytes uint64 `json:"target_free_bytes"`
@@ -84,7 +85,7 @@ func readConfig(path string) (tierdaemon.Config, error) {
 		StateDirectory: raw.StateDirectory, StagingRoot: raw.StagingRoot,
 		ControlDirectory: raw.ControlDirectory, ChunkyLock: raw.ChunkyLock,
 		PaperService: raw.PaperService, Backing: raw.Backing, Visible: raw.Visible,
-		MinFreeBytes: raw.MinFreeBytes, AllowPilot: raw.AllowPilot,
+		MinFreeBytes: raw.MinFreeBytes, Tier2LimitBytes: raw.Tier2LimitBytes, AllowPilot: raw.AllowPilot,
 		AccountRoot: raw.Remote.AccountRoot,
 		Remote: sftptransport.Config{Address: raw.Remote.Address, Username: raw.Remote.Username,
 			IdentityFile: raw.Remote.IdentityFile, HostKeySHA256: raw.Remote.HostKeySHA256,
