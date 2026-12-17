@@ -45,8 +45,8 @@ var (
 	ErrExternalUsageStale = errors.New("Tier 2 external usage measurement is missing or stale")
 )
 
-const Tier2HardLimit int64 = 30_000_000_000
-const Tier2HighWater int64 = 28_000_000_000
+const Tier2HardLimit int64 = 80_000_000_000
+const Tier2HighWater int64 = 75_000_000_000
 const Tier3HardLimit int64 = 3_000_000_000_000
 const ExternalUsageFreshness = 60 * time.Second
 

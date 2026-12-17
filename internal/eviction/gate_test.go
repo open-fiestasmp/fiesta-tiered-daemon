@@ -1,6 +1,7 @@
 package eviction
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +13,7 @@ import (
 const quotaStatusFixture = "Quotas on /srv/fiesta:\n  Enabled: yes\n  Mode: squota\n  Inconsistent: no\n  Override limits: no\n"
 
 func quotaProof(at time.Time, used string) osquota.Proof {
-	output := "qgroupid rfer excl max_rfer max_excl path\n0/256 " + used + " " + used + " 30000000000 none /srv/fiesta\n"
+	output := "qgroupid rfer excl max_rfer max_excl path\n0/256 " + used + " " + used + fmt.Sprintf(" %d none /srv/fiesta\n", index.Tier2HardLimit)
 	subvolume, err := osquota.ParseBtrfsSubvolume("/srv/fiesta", "256", "Subvolume ID: 256\n", "256")
 	if err != nil {
 		panic(err)
@@ -55,7 +56,7 @@ func validInputs() (Candidate, Evidence) {
 		QuotaMeasuredAt:        now.Add(-time.Second),
 		QuotaVerified:          true,
 		Tier2UsedBytes:         20_000_000_000,
-		GitStagingBytes:        7_000_000_000,
+		GitStagingBytes:        54_000_000_000,
 		Tier2HardLimit:         index.Tier2HardLimit,
 		Tier2HighWater:         index.Tier2HighWater,
 		OSQuota:                quotaProof(now.Add(-time.Second), "20000000000"),
@@ -133,7 +134,7 @@ func TestEvaluateRequiresMatchingOSQuotaAndAvailableCapacity(t *testing.T) {
 	}
 
 	evidence.OSQuotaPath = "/srv/fiesta"
-	evidence.OSQuota = quotaProof(evidence.Now.Add(-time.Second), "29000000001")
+	evidence.OSQuota = quotaProof(evidence.Now.Add(-time.Second), "79000000001")
 	decision = Evaluate(candidate, evidence)
 	if decision.Eligible || !containsReason(decision, "OS-enforced Tier 2 quota would be exceeded") {
 		t.Fatalf("decision = %#v, want OS quota capacity block", decision)
