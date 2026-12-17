@@ -11,11 +11,25 @@ No live world data was transferred or deleted.
 
 Updated 2026-12-15 14:24 IST. This repository is an isolated prototype. It is not installed on either game server and must not be mounted over a live world.
 
+## Guarded scheduler and Paper fixture — 2026-12-17 10:05 IST
+
+The isolated runtime now has an opt-in scheduler. It is disabled by default,
+attempts at most one 64 MiB bundle per interval, and uses the same quota,
+Paper, FUSE and Chunky guards as the manual pilot. Busy guards defer the
+attempt. An uncertain transfer stops scheduling for review. Planning rotates
+among bounded candidates. No production configuration or service was changed.
+
+The exact Paper patch and daemon passed a disposable integration run with a
+loopback SFTP host and a 30 GB Btrfs quota. The run checked that a busy Chunky
+guard refused the move before staging and that a guarded move and recall
+preserved terrain, entities, POI and oversized-chunk data. This does not
+verify the live host quota or real-client latency.
+
 ## Present in the prototype
 
 - A SQLite WAL index for region states, manifests, transfer phases, and atomic byte reservations. Tier 2 uses a 30,000,000,000-byte hard limit and a 28,000,000,000-byte high-water mark. Tier 2 and Tier 3 reservations fail closed without an external usage sample newer than 60 seconds. Tier 3 can atomically settle a transfer against measured bytes for its archive prefix and other account usage; no remote measurement caller exists yet. These application checks are not OS-enforced quotas, and no Fiesta-specific Luna quota has been verified.
 - An external-usage scanner helper for configured staging directories. It has no live roots or periodic scheduler yet.
-- A read-only SFTP account usage scan that separates logical Tier 2 file sizes from other files under a Fiesta account root, records filesystem free space, and rejects symlinks or changed entries. A helper can report the snapshot to the quota index; no scheduler or shared-writer barrier uses it yet, and logical sizes do not verify allocated disk usage or an OS quota.
+- A read-only SFTP account usage scan that separates logical Tier 2 file sizes from other files under a Fiesta account root, records filesystem free space, and rejects symlinks or changed entries. A helper can report the snapshot to the quota index; the runtime uses it when planning and preparing moves. No shared-writer barrier is connected, and logical sizes do not verify allocated disk usage or an OS quota.
 - A Btrfs simple-quota parser that produces an immutable OS-quota proof only when `inspect-internal rootid`, `subvolume show`, the Btrfs subvolume-root inode, and the quota-status output path agree on the isolated target, quota status is enabled, consistent, not overridden, in simple-quota mode, and the exact referenced-size limit matches. The read-only collector is described below; it is not wired into eviction.
 - A read-only Btrfs quota collector now runs fixed absolute `btrfs` and `stat` commands, requires a non-symlink subvolume root, captures the root ID/subvolume ID/device/inode before and after quota reads, and accepts only the exact quota status and limit for that path. It rechecks every path component after the external quota reads and rejects a path swapped to a symlink during collection. Its proof timestamp is taken after the command sequence completes. The configured subvolume must contain every Fiesta-managed file to prove the requested total cap. The collector is not wired into a daemon or run against Luna; Luna currently reports quotas disabled and `/home/fiesta` is not a subvolume.
 - A whole-region scanner for terrain, entities, POI, and external `.mcc` chunk files. It checks stable file metadata, hashes, region headers, sidecar references, and canonical names.
@@ -37,8 +51,8 @@ Updated 2026-12-15 14:24 IST. This repository is an isolated prototype. It is no
 - A production catalog that connects the SQLite index, FUSE, SFTP store, and transfer coordinator. Pinned SSH and a disposable remote Btrfs quota were tested over loopback. Live host quota enforcement, shared staging accounting, and remote crash durability remain unverified.
 - Production catalog wiring for startup reconciliation and crash recovery across all transfer and restore phases. The helper handles Tier 1-to-Tier 2 moves and Tier 2 recalls when a restorer is supplied; Tier 3 states keep mount blocked.
 - A daemon process, service unit, safe Paper helper plugin, player-movement IPC, live Chunky lock path/configuration, live proximity collection, verified Paper process/mount wiring, or production catalog wiring for the SFTP store.
-- A production guard, scheduler, and live-root wiring. The local source remover assumes caller-held player/FUSE/Chunky barriers and is only tested against temporary fixtures.
-- Live staging-root configuration and scheduling, integration that makes every writer reserve from the same index, and an operating-system quota on the USA host. Until these pieces are in place, the shared hard cap is not enforced.
+- Production guard configuration and live-root wiring. The local source remover assumes caller-held player/FUSE/Chunky barriers and is only tested against temporary fixtures.
+- Live staging-root configuration, integration that makes every writer reserve from the same index, and an operating-system quota on the USA host. Until these pieces are in place, the shared hard cap is not enforced.
 - A production configuration for the local-space ledger, startup recovery orchestration, Tier 3 source leasing, and coordination with other local filesystem and source writers.
 - Integration with the existing Git world-archive staging process, the Tier 3 Drive uploader, remote quota reconciliation, and the enable script.
 - Stock Paper compatibility, remote SFTP outage/restart/corruption/full-disk tests, or real-client cold-load and latency checks.

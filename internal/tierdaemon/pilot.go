@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/chunkylock"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/eviction"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/procscan"
@@ -20,8 +23,10 @@ import (
 // PilotMaxBytes bounds an individual explicitly requested transfer.
 const PilotMaxBytes int64 = 64 << 20
 
-// Pilot moves at most one region bundle. There is no automatic candidate
-// selection or scheduling. Paper and all other world writers must use the
+// ErrPilotDeferred indicates that the move was refused before staging began.
+var ErrPilotDeferred = errors.New("pilot deferred before staging")
+
+// Pilot moves at most one region bundle. All world writers must use the
 // verified integration and barriers, even when AllowPilot is enabled.
 func (r *Runtime) Pilot(ctx context.Context, key index.Key) (transfer.Result, error) {
 	return r.pilotRegion(ctx, key, pilotIdleTime)
@@ -55,7 +60,7 @@ func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.D
 	if region.Tier != index.India || region.State != index.Active || region.Pinned ||
 		region.RemoteReady || region.PendingReady || region.LastAccessed.IsZero() ||
 		time.Since(region.LastAccessed) < idleTTL {
-		return transfer.Result{}, errors.New("pilot requires an unpinned local region idle for the required duration")
+		return transfer.Result{}, fmt.Errorf("%w: requires an unpinned local region idle for the required duration", ErrPilotDeferred)
 	}
 	files, err := bundle.ScanRegion(ctx, r.cfg.Backing[key.Dimension], key)
 	if err != nil {
@@ -100,13 +105,23 @@ func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.D
 	// The mover acquires it again and checks fresh evidence before removal.
 	permit, err := guard.Acquire(ctx, key, paths)
 	if err != nil {
+		if errors.Is(err, chunkylock.ErrBusy) || errors.Is(err, transfer.ErrPaperBusy) || errors.Is(err, transfer.ErrPaperUnavailable) {
+			return transfer.Result{}, fmt.Errorf("%w: preflight guard: %w", ErrPilotDeferred, err)
+		}
 		return transfer.Result{}, fmt.Errorf("preflight pilot guard: %w", err)
 	}
 	if permit == nil {
 		return transfer.Result{}, errors.New("pilot guard returned no permit")
 	}
-	if err := permit.Close(); err != nil {
-		return transfer.Result{}, fmt.Errorf("release pilot preflight guard: %w", err)
+	evidence, snapshotErr := permit.Snapshot(ctx)
+	closeErr := permit.Close()
+	if err := errors.Join(snapshotErr, closeErr); err != nil {
+		return transfer.Result{}, fmt.Errorf("verify or release pilot preflight guard: %w", err)
+	}
+	evidence.Now, evidence.IdleTTL = time.Now(), idleTTL
+	decision := eviction.EvaluateReadyRemoval(key, paths, region.LastAccessed, evidence)
+	if !decision.Eligible {
+		return transfer.Result{}, fmt.Errorf("%w: %s", ErrPilotDeferred, strings.Join(decision.Reasons, "; "))
 	}
 	mover := &transfer.Mover{Index: r.index, Tier2: boundedStore{r.store}, Guard: guard,
 		Source: transfer.FilesystemSourceRemover{}, IdleTTL: idleTTL}

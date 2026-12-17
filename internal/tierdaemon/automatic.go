@@ -1,0 +1,124 @@
+//go:build linux
+
+package tierdaemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
+)
+
+// AutomaticConfig enables one bounded, guarded move per interval. A nil
+// configuration leaves scheduling disabled.
+type AutomaticConfig struct {
+	TargetFreeBytes uint64
+	IntervalSeconds int64
+}
+
+func (c AutomaticConfig) validate(reserve uint64) error {
+	if c.TargetFreeBytes < reserve || c.IntervalSeconds < 300 || c.IntervalSeconds > 86400 {
+		return errors.New("automatic target must cover the local reserve and interval must be 300–86400 seconds")
+	}
+	return nil
+}
+
+type AutomaticEvent struct {
+	State string
+	Key   index.Key
+	Bytes int64
+	Error error
+}
+
+// RunAutomatic runs until cancellation or an uncertain transfer result.
+// A failed move after staging may require offline recovery, so it is never
+// retried automatically. Every move goes through the same guards as Pilot.
+func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent)) error {
+	if r == nil || r.cfg.Automatic == nil || !r.cfg.AllowPilot || r.done == nil {
+		return errors.New("automatic transfers are disabled")
+	}
+	if !r.automatic.TryLock() {
+		return errors.New("automatic scheduler is already running")
+	}
+	defer r.automatic.Unlock()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-r.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	config := *r.cfg.Automatic
+	if err := config.validate(r.cfg.MinFreeBytes); err != nil {
+		return err
+	}
+	return runAutomatic(ctx, config, r.Plan, r.Pilot, report)
+}
+
+func runAutomatic(ctx context.Context, config AutomaticConfig,
+	plan func(context.Context, uint64) (Plan, error),
+	move func(context.Context, index.Key) (transfer.Result, error), report func(AutomaticEvent)) error {
+	var last index.Key
+	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+		event, err := automaticStep(ctx, config.TargetFreeBytes, plan, move, last)
+		if event.Key.Dimension != "" {
+			last = event.Key
+		}
+		if report != nil {
+			report(event)
+		}
+		if err != nil {
+			return err
+		}
+		timer := time.NewTimer(time.Duration(config.IntervalSeconds) * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+	}
+}
+
+func automaticStep(ctx context.Context, target uint64,
+	plan func(context.Context, uint64) (Plan, error),
+	move func(context.Context, index.Key) (transfer.Result, error), last index.Key) (AutomaticEvent, error) {
+	p, err := plan(ctx, target)
+	if err != nil {
+		return AutomaticEvent{State: "deferred", Error: fmt.Errorf("plan: %w", err)}, nil
+	}
+	if p.LocalFreeBytes >= target || !p.RemoteMeasured || len(p.Candidates) == 0 {
+		return AutomaticEvent{State: "idle"}, nil
+	}
+	// A busy region must not starve other candidates on subsequent passes.
+	position := 0
+	for i, candidate := range p.Candidates {
+		if candidate.Key == last {
+			position = (i + 1) % len(p.Candidates)
+			break
+		}
+	}
+	candidate := p.Candidates[position]
+	if candidate.Bytes <= 0 || candidate.Bytes > PilotMaxBytes {
+		return AutomaticEvent{State: "stopped"}, errors.New("invalid automatic candidate")
+	}
+	result, err := move(ctx, candidate.Key)
+	if errors.Is(err, ErrPilotDeferred) {
+		return AutomaticEvent{State: "deferred", Key: candidate.Key, Error: err}, nil
+	}
+	if err != nil {
+		return AutomaticEvent{State: "stopped", Key: candidate.Key, Error: err}, fmt.Errorf("automatic move requires review: %w", err)
+	}
+	if result.State != index.Warm || result.StoredBytes <= 0 || result.StoredBytes > PilotMaxBytes {
+		return AutomaticEvent{State: "stopped", Key: candidate.Key}, errors.New("unexpected automatic move result")
+	}
+	return AutomaticEvent{State: "moved", Key: candidate.Key, Bytes: result.StoredBytes}, nil
+}

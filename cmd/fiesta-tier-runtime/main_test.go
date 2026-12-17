@@ -41,6 +41,18 @@ func TestPrivateConfig(t *testing.T) {
 	if err != nil || !cfg.AllowPilot || cfg.MinFreeBytes != 15<<30 {
 		t.Fatalf("config: %+v %v", cfg, err)
 	}
+	if cfg.Automatic != nil {
+		t.Fatal("automatic transfers enabled by default")
+	}
+	write(`{"allow_pilot":true,"automatic":{"target_free_bytes":17179869184,"interval_seconds":900}}`, 0600)
+	cfg, err = readConfig(path)
+	if err != nil || cfg.Automatic == nil || cfg.Automatic.TargetFreeBytes != 16<<30 || cfg.Automatic.IntervalSeconds != 900 {
+		t.Fatalf("automatic config: %+v %v", cfg.Automatic, err)
+	}
+	write(`{"automatic":{"unexpected":true}}`, 0600)
+	if _, err := readConfig(path); err == nil {
+		t.Fatal("accepted unknown automatic option")
+	}
 	link := filepath.Join(dir, "link")
 	if err := os.Symlink(path, link); err != nil {
 		t.Fatal(err)

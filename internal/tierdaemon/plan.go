@@ -120,9 +120,6 @@ func buildPlan(db *index.Store, free, target, reserve uint64, q index.Quota, usa
 		budget -= cost
 		plan.Candidates = append(plan.Candidates, Candidate{Key: region.Key, Bytes: region.RawBytes})
 		plan.EstimatedReclaimBytes += region.RawBytes
-		if uint64(plan.EstimatedReclaimBytes) >= target-free {
-			break
-		}
 	}
 	return plan, nil
 }

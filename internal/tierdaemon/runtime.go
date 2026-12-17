@@ -1,7 +1,7 @@
 //go:build linux
 
 // Package tierdaemon assembles the guarded recovery and mount lifecycle.
-// It has no scheduler. Transfers require an explicit, enabled pilot request.
+// Transfers require an explicitly enabled pilot or automatic run.
 package tierdaemon
 
 import (
@@ -43,6 +43,7 @@ type Config struct {
 	AccountRoot                                                             string
 	MinFreeBytes                                                            uint64
 	AllowPilot                                                              bool
+	Automatic                                                               *AutomaticConfig
 }
 
 type remoteStore interface {
@@ -73,6 +74,9 @@ type dependencies struct {
 type Runtime struct {
 	lifetime     sync.RWMutex
 	pilot        sync.Mutex
+	automatic    sync.Mutex
+	stopOnce     sync.Once
+	done         chan struct{}
 	closing      bool
 	cfg          Config
 	store        remoteStore
@@ -120,6 +124,10 @@ func start(ctx context.Context, cfg Config, deps dependencies) (_ *Runtime, err 
 	}
 	cfg.Backing = clonePaths(cfg.Backing)
 	cfg.Visible = clonePaths(cfg.Visible)
+	if cfg.Automatic != nil {
+		automatic := *cfg.Automatic
+		cfg.Automatic = &automatic
+	}
 	if err := validate(cfg); err != nil {
 		return nil, err
 	}
@@ -130,7 +138,7 @@ func start(ctx context.Context, cfg Config, deps dependencies) (_ *Runtime, err 
 	if err != nil {
 		return nil, err
 	}
-	r := &Runtime{cfg: cfg, store: store, roots: make(map[string]map[string]*regionfs.Root)}
+	r := &Runtime{cfg: cfg, store: store, roots: make(map[string]map[string]*regionfs.Root), done: make(chan struct{})}
 	fail := func(cause error) (*Runtime, error) {
 		if closeErr := r.Close(); closeErr != nil {
 			return r, errors.Join(cause, closeErr)
@@ -232,6 +240,11 @@ func (r *Runtime) Close() error {
 	if r == nil {
 		return nil
 	}
+	r.stopOnce.Do(func() {
+		if r.done != nil {
+			close(r.done)
+		}
+	})
 	r.lifetime.Lock()
 	defer r.lifetime.Unlock()
 	r.closing = true
@@ -341,6 +354,18 @@ func validate(c Config) error {
 		c.PaperService == "" || c.MinFreeBytes < 15<<30 ||
 		!filepath.IsAbs(c.ChunkyLock) || filepath.Clean(c.ChunkyLock) != c.ChunkyLock {
 		return errors.New("all dimensions, Paper service, Chunky lock and a 15 GiB minimum reserve are required")
+	}
+	if c.Automatic != nil {
+		if !c.AllowPilot {
+			return errors.New("automatic transfers require explicit pilot authorization")
+		}
+		if err := c.Automatic.validate(c.MinFreeBytes); err != nil {
+			return err
+		}
+		_, capacity, err := filesystemSpace(c.StagingRoot)
+		if err != nil || c.Automatic.TargetFreeBytes > capacity {
+			return errors.New("automatic free-space target exceeds or cannot verify filesystem capacity")
+		}
 	}
 	if err := c.Remote.Validate(); err != nil {
 		return err

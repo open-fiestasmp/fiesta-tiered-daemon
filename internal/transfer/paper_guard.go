@@ -23,6 +23,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// These errors mean no Paper lease was acquired.
+var (
+	ErrPaperBusy        = errors.New("Paper tier lease is busy")
+	ErrPaperUnavailable = errors.New("Paper tier control is not running")
+)
+
 // PaperGuard covers one dimension. Each root must be the actual mounted
 // regionfs.Root for that component. It is never enabled by default.
 type PaperGuard struct {
@@ -72,6 +78,12 @@ func (g *PaperGuard) Acquire(ctx context.Context, key index.Key, paths []string)
 	fail := func(err error) (Permit, error) { return nil, errors.Join(err, p.Close()) }
 	socket := filepath.Join(g.ControlDirectory, "control.sock")
 	if err := privateSocket(socket); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if closeErr := p.Close(); closeErr != nil {
+				return nil, closeErr
+			}
+			return nil, ErrPaperUnavailable
+		}
 		return fail(err)
 	}
 	conn, err := (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -88,6 +100,12 @@ func (g *PaperGuard) Acquire(ctx context.Context, key index.Key, paths []string)
 	line, err := p.exchange(ctx, fmt.Sprintf("ACQUIRE %s %d %d", key.Dimension, key.RegionX, key.RegionZ))
 	if err != nil {
 		return fail(fmt.Errorf("acquire Paper lease: %w", err))
+	}
+	if line == "ERR unavailable" {
+		if err := p.Close(); err != nil {
+			return nil, fmt.Errorf("close refused Paper lease: %w", err)
+		}
+		return nil, ErrPaperBusy
 	}
 	parts := strings.Fields(line)
 	if len(parts) != 3 || parts[0] != "OK" || parts[1] != strconv.Itoa(pid) {

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
 	"golang.org/x/sys/unix"
 )
 
@@ -272,9 +274,32 @@ sys.stdin.read()
 	}
 	time.Sleep(1500 * time.Millisecond)
 	// Only this package-private test call shortens the four-hour production gate.
-	result, err := r.pilotRegion(ctx, key, time.Second)
-	if err != nil || result.State != index.Warm {
-		t.Fatalf("guarded runtime pilot %+v: %v", result, err)
+	chunkyLease, err := r.chunky.TryAcquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, busyErr := r.pilotRegion(ctx, key, time.Second)
+	if err := chunkyLease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(busyErr, ErrPilotDeferred) {
+		t.Fatalf("busy Chunky did not defer before staging: %v", busyErr)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.Backing["overworld"], "region", "r.303.303.mca")); err != nil {
+		t.Fatalf("busy Chunky changed the source: %v", err)
+	}
+	reservations, err := r.index.Reservations(index.USA)
+	if err != nil || len(reservations) != 0 {
+		t.Fatalf("busy Chunky staged a reservation: %v %v", reservations, err)
+	}
+	event, err := automaticStep(ctx, 1,
+		func(context.Context, uint64) (Plan, error) {
+			return Plan{RemoteMeasured: true, Candidates: []Candidate{{Key: key, Bytes: int64(len(terrain))}}}, nil
+		}, func(ctx context.Context, selected index.Key) (transfer.Result, error) {
+			return r.pilotRegion(ctx, selected, time.Second)
+		}, index.Key{})
+	if err != nil || event.State != "moved" {
+		t.Fatalf("guarded automatic step %+v: %v", event, err)
 	}
 	for name := range files {
 		if _, err := os.Stat(filepath.Join(cfg.Backing["overworld"], name)); !os.IsNotExist(err) {

@@ -33,7 +33,11 @@ type config struct {
 	Visible          map[string]string `json:"visible"`
 	MinFreeBytes     uint64            `json:"min_free_bytes"`
 	AllowPilot       bool              `json:"allow_pilot"`
-	Remote           struct {
+	Automatic        *struct {
+		TargetFreeBytes uint64 `json:"target_free_bytes"`
+		IntervalSeconds int64  `json:"interval_seconds"`
+	} `json:"automatic"`
+	Remote struct {
 		Address          string `json:"address"`
 		Username         string `json:"username"`
 		IdentityFile     string `json:"identity_file"`
@@ -76,7 +80,7 @@ func readConfig(path string) (tierdaemon.Config, error) {
 	if err := decoder.Decode(&struct{}{}); err != io.EOF {
 		return tierdaemon.Config{}, errors.New("runtime config has trailing data")
 	}
-	return tierdaemon.Config{
+	cfg := tierdaemon.Config{
 		StateDirectory: raw.StateDirectory, StagingRoot: raw.StagingRoot,
 		ControlDirectory: raw.ControlDirectory, ChunkyLock: raw.ChunkyLock,
 		PaperService: raw.PaperService, Backing: raw.Backing, Visible: raw.Visible,
@@ -85,7 +89,14 @@ func readConfig(path string) (tierdaemon.Config, error) {
 		Remote: sftptransport.Config{Address: raw.Remote.Address, Username: raw.Remote.Username,
 			IdentityFile: raw.Remote.IdentityFile, HostKeySHA256: raw.Remote.HostKeySHA256,
 			HostKeyAlgorithm: raw.Remote.HostKeyAlgorithm, Root: raw.Remote.Root, ConnectTimeout: 5 * time.Second},
-	}, nil
+	}
+	if raw.Automatic != nil {
+		cfg.Automatic = &tierdaemon.AutomaticConfig{
+			TargetFreeBytes: raw.Automatic.TargetFreeBytes,
+			IntervalSeconds: raw.Automatic.IntervalSeconds,
+		}
+	}
+	return cfg, nil
 }
 
 type response struct {
@@ -216,6 +227,20 @@ func serve(ctx context.Context, filename string) error {
 		return err
 	}
 	defer closeRuntime(runtime)
+	if cfg.Automatic != nil {
+		autoCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			err := runtime.RunAutomatic(autoCtx, func(event tierdaemon.AutomaticEvent) {
+				fmt.Fprintf(os.Stderr, "automatic state=%s region=%v bytes=%d error=%v\n", event.State, event.Key, event.Bytes, event.Error)
+			})
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "automatic transfers stopped:", err)
+			}
+		}()
+		defer func() { cancel(); <-done }()
+	}
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return fmt.Errorf("listen on private control socket: %w", err)
