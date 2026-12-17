@@ -13,7 +13,7 @@ Updated 2026-12-15 14:24 IST. This repository is an isolated prototype. It is no
 
 ## Present in the prototype
 
-- A SQLite WAL index for region states, manifests, transfer phases, and atomic byte reservations. Tier 2 uses an 80,000,000,000-byte hard limit and a 75,000,000,000-byte high-water mark. Tier 2 and Tier 3 reservations fail closed without an external usage sample newer than 60 seconds. Tier 3 can atomically settle a transfer against measured bytes for its archive prefix and other account usage; no remote measurement caller exists yet. These application checks are not OS-enforced quotas, and no Fiesta-specific Luna quota has been verified.
+- A SQLite WAL index for region states, manifests, transfer phases, and atomic byte reservations. Tier 2 uses a 30,000,000,000-byte hard limit and a 28,000,000,000-byte high-water mark. Tier 2 and Tier 3 reservations fail closed without an external usage sample newer than 60 seconds. Tier 3 can atomically settle a transfer against measured bytes for its archive prefix and other account usage; no remote measurement caller exists yet. These application checks are not OS-enforced quotas, and no Fiesta-specific Luna quota has been verified.
 - An external-usage scanner helper for configured staging directories. It has no live roots or periodic scheduler yet.
 - A read-only SFTP account usage scan that separates logical Tier 2 file sizes from other files under a Fiesta account root, records filesystem free space, and rejects symlinks or changed entries. A helper can report the snapshot to the quota index; no scheduler or shared-writer barrier uses it yet, and logical sizes do not verify allocated disk usage or an OS quota.
 - A Btrfs simple-quota parser that produces an immutable OS-quota proof only when `inspect-internal rootid`, `subvolume show`, the Btrfs subvolume-root inode, and the quota-status output path agree on the isolated target, quota status is enabled, consistent, not overridden, in simple-quota mode, and the exact referenced-size limit matches. The read-only collector is described below; it is not wired into eviction.
@@ -28,7 +28,7 @@ Updated 2026-12-15 14:24 IST. This repository is an isolated prototype. It is no
 - A Chunky lock adapter that uses the same whole-file POSIX record lock as FiestaChunky's Java `FileChannel` task lock. `ChunkyGuard` holds this lock together with the player/FUSE guard through source removal. The Go lock was tested across processes and against a Java `FileChannel` probe.
 - A quota guard adapter collects a fresh local Btrfs quota proof while the base permit is held. It requires a subvolume covering all Fiesta-managed files on that host. The remote collector checks the same proof over host-key-pinned SSH and binds it to the account and Tier 2 root. The transfer guard collects it before acquiring the Paper and Chunky barriers and rejects expired proofs.
 - A Linux descriptor scanner reads both open descriptors and file mappings through a pidfd-protected process check. A guard adapter translates verified Paper-visible mount paths to backing paths while the base Paper permit is held. It fails on scan errors and requires the base guard to verify the process and mount topology. No live Paper guard or mount configuration is supplied.
-- A side-effect-free eviction gate evaluator. It trusts caller-supplied snapshots; the caller must hold player movement, FUSE/Paper file-access, and Chunky-writer barriers while final validation and removal run. It now requires a fresh parsed OS-quota proof equal to the 80 GB hard cap with capacity for the candidate; the quota collector is not connected to a live daemon, so missing evidence blocks eviction.
+- A side-effect-free eviction gate evaluator. It trusts caller-supplied snapshots; the caller must hold player movement, FUSE/Paper file-access, and Chunky-writer barriers while final validation and removal run. It now requires a fresh parsed OS-quota proof equal to the 30 GB hard cap with capacity for the candidate; the quota collector is not connected to a live daemon, so missing evidence blocks eviction.
 - An index query that enumerates unfinished moves and a startup reconciler for Tier 1-to-Tier 2 moves and Tier 2 recalls before the FUSE mount preflight. Recovery requires an offline guard and a restorer for recalls. The mount-catalog wrapper fails closed on reconciliation errors and unresolved Tier 3 states.
 - Tier 3 has no credentials or transport and is disabled in the index.
 
@@ -143,12 +143,3 @@ about 86 ms on loopback.
 The live host still reported Btrfs quotas disabled at the read-only check.
 Production offload remains disabled. A dedicated, owner-approved quota covering
 all Fiesta storage is required before a live pilot.
-
-## Shared capacity ceiling — 2026-12-17
-
-The proposed Tier 2 hard limit is 80,000,000,000 bytes, with a
-75,000,000,000-byte high-water mark. Existing 30 GB index limits fail closed
-and require a reviewed offline migration. The limit applies to the entire
-dedicated Fiesta subvolume, including proxy, queue, backups and staging.
-The 15 GiB shared-filesystem reserve remains required. The host owner must
-approve and provision the quota; production offload remains disabled.

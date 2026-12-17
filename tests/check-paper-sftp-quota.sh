@@ -49,7 +49,7 @@ mount -o loop "$disk" "$root/mount"
 mounted=1
 btrfs quota enable --simple "$root/mount"
 btrfs subvolume create "$root/mount/account" >/dev/null
-btrfs qgroup limit 80000000000 "$root/mount/account"
+btrfs qgroup limit 30000000000 "$root/mount/account"
 mkdir "$root/mount/account/regions"
 ssh-keygen -q -t ed25519 -N '' -f "$root/host"
 ssh-keygen -q -t ed25519 -N '' -f "$root/client"
