@@ -19,8 +19,10 @@ import (
 	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/chunkylock"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/startup"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
 	"golang.org/x/sys/unix"
 )
@@ -103,17 +105,13 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 	cfg.Visible["end"] = filepath.Join(server, "world_the_end", "DIM1")
 	for _, dim := range dimensions {
 		cfg.Backing[dim] = filepath.Join(base, "backing", dim)
+		mkdir(cfg.Backing[dim])
 		for _, component := range components {
-			mkdir(filepath.Join(cfg.Backing[dim], component))
 			mkdir(filepath.Join(cfg.Visible[dim], component))
 		}
 	}
 	write(cfg.ChunkyLock, nil)
 	write(filepath.Join(cfg.ControlDirectory, "control.lock"), nil)
-	db, err := index.OpenWithOptions(filepath.Join(cfg.StateDirectory, "region-index.db"), index.Options{Tier2LimitBytes: cfg.Tier2LimitBytes})
-	if err != nil {
-		t.Fatal(err)
-	}
 	key := index.Key{Dimension: "overworld", RegionX: 303, RegionZ: 303}
 	terrain := make([]byte, 3*4096)
 	terrain[2], terrain[3] = 2, 1
@@ -124,17 +122,7 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 		"entities/r.303.303.mca": make([]byte, 8192), "poi/r.303.303.mca": make([]byte, 8192),
 	}
 	for name, data := range files {
-		write(filepath.Join(cfg.Backing["overworld"], name), data)
-	}
-	indexed, err := bundle.ScanRegion(context.Background(), cfg.Backing["overworld"], key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.InsertLocalBundle(key, indexed, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
+		write(filepath.Join(cfg.Visible["overworld"], name), data)
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -233,6 +221,43 @@ sys.stdin.read()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
+	// Exercise the real stopped-service and writer locks in both directions.
+	owner, err := startup.AcquireOwner(filepath.Join(cfg.StateDirectory, "owner.lock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := chunkylock.Open(cfg.ChunkyLock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	layout := startup.Layout{State: cfg.StateDirectory, Visible: cfg.Visible, Backing: cfg.Backing}
+	for _, step := range []struct {
+		roots map[string]string
+		undo  bool
+	}{{cfg.Visible, false}, {cfg.Backing, true}, {cfg.Visible, false}} {
+		guard := &transfer.OfflinePaperGuard{Owner: owner, ControlDirectory: cfg.ControlDirectory,
+			Roots: step.roots, Chunky: lock, Service: cfg.PaperService}
+		if err := startup.RelocateLayout(ctx, owner, guard, layout, step.undo); err != nil {
+			t.Fatalf("offline layout rollback=%t: %v", step.undo, err)
+		}
+	}
+	if err := owner.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := index.OpenWithOptions(filepath.Join(cfg.StateDirectory, "region-index.db"), index.Options{Tier2LimitBytes: cfg.Tier2LimitBytes})
+	if err != nil {
+		t.Fatal(err)
+	}
+	indexed, err := bundle.ScanRegion(ctx, cfg.Backing["overworld"], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InsertLocalBundle(key, indexed, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
 	r, err := Start(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)

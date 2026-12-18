@@ -1,5 +1,15 @@
 # Implementation status
 
+## Offline layout rehearsal — 2026-12-18
+
+The isolated layout utility moves component directories by same-filesystem
+rename under the stopped-service and writer guards. A private journal records
+directory identities and permits resumption or rollback before the runtime
+index exists. Tests interrupted and resumed every rename in both directions.
+The disposable Paper/FUSE/SFTP test also completed forward, rollback and
+forward moves before exercising guarded transfer and recall. No live world
+layout was changed. Independent backup and reviewed deployment remain open.
+
 ## Startup inventory and copied-world sample — 2026-12-18
 
 Startup now checks indexed regions and leaves unindexed regions ineligible for

@@ -104,6 +104,24 @@ The backing and staging directories must share a filesystem. The state,
 staging and control directories must be private. See the bootstrap command
 and Paper integration instructions before preparing an isolated world.
 
+### Offline layout preparation
+
+`fiesta-tier-layout -config /absolute/private.json -execute` relocates the
+nine existing component directories by same-filesystem rename and installs
+empty mount points. The private config contains `state_directory`, `visible`,
+`backing`, `control_directory`, `chunky_lock` and `paper_service`. The two
+maps contain the three dimension roots. Create the empty backing roots first.
+The managed Paper service must be stopped, its patched startup gate must be
+installed, and all other world writers must be excluded. Verify an independent
+backup and the rollback plan before using this on any real world.
+
+The private state directory holds a durable journal. Repeat the command after
+an interruption to resume, or add `-rollback` to restore the original layout
+before the runtime index exists. The tool refuses existing runtime databases,
+unexpected directory identities, nonempty placeholders, mounted directories
+and cross-filesystem moves. Once the runtime has initialized, use guarded
+recall and a separately reviewed recovery procedure before any layout change.
+
 The private JSON config takes `state_directory`, `staging_root`,
 `control_directory`, `chunky_lock`, `paper_service`, `backing`, `visible`,
 `min_free_bytes`, `allow_pilot`, and `remote`. Both directory maps contain
