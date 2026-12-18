@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
@@ -279,6 +280,20 @@ sys.stdin.read()
 		}
 	}
 	waitReady(1)
+	// A region created after startup must be indexed under the live guards and
+	// remain ineligible for a move until it has been idle for four hours.
+	newKey := index.Key{Dimension: "overworld", RegionX: 304, RegionZ: 304}
+	write(filepath.Join(cfg.Backing["overworld"], "region", "r.304.304.mca"), make([]byte, 8192))
+	paths, err := bundle.RegionPaths(cfg.Backing["overworld"], newKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := observeRegion(ctx, r.index, cfg.Backing["overworld"], newKey, paths, r.writerGuard("overworld")); err != nil {
+		t.Fatalf("index new region under live guards: %v", err)
+	}
+	if _, err := r.Pilot(ctx, newKey); !errors.Is(err, ErrPilotDeferred) {
+		t.Fatalf("new region bypassed the idle threshold: %v", err)
+	}
 	if _, err := r.Pilot(ctx, key); err == nil {
 		t.Fatal("production idle threshold accepted a fresh region")
 	}

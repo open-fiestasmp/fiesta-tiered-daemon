@@ -22,7 +22,8 @@ import (
 var components = []string{"region", "entities", "poi"}
 
 // Inventory records the canonical members of each region in a dimension.
-// The caller must hold an exclusive writer barrier while collecting and using it.
+// Without a writer barrier it is only a hint. Recheck members under the barrier
+// before relying on the inventory.
 type Inventory struct {
 	root      string
 	dimension string
@@ -101,6 +102,71 @@ func (i *Inventory) Keys() []index.Key {
 		return keys[a].RegionX < keys[b].RegionX
 	})
 	return keys
+}
+
+// Paths returns the members observed during discovery without reading their
+// contents. The caller must recheck them under its writer barrier before use.
+func (i *Inventory) Paths(key index.Key) ([]string, error) {
+	members, ok := i.regions[key]
+	if !ok || key.Dimension != i.dimension {
+		return nil, errors.New("region is absent from inventory")
+	}
+	var paths []string
+	for _, component := range components {
+		for _, name := range members[component] {
+			paths = append(paths, filepath.Join(i.root, component, name))
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+// RegionPaths lists the current members of one region without reading data.
+// Callers must hold their writer barrier while relying on the result.
+func RegionPaths(root string, key index.Key) ([]string, error) {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root ||
+		(key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end") {
+		return nil, errors.New("clean absolute root and valid dimension are required")
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil || resolved != root {
+		return nil, errors.New("dimension root must not traverse symlinks")
+	}
+	var paths []string
+	terrain := false
+	for _, component := range components {
+		dir := filepath.Join(root, component)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) && component != "region" {
+			continue
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s must be a real directory", component)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			member, err := IsRegionMember(entry.Name(), key)
+			if err != nil {
+				return nil, err
+			}
+			if !member {
+				continue
+			}
+			if !entry.Type().IsRegular() {
+				return nil, fmt.Errorf("%s/%s is not a regular file", component, entry.Name())
+			}
+			terrain = terrain || component == "region" && entry.Name() == fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ)
+			paths = append(paths, filepath.Join(dir, entry.Name()))
+		}
+	}
+	if !terrain {
+		return nil, errors.New("terrain region file is missing")
+	}
+	sort.Strings(paths)
+	return paths, nil
 }
 
 // Scan hashes the discovered members and checks their external chunk references.

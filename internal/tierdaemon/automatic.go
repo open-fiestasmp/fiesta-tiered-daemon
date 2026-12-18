@@ -57,7 +57,22 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 	if err := config.validate(r.cfg.MinFreeBytes); err != nil {
 		return err
 	}
-	return runAutomatic(ctx, config, r.Plan, r.Pilot, report)
+	var cursor discoveryCursor
+	plan := func(ctx context.Context, target uint64) (Plan, error) {
+		key, err := r.discoverNext(ctx, &cursor)
+		if report != nil && (key.Dimension != "" || err != nil) {
+			state := "indexed"
+			if err != nil {
+				state = "discovery-deferred"
+			}
+			report(AutomaticEvent{State: state, Key: key, Error: err})
+		}
+		if errors.Is(err, errDiscoveryRelease) {
+			return Plan{}, err
+		}
+		return r.Plan(ctx, target)
+	}
+	return runAutomatic(ctx, config, plan, r.Pilot, report)
 }
 
 func runAutomatic(ctx context.Context, config AutomaticConfig,
@@ -92,6 +107,9 @@ func automaticStep(ctx context.Context, target uint64,
 	plan func(context.Context, uint64) (Plan, error),
 	move func(context.Context, index.Key) (transfer.Result, error), last index.Key) (AutomaticEvent, error) {
 	p, err := plan(ctx, target)
+	if errors.Is(err, errDiscoveryRelease) {
+		return AutomaticEvent{State: "stopped", Error: err}, fmt.Errorf("discovery requires review: %w", err)
+	}
 	if err != nil {
 		return AutomaticEvent{State: "deferred", Error: fmt.Errorf("plan: %w", err)}, nil
 	}

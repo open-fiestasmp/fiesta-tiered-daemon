@@ -118,16 +118,19 @@ approved. When explicitly enabled, the private same-user socket accepts
 `pilot -state /absolute/state -dimension overworld -x REGION_X -z REGION_Z
 -execute`. One request can move at most one 64 MiB bundle. It requires four
 hours of idle evidence, a fresh quota proof, and the live Paper, descriptor,
-FUSE and Chunky barriers. New regions are indexed during the next offline
-startup. Local access timestamps are reset conservatively on startup. Failed staged moves require guarded recovery before mounting again.
+FUSE and Chunky barriers. Local access timestamps are reset conservatively on
+startup. Failed staged moves require guarded recovery before mounting again.
 Automatic transfers are disabled unless the private config explicitly sets
 `allow_pilot` and an `automatic` object containing `target_free_bytes` and
 `interval_seconds`. The interval must be 300–86400 seconds and the target must
-cover the local reserve without exceeding filesystem capacity. Each pass
-replans from current free space and shared remote usage, then attempts at most
-one 64 MiB bundle through the same guards as the manual pilot. The current
-Paper guard requires an empty server and can briefly reject logins. A busy
-guard defers the attempt. An uncertain transfer stops scheduling for operator
+cover the local reserve without exceeding filesystem capacity. Each pass can
+index one newly discovered region under the writer barriers, using the current
+time as its first observed access. It must then remain idle for four hours
+before it can be moved. Each pass replans from current free space and shared
+remote usage, then attempts at most one 64 MiB bundle through the same guards
+as the manual pilot. The current Paper guard requires an empty server and can
+briefly reject logins. A busy guard defers the attempt. An uncertain guard
+release or transfer stops scheduling for operator
 review and may require offline recovery. No automatic remote retirement is
 performed. Leave this option absent in production until the rollout gates
 have been independently approved.

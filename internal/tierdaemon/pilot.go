@@ -49,7 +49,7 @@ func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.D
 	if err := ctx.Err(); err != nil {
 		return transfer.Result{}, err
 	}
-	roots, ok := r.roots[key.Dimension]
+	_, ok := r.roots[key.Dimension]
 	if !ok {
 		return transfer.Result{}, errors.New("invalid pilot dimension")
 	}
@@ -87,17 +87,8 @@ func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.D
 	if _, err := quota.RefreshTier2AccountUsage(ctx, r.store, r.index, r.cfg.AccountRoot); err != nil {
 		return transfer.Result{}, fmt.Errorf("refresh remote usage: %w", err)
 	}
-	var mounts []procscan.Mount
-	for _, component := range components {
-		mounts = append(mounts, procscan.Mount{
-			Visible: filepath.Join(r.cfg.Visible[key.Dimension], component),
-			Backing: filepath.Join(r.cfg.Backing[key.Dimension], component),
-		})
-	}
-	paper := &transfer.PaperGuard{ControlDirectory: r.cfg.ControlDirectory, Dimension: key.Dimension,
-		VisibleRoot: r.cfg.Visible[key.Dimension], BackingRoot: r.cfg.Backing[key.Dimension], Roots: roots}
 	guard := &transfer.RemoteQuotaGuard{Transport: r.cfg.Remote, AccountRoot: r.cfg.AccountRoot, Tier2LimitBytes: limits.Hard,
-		Base: &transfer.ChunkyGuard{Lock: r.chunky, Base: &transfer.DescriptorGuard{Base: paper, Mounts: mounts}}}
+		Base: r.writerGuard(key.Dimension)}
 	var paths []string
 	for _, file := range files {
 		paths = append(paths, filepath.Join(r.cfg.Backing[key.Dimension], file.Component, file.Filename))
@@ -127,6 +118,19 @@ func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.D
 	mover := &transfer.Mover{Index: r.index, Tier2: boundedStore{r.store}, Guard: guard,
 		Source: transfer.FilesystemSourceRemover{}, IdleTTL: idleTTL}
 	return mover.Move(ctx, r.cfg.Backing[key.Dimension], key)
+}
+
+func (r *Runtime) writerGuard(dimension string) transfer.Guard {
+	var mounts []procscan.Mount
+	for _, component := range components {
+		mounts = append(mounts, procscan.Mount{
+			Visible: filepath.Join(r.cfg.Visible[dimension], component),
+			Backing: filepath.Join(r.cfg.Backing[dimension], component),
+		})
+	}
+	paper := &transfer.PaperGuard{ControlDirectory: r.cfg.ControlDirectory, Dimension: dimension,
+		VisibleRoot: r.cfg.Visible[dimension], BackingRoot: r.cfg.Backing[dimension], Roots: r.roots[dimension]}
+	return &transfer.ChunkyGuard{Lock: r.chunky, Base: &transfer.DescriptorGuard{Base: paper, Mounts: mounts}}
 }
 
 type boundedStore struct{ remoteStore }

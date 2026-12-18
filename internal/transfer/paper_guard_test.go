@@ -313,7 +313,7 @@ func TestPaperGuardDisposable(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		componentCatalog, err := catalog.New(db, restorer, "overworld", component)
+		componentCatalog, err := catalog.New(db, &loggedRestorer{t: t, restorer: restorer}, "overworld", component)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -901,6 +901,19 @@ func checkColdClient(t *testing.T, ctx context.Context, base string, db *index.S
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+}
+
+type loggedRestorer struct {
+	t        *testing.T
+	restorer *recall.Restorer
+}
+
+func (r *loggedRestorer) Restore(ctx context.Context, key index.Key) error {
+	err := r.restorer.Restore(ctx, key)
+	if err != nil {
+		r.t.Logf("FUSE restore failed: %v", err)
+	}
+	return err
 }
 
 func catalogPrepare(ctx context.Context, db *index.Store, restorer *recall.Restorer) error {
