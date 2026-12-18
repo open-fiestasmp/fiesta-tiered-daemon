@@ -54,6 +54,9 @@ func (l Layout) GuardRoot() (string, error) {
 	if err := validateLayout(l); err != nil {
 		return "", err
 	}
+	if err := rejectLayoutMounts(l); err != nil {
+		return "", err
+	}
 	journal, err := readLayoutJournal(filepath.Join(l.State, "layout-journal.json"))
 	if errors.Is(err, os.ErrNotExist) {
 		return l.Visible["overworld"], nil
