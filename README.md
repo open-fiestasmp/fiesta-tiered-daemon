@@ -93,10 +93,13 @@ Offline recovery requires the daemon lifecycle lock, the Paper startup lock, the
 
 `cmd/fiesta-tier-runtime` assembles the recovery, catalog, FUSE mounts and
 guards. `serve -config /absolute/private.json
--execute` requires a stopped managed Paper service, a bootstrapped index,
+-execute` requires a stopped managed Paper service, a valid index,
 empty visible component directories, and a verified dedicated 30 GB remote
-quota. Prepare and independently review the world layout and all writer
-barriers before starting it. It does not move or reconfigure live worlds.
+quota. Startup checks indexed regions without hashing every unindexed region.
+Unindexed regions cannot be evicted until guarded discovery records them and
+the full idle window passes. Prepare and independently review the world layout
+and all writer barriers before starting it. It does not move or reconfigure live
+worlds.
 The backing and staging directories must share a filesystem. The state,
 staging and control directories must be private. See the bootstrap command
 and Paper integration instructions before preparing an isolated world.

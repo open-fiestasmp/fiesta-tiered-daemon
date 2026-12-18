@@ -462,8 +462,8 @@ func directory(path string) (unix.Stat_t, error) {
 	return st, nil
 }
 
-// Inventory runs while all writers are excluded. Newly generated local
-// regions are indexed conservatively with the current access time.
+// Inventory runs while all writers are excluded. Unindexed local regions remain
+// ineligible for eviction until guarded discovery records their contents.
 func verifyInventory(ctx context.Context, db *index.Store, offline transfer.OfflineGuard, roots map[string]string) error {
 	for _, dimension := range dimensions {
 		permit, err := offline.AcquireOffline(ctx, roots[dimension], index.Key{Dimension: dimension})
@@ -488,13 +488,6 @@ func verifyDimension(ctx context.Context, db *index.Store, root, dimension strin
 		present[key] = true
 		region, err := db.Get(key)
 		if errors.Is(err, index.ErrNotFound) {
-			files, scanErr := inventory.Scan(ctx, key)
-			if scanErr != nil {
-				return scanErr
-			}
-			if err := db.InsertLocalBundle(key, files, time.Now().UTC()); err != nil {
-				return err
-			}
 			continue
 		}
 		if err != nil || region.Tier != index.India || region.State != index.Active ||

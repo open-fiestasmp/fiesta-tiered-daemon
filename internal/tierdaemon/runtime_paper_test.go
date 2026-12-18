@@ -114,9 +114,6 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
 	key := index.Key{Dimension: "overworld", RegionX: 303, RegionZ: 303}
 	terrain := make([]byte, 3*4096)
 	terrain[2], terrain[3] = 2, 1
@@ -128,6 +125,16 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 	}
 	for name, data := range files {
 		write(filepath.Join(cfg.Backing["overworld"], name), data)
+	}
+	indexed, err := bundle.ScanRegion(context.Background(), cfg.Backing["overworld"], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InsertLocalBundle(key, indexed, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
 	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -173,9 +173,8 @@ func TestRuntimeLifecycleAndInventory(t *testing.T) {
 		t.Fatal("mount or barrier lifecycle incorrect")
 	}
 	for _, dim := range dimensions {
-		row, err := r.index.Get(index.Key{Dimension: dim})
-		if err != nil || row.State != index.Active || time.Since(row.LastAccessed) > time.Minute {
-			t.Fatalf("%s: %+v %v", dim, row, err)
+		if _, err := r.index.Get(index.Key{Dimension: dim}); !errors.Is(err, index.ErrNotFound) {
+			t.Fatalf("unindexed %s was accepted for eviction: %v", dim, err)
 		}
 	}
 	if _, err := r.Pilot(context.Background(), index.Key{Dimension: "overworld"}); err == nil {
@@ -371,6 +370,13 @@ func TestPilotRejectsFreshAndPinnedRegions(t *testing.T) {
 	}
 	defer r.Close()
 	key := index.Key{Dimension: "overworld"}
+	files, err := bundle.ScanRegion(context.Background(), f.cfg.Backing[key.Dimension], key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.index.InsertLocalBundle(key, files, time.Now()); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := r.Pilot(context.Background(), key); err == nil {
 		t.Fatal("fresh region was accepted")
 	}

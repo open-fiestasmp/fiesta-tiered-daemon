@@ -1,5 +1,19 @@
 # Implementation status
 
+## Startup inventory and copied-world sample — 2026-12-18
+
+Startup now checks indexed regions and leaves unindexed regions ineligible for
+eviction. Guarded discovery records new regions with the current access time,
+so they must pass the full idle window before an offload. This avoids hashing
+the entire unindexed world while the managed service is stopped. The optional
+offline bootstrap still inventories and hashes all selected bundles.
+
+A small, stable copy of terrain, entity and POI files completed a verified
+round trip through the dedicated volume. The source files were read only.
+The isolated Paper, FUSE and SFTP integration test also passed with the race
+detector after the startup change. These tests do not establish live rollout
+safety or player latency. Production eviction remains disabled.
+
 ## Dedicated offload volume — 2026-12-18
 
 A private, account-owned 30,000,000,000-byte image now provides a separate
