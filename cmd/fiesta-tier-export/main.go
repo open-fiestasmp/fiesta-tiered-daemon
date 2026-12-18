@@ -192,7 +192,12 @@ func run(ctx context.Context, configPath, output string, execute, snapshot bool)
 	if err != nil {
 		return 0, errors.Join(err, ledger.Close())
 	}
-	exportErr := tierexport.Export(ctx, plan, store, ledger, stage, partial)
+	var exportErr error
+	if snapshot {
+		exportErr = tierexport.ExportSnapshot(ctx, plan, store, ledger, stage, partial)
+	} else {
+		exportErr = tierexport.Export(ctx, plan, store, ledger, stage, partial)
+	}
 	if exportErr == nil && snapshot {
 		exportErr = tierexport.CaptureLocal(ctx, cfg.Backing, cfg.Visible, partial, cfg.MinFreeBytes)
 		if exportErr == nil {

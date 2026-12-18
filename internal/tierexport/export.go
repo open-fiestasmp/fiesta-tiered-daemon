@@ -191,6 +191,15 @@ func checkTierFiles(ctx context.Context, root string) error {
 // Export writes verified bundles into an existing private, empty directory.
 // A manifest is published only after every bundle has been copied and synced.
 func Export(ctx context.Context, regions []index.Region, source Fetcher, ledger *localspace.Ledger, stage, output string) error {
+	return export(ctx, regions, source, ledger, stage, output, false)
+}
+
+// ExportSnapshot places remote members in the Paper world directory layout.
+func ExportSnapshot(ctx context.Context, regions []index.Region, source Fetcher, ledger *localspace.Ledger, stage, output string) error {
+	return export(ctx, regions, source, ledger, stage, output, true)
+}
+
+func export(ctx context.Context, regions []index.Region, source Fetcher, ledger *localspace.Ledger, stage, output string, snapshot bool) error {
 	if err := privateDirectory(output); err != nil {
 		return err
 	}
@@ -211,7 +220,11 @@ func Export(ctx context.Context, regions []index.Region, source Fetcher, ledger 
 		if spaceErr != nil {
 			return errors.Join(spaceErr, prepared.Cleanup())
 		}
-		record, copyErr := copyBundle(ctx, output, region, prepared)
+		destination := filepath.Join(output, region.Dimension)
+		if snapshot {
+			destination = filepath.Join(destination, dimensionDirectory(region.Dimension))
+		}
+		record, copyErr := copyBundle(ctx, destination, region, prepared)
 		if err := errors.Join(copyErr, prepared.Cleanup()); err != nil {
 			return err
 		}
@@ -263,7 +276,7 @@ func copyBundle(ctx context.Context, output string, region index.Region, prepare
 		if err := ctx.Err(); err != nil {
 			return Record{}, err
 		}
-		dir := filepath.Join(output, region.Dimension, f.Component)
+		dir := filepath.Join(output, f.Component)
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			return Record{}, err
 		}

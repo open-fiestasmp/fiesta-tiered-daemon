@@ -370,6 +370,8 @@ for the combined snapshot. Add `-execute` to download and publish it. The
 space check includes one recall stage and allocation overhead. An interrupted
 export leaves private staging for review.
 
+The snapshot uses Paper's world layout. The Nether and End visible roots must
+be the `DIM-1` and `DIM1` directories inside their respective world folders.
 The snapshot covers only the configured Overworld, Nether and End. Back up the
 maintenance world and other server data separately. File hashes, modes and
 modification times are checked. Ownership, ACLs and extended attributes are

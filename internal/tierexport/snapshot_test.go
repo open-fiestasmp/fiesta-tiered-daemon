@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
 
@@ -23,17 +24,18 @@ func snapshotFixture(t *testing.T) (*fixture, map[string]string) {
 				t.Fatal(err)
 			}
 		}
-		root := filepath.Join(base, dim)
+		world := filepath.Join(base, dim)
+		root := filepath.Join(world, dimensionDirectory(dim))
 		visible[dim] = root
 		for _, comp := range components {
 			if err := os.MkdirAll(filepath.Join(root, comp), 0700); err != nil {
 				t.Fatal(err)
 			}
 		}
-		if err := os.WriteFile(filepath.Join(root, "level.dat"), []byte("world metadata "+dim), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(world, "level.dat"), []byte("world metadata "+dim), 0600); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(root, "session.lock"), []byte("lock"), 0600); err != nil {
+		if err := os.WriteFile(filepath.Join(world, "session.lock"), []byte("lock"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -50,7 +52,30 @@ func TestOfflineSnapshotCombinesAndVerifiesLocalAndRemote(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Export(ctx, plan, f.store, f.ledger, f.stage, f.output); err != nil {
+	for _, dim := range []string{"nether", "end"} {
+		for name, data := range f.want {
+			path := filepath.Join(f.roots[dim], name)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		key := index.Key{Dimension: dim, RegionX: f.key.RegionX, RegionZ: f.key.RegionZ}
+		m, err := f.store.Put(ctx, f.roots[dim], key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, index.Region{Key: key, Filename: "r.-1.-1.mca", RawBytes: m.RawBytes,
+			SHA256: m.BundleSHA256, StoredSHA256: m.BundleSHA256})
+		for name := range f.want {
+			if err := os.Remove(filepath.Join(f.roots[dim], name)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := ExportSnapshot(ctx, plan, f.store, f.ledger, f.stage, f.output); err != nil {
 		t.Fatal(err)
 	}
 	if err := CaptureLocal(ctx, f.roots, visible, f.output, 1); err != nil {
@@ -68,10 +93,12 @@ func TestOfflineSnapshotCombinesAndVerifiesLocalAndRemote(t *testing.T) {
 			t.Fatal("copied session lock")
 		}
 	}
-	for path, want := range f.want {
-		got, err := os.ReadFile(filepath.Join(f.output, "overworld", path))
-		if err != nil || string(got) != string(want) {
-			t.Fatalf("remote %s: %v", path, err)
+	for _, dim := range dimensions {
+		for path, want := range f.want {
+			got, err := os.ReadFile(filepath.Join(f.output, dim, dimensionDirectory(dim), path))
+			if err != nil || string(got) != string(want) {
+				t.Fatalf("remote %s/%s: %v", dim, path, err)
+			}
 		}
 	}
 	if _, err := os.Stat(filepath.Join(f.output, "overworld", "region", "r.2.3.mca")); err != nil {
@@ -125,7 +152,7 @@ func TestSnapshotVerificationRejectsExtraAndMissingFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Export(ctx, plan, f.store, f.ledger, f.stage, f.output); err != nil {
+	if err := ExportSnapshot(ctx, plan, f.store, f.ledger, f.stage, f.output); err != nil {
 		t.Fatal(err)
 	}
 	if err := CaptureLocal(ctx, f.roots, visible, f.output, 1); err != nil {

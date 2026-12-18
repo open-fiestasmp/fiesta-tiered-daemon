@@ -38,6 +38,24 @@ type LocalManifest struct {
 
 var components = []string{"region", "entities", "poi"}
 
+func dimensionDirectory(dimension string) string {
+	switch dimension {
+	case "nether":
+		return "DIM-1"
+	case "end":
+		return "DIM1"
+	default:
+		return ""
+	}
+}
+
+func worldDirectory(visible, dimension string) string {
+	if dimensionDirectory(dimension) != "" {
+		return filepath.Dir(visible)
+	}
+	return visible
+}
+
 // CaptureLocal adds the three offline worlds to an exported remote overlay.
 // The caller must hold the same writer barriers used for Plan and Export.
 // An error leaves the partial output unpublished.
@@ -113,8 +131,15 @@ func walkLocal(ctx context.Context, backing, visible map[string]string, visit fu
 					}
 					return visit(dim, prefix, path, entry)
 				}
-				if entry.Name() == ".world-tier" || metadata && rel == "region" || metadata && rel == "entities" || metadata && rel == "poi" {
+				if entry.Name() == ".world-tier" {
 					return filepath.SkipDir
+				}
+				if metadata {
+					for _, component := range components {
+						if rel == filepath.Join(dimensionDirectory(dim), component) {
+							return filepath.SkipDir
+						}
+					}
 				}
 				if metadata && entry.Name() == "session.lock" && !entry.IsDir() {
 					return nil
@@ -125,11 +150,11 @@ func walkLocal(ctx context.Context, backing, visible map[string]string, visit fu
 				return visit(dim, filepath.Join(prefix, rel), path, entry)
 			})
 		}
-		if err := walk(visible[dim], "", true); err != nil {
+		if err := walk(worldDirectory(visible[dim], dim), "", true); err != nil {
 			return err
 		}
 		for _, component := range components {
-			if err := walk(filepath.Join(backing[dim], component), component, false); err != nil {
+			if err := walk(filepath.Join(backing[dim], component), filepath.Join(dimensionDirectory(dim), component), false); err != nil {
 				return err
 			}
 		}
@@ -202,7 +227,29 @@ func validateLocal(ctx context.Context, backing, visible map[string]string, outp
 		return errors.New("three world roots are required")
 	}
 	var roots []string
+	var worlds []string
 	for _, dim := range dimensions {
+		if component := dimensionDirectory(dim); component != "" && filepath.Base(visible[dim]) != component {
+			return errors.New("Nether and End visible roots must be their Paper dimension directories")
+		}
+		world := worldDirectory(visible[dim], dim)
+		if world == "/" || !filepath.IsAbs(world) || filepath.Clean(world) != world {
+			return errors.New("world directories must be clean absolute paths")
+		}
+		for _, other := range worlds {
+			if world == other || strings.HasPrefix(world, other+"/") || strings.HasPrefix(other, world+"/") {
+				return errors.New("world directories must be disjoint")
+			}
+		}
+		for _, root := range roots {
+			if root != visible[dim] && (root == world || strings.HasPrefix(root, world+"/") || strings.HasPrefix(world, root+"/")) {
+				return errors.New("world directories must be disjoint from other roots")
+			}
+		}
+		if output == world || strings.HasPrefix(output, world+"/") || strings.HasPrefix(world, output+"/") {
+			return errors.New("world directories and output must be disjoint")
+		}
+		worlds = append(worlds, world)
 		for _, root := range []string{backing[dim], visible[dim]} {
 			resolved, err := filepath.EvalSymlinks(root)
 			info, statErr := os.Lstat(root)
@@ -214,12 +261,23 @@ func validateLocal(ctx context.Context, backing, visible map[string]string, outp
 			if err := unix.Statfs(root, &fs); err != nil || fs.Type == unix.FUSE_SUPER_MAGIC {
 				return errors.New("world roots must be local non-FUSE directories")
 			}
+			if root == backing[dim] && (root == world || strings.HasPrefix(root, world+"/") || strings.HasPrefix(world, root+"/")) {
+				return errors.New("backing and world directories must be disjoint")
+			}
 			for _, other := range append(roots, output) {
 				if root == other || strings.HasPrefix(root, other+"/") || strings.HasPrefix(other, root+"/") {
 					return errors.New("world roots and output must be disjoint")
 				}
 			}
 			roots = append(roots, root)
+		}
+	}
+	for _, world := range worlds {
+		for _, dim := range dimensions {
+			root := backing[dim]
+			if root == world || strings.HasPrefix(root, world+"/") || strings.HasPrefix(world, root+"/") {
+				return errors.New("backing and world directories must be disjoint")
+			}
 		}
 	}
 	mounts, err := os.ReadFile("/proc/self/mountinfo")
@@ -230,16 +288,22 @@ func validateLocal(ctx context.Context, backing, visible map[string]string, outp
 	for i, root := range roots {
 		allRoots[fmt.Sprint(i)] = root
 	}
+	for _, dim := range dimensions {
+		allRoots[dim] = worldDirectory(visible[dim], dim)
+	}
 	if err := checkMounts(string(mounts), allRoots); err != nil {
 		return err
 	}
-	for _, dim := range dimensions {
-		for _, root := range []string{backing[dim], visible[dim]} {
-			if err := checkTierFiles(ctx, root); err != nil {
-				return err
-			}
+	for _, world := range worlds {
+		if err := checkTierFiles(ctx, world); err != nil {
+			return err
 		}
-		level, err := os.Lstat(filepath.Join(visible[dim], "level.dat"))
+	}
+	for _, dim := range dimensions {
+		if err := checkTierFiles(ctx, backing[dim]); err != nil {
+			return err
+		}
+		level, err := os.Lstat(filepath.Join(worldDirectory(visible[dim], dim), "level.dat"))
 		if err != nil || !level.Mode().IsRegular() {
 			return errors.New("each visible world must contain a regular level.dat")
 		}
@@ -422,7 +486,7 @@ func VerifySnapshot(ctx context.Context, output string) error {
 		for _, f := range region.Files {
 			files = append(files, index.BundleFile{Component: f.Component, Filename: f.Filename, RawBytes: f.RawBytes,
 				SHA256: f.SHA256, Mode: f.Mode, ModTime: f.ModTime})
-			if err := add(region.Dimension, filepath.Join(f.Component, f.Filename),
+			if err := add(region.Dimension, filepath.Join(dimensionDirectory(region.Dimension), f.Component, f.Filename),
 				expectedFile{f.RawBytes, f.SHA256, f.Mode, f.ModTime}); err != nil {
 				return err
 			}
@@ -450,7 +514,7 @@ func VerifySnapshot(ctx context.Context, output string) error {
 		}
 		want, ok := expected[relative]
 		if !ok || !entry.Type().IsRegular() {
-			return errors.New("snapshot contains an unexpected file")
+			return fmt.Errorf("snapshot contains an unexpected file %s", relative)
 		}
 		fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 		if err != nil {
