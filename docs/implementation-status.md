@@ -16,6 +16,12 @@ Startup now rejects legacy remote markers in both visible and backing world
 directories before recovery or mounting. Production rollout still requires
 an independent tier-aware backup and a reviewed rollback procedure.
 
+The full disposable runtime test exposed a restart rejection caused by Paper's
+empty lease files. Startup now accepts only regular, single-link, empty files
+with the expected lease names and still rejects remote markers. The corrected
+Paper/FUSE/SFTP test passed transfer, recall and restart, with a synthetic
+full-bundle recall of about 10.7 seconds. Go race tests and vet passed.
+
 ## Offline layout rehearsal — 2026-12-18
 
 The isolated layout utility moves component directories by same-filesystem

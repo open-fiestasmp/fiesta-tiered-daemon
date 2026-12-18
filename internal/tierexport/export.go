@@ -147,9 +147,10 @@ func checkMounts(mountinfo string, roots map[string]string) error {
 }
 
 var accessMarker = regexp.MustCompile(`^r\.-?[0-9]+\.-?[0-9]+\.touch$`)
+var paperLease = regexp.MustCompile(`^r\.-?[0-9]+\.-?[0-9]+\.lock$`)
 
 // CheckLegacyTierState rejects legacy remote markers that the daemon index
-// cannot account for. Access-only markers are safe to leave in place.
+// cannot account for. Access markers and empty Paper lease files may remain.
 func CheckLegacyTierState(ctx context.Context, root string) error {
 	return filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
@@ -172,16 +173,33 @@ func CheckLegacyTierState(ctx context.Context, root string) error {
 			return err
 		}
 		for _, item := range entries {
-			if item.Name() != "access" || !item.IsDir() || item.Type()&os.ModeSymlink != 0 {
+			var pattern *regexp.Regexp
+			switch item.Name() {
+			case "access":
+				pattern = accessMarker
+			case "paper-leases":
+				pattern = paperLease
+			default:
 				return errors.New("legacy remote tier state requires a separate export")
 			}
-			markers, err := os.ReadDir(filepath.Join(path, "access"))
+			if !item.IsDir() || item.Type()&os.ModeSymlink != 0 {
+				return errors.New("invalid legacy tier directory")
+			}
+			directory := filepath.Join(path, item.Name())
+			markers, err := os.ReadDir(directory)
 			if err != nil {
 				return err
 			}
 			for _, marker := range markers {
-				if !marker.Type().IsRegular() || !accessMarker.MatchString(marker.Name()) {
-					return errors.New("invalid legacy access marker")
+				if !marker.Type().IsRegular() || !pattern.MatchString(marker.Name()) {
+					return errors.New("invalid legacy tier marker")
+				}
+				if item.Name() == "paper-leases" {
+					var st unix.Stat_t
+					if err := unix.Lstat(filepath.Join(directory, marker.Name()), &st); err != nil ||
+						st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || st.Size != 0 {
+						return errors.New("invalid Paper lease file")
+					}
 				}
 			}
 		}
