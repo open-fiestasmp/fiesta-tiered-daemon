@@ -21,7 +21,7 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/tierexport"
 )
 
-func liveVolumeConfig(t *testing.T) (sftptransport.Config, string) {
+func liveVolumeConfig(t *testing.T) (sftptransport.Config, string, int64) {
 	t.Helper()
 	filename := os.Getenv("FIESTA_TEST_VOLUME_CONFIG")
 	if filename == "" {
@@ -40,6 +40,7 @@ func liveVolumeConfig(t *testing.T) (sftptransport.Config, string) {
 		DriverSHA256      string `json:"quota_driver_sha256"`
 		AccountRoot       string `json:"account_root"`
 		TierRoot          string `json:"tier_root"`
+		Tier2LimitBytes   int64  `json:"tier2_limit_bytes"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		t.Fatal(err)
@@ -47,18 +48,22 @@ func liveVolumeConfig(t *testing.T) (sftptransport.Config, string) {
 	if raw.VolumeImage == "" || raw.AccountRoot != raw.TierRoot {
 		t.Fatal("test requires a dedicated volume")
 	}
+	limits, err := index.Tier2LimitsFor(raw.Tier2LimitBytes)
+	if err != nil || raw.Tier2LimitBytes != limits.Hard {
+		t.Fatal("test requires an explicit dedicated volume limit")
+	}
 	cfg := sftptransport.Config{Address: raw.Address, Username: raw.Username, IdentityFile: raw.IdentityFile,
 		HostKeySHA256: raw.HostKeySHA256, HostKeyAlgorithm: raw.HostKeyAlgorithm, Root: raw.TierRoot,
 		QuotaVolumeImage: raw.VolumeImage, QuotaDriverSHA256: raw.DriverSHA256, ConnectTimeout: 5 * time.Second}
-	return cfg, raw.AccountRoot
+	return cfg, raw.AccountRoot, limits.Hard
 }
 
 func TestDedicatedVolumeReadLatency(t *testing.T) {
-	cfg, account := liveVolumeConfig(t)
+	cfg, account, limit := liveVolumeConfig(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
 	defer cancel()
 	started := time.Now()
-	if _, err := osquota.CollectRemoteQuota(ctx, cfg, account, 30_000_000_000); err != nil {
+	if _, err := osquota.CollectRemoteQuota(ctx, cfg, account, limit); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("quota verification: %s", time.Since(started))
@@ -75,7 +80,7 @@ func TestDedicatedVolumeReadLatency(t *testing.T) {
 	}
 	t.Logf("directory verification: %s", time.Since(started))
 	started = time.Now()
-	verified, err := osquota.DialVerifiedVolume(ctx, cfg, account, 30_000_000_000)
+	verified, err := osquota.DialVerifiedVolume(ctx, cfg, account, limit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,8 +89,8 @@ func TestDedicatedVolumeReadLatency(t *testing.T) {
 }
 
 func TestDedicatedVolumeRoundTrip(t *testing.T) {
-	cfg, account := liveVolumeConfig(t)
-	store, err := NewWithLimit(cfg, account, 30_000_000_000)
+	cfg, account, limit := liveVolumeConfig(t)
+	store, err := NewWithLimit(cfg, account, limit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,10 +213,22 @@ func TestDedicatedVolumeRoundTrip(t *testing.T) {
 		_ = writer.CloseWithError(err)
 		done <- err
 	}()
-	verifyErr := tierexport.VerifyStream(ctx, reader)
+	received := filepath.Join(base, "snapshot.tar")
+	digest, verifyErr := tierexport.ReceiveStream(ctx, reader, received, 1<<20, 1<<20)
 	_ = reader.CloseWithError(verifyErr)
 	if err := errors.Join(verifyErr, <-done); err != nil {
 		t.Fatal(err)
 	}
-	t.Log("verified a streamed snapshot using the synthetic SFTP bundle")
+	if len(digest) != 64 {
+		t.Fatal("received snapshot digest is missing")
+	}
+	archive, err := os.Open(received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restoreErr := tierexport.RestoreStream(ctx, archive, filepath.Join(base, "restored"), 1<<20, 1<<20)
+	if err := errors.Join(restoreErr, archive.Close()); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("retained and restored a streamed snapshot using the synthetic SFTP bundle")
 }

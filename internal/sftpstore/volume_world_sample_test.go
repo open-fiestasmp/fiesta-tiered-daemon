@@ -27,9 +27,10 @@ func TestDedicatedVolumeWorldSample(t *testing.T) {
 	if root == "" {
 		t.Skip("requires an explicitly selected read-only dimension root")
 	}
-	cfg, account := liveVolumeConfig(t)
+	cfg, account, limit := liveVolumeConfig(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 480*time.Second)
 	defer cancel()
+	started := time.Now()
 	inventory, err := bundle.Discover(ctx, root, "overworld")
 	if err != nil {
 		t.Fatal(err)
@@ -65,8 +66,9 @@ func TestDedicatedVolumeWorldSample(t *testing.T) {
 	if len(source) == 0 {
 		t.Fatal("no stable small sample found")
 	}
+	t.Logf("selected a stable sample in %s", time.Since(started))
 	key := index.Key{Dimension: "overworld", RegionX: 100000000 + time.Now().UnixNano()%100000000, RegionZ: 100000000}
-	store, err := NewWithLimit(cfg, account, 30_000_000_000)
+	store, err := NewWithLimit(cfg, account, limit)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,15 +99,24 @@ func TestDedicatedVolumeWorldSample(t *testing.T) {
 			t.Fatalf("source changed while copying: %v", errors.Join(copyErr, closeErr))
 		}
 	}
+	copied, err := bundle.ScanRegion(ctx, copyRoot, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := index.BundleManifestHash(copied)
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		if err := store.RemoveVerified(cleanupCtx, key, expected); err != nil {
+			t.Errorf("remove verified synthetic sample: %v", err)
+		}
+	})
+	started = time.Now()
 	manifest, err := store.PutBounded(ctx, copyRoot, key, 4<<20)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err != nil {
-			t.Errorf("remove verified synthetic sample: %v", err)
-		}
-	})
+	t.Logf("uploaded and verified sample in %s", time.Since(started))
 	if len(manifest.Files) != len(source) {
 		t.Fatal("sample manifest does not contain every copied file")
 	}

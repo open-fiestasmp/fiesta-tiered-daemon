@@ -7,8 +7,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -21,19 +23,69 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/chunkylock"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftpstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/startup"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
 	"golang.org/x/sys/unix"
 )
 
-// This test requires the isolated namespace, loopback SSH and Btrfs account
-// created by check-paper-sftp-quota.sh. Never point it at a live service.
+func runtimeVolumeTestConfig(t *testing.T, filename string) (sftptransport.Config, string, int64) {
+	t.Helper()
+	if !filepath.IsAbs(filename) || filepath.Clean(filename) != filename {
+		t.Fatal("volume test config must be a clean absolute path")
+	}
+	fd, err := unix.Open(filename, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal("cannot open private volume test config")
+	}
+	f := os.NewFile(uintptr(fd), filename)
+	defer f.Close()
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || st.Mode&0077 != 0 ||
+		st.Uid != uint32(os.Geteuid()) || st.Nlink != 1 {
+		t.Fatal("volume test config must be an owned private regular file")
+	}
+	var raw struct {
+		Address          string `json:"address"`
+		Username         string `json:"username"`
+		IdentityFile     string `json:"identity_file"`
+		HostKeySHA256    string `json:"host_key_sha256"`
+		HostKeyAlgorithm string `json:"host_key_algorithm"`
+		VolumeImage      string `json:"quota_volume_image"`
+		DriverSHA256     string `json:"quota_driver_sha256"`
+		AccountRoot      string `json:"account_root"`
+		TierRoot         string `json:"tier_root"`
+		Limit            int64  `json:"tier2_limit_bytes"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(f, 16*1024))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&raw) != nil || decoder.Decode(&struct{}{}) != io.EOF || raw.VolumeImage == "" ||
+		raw.AccountRoot == "" || raw.AccountRoot != raw.TierRoot {
+		t.Fatal("invalid dedicated volume test config")
+	}
+	limits, err := index.Tier2LimitsFor(raw.Limit)
+	if err != nil || limits.Hard != raw.Limit {
+		t.Fatal("an explicit dedicated volume limit is required")
+	}
+	remote := sftptransport.Config{Address: raw.Address, Username: raw.Username, IdentityFile: raw.IdentityFile,
+		HostKeySHA256: raw.HostKeySHA256, HostKeyAlgorithm: raw.HostKeyAlgorithm, Root: raw.TierRoot,
+		QuotaVolumeImage: raw.VolumeImage, QuotaDriverSHA256: raw.DriverSHA256, ConnectTimeout: 5 * time.Second}
+	if err := remote.Validate(); err != nil {
+		t.Fatal("invalid dedicated volume transport")
+	}
+	return remote, raw.AccountRoot, limits.Hard
+}
+
+// This test requires a private mount namespace and a disposable Paper service.
+// The optional dedicated-volume config uses only a unique synthetic region.
 func TestRuntimePaperSFTPDisposable(t *testing.T) {
 	if os.Getenv("FIESTA_TEST_RUNTIME_E2E") != "1" {
 		t.Skip("requires the disposable runtime integration fixture")
 	}
-	if os.Geteuid() != 0 || os.Getenv("FIESTA_TEST_QUOTA_SFTP") != "1" ||
+	volumeConfig := os.Getenv("FIESTA_TEST_RUNTIME_VOLUME_CONFIG")
+	if os.Geteuid() != 0 || (volumeConfig == "" && os.Getenv("FIESTA_TEST_QUOTA_SFTP") != "1") ||
 		os.Getenv("FIESTA_TEST_FUSE") != "1" || os.Getenv("FIESTA_PARENT_MNT_NS") == "" {
 		t.Fatal("disposable root, FUSE and quota fixture required")
 	}
@@ -47,10 +99,15 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 		HostKeyAlgorithm: "ssh-ed25519", Root: os.Getenv("FIESTA_TEST_SFTP_ROOT"), ConnectTimeout: 5 * time.Second,
 	}
 	account := os.Getenv("FIESTA_TEST_SFTP_ACCOUNT")
-	host, _, err := net.SplitHostPort(remote.Address)
-	if err != nil || host != "127.0.0.1" || !strings.HasPrefix(account, "/tmp/fiesta-tier-e2e.") ||
-		remote.Root != filepath.Join(account, "regions") {
-		t.Fatal("only the disposable loopback account is allowed")
+	var limit int64
+	if volumeConfig != "" {
+		remote, account, limit = runtimeVolumeTestConfig(t, volumeConfig)
+	} else {
+		host, _, err := net.SplitHostPort(remote.Address)
+		if err != nil || host != "127.0.0.1" || !strings.HasPrefix(account, "/tmp/fiesta-tier-e2e.") ||
+			remote.Root != filepath.Join(account, "regions") {
+			t.Fatal("only the disposable loopback account is allowed")
+		}
 	}
 	jar := os.Getenv("FIESTA_TEST_PAPER_JAR")
 	if !filepath.IsAbs(jar) {
@@ -86,7 +143,7 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 		ControlDirectory: filepath.Join(base, "control"), ChunkyLock: filepath.Join(base, "chunky.lock"),
 		PaperService: fmt.Sprintf("fiesta-runtime-test-%d.service", os.Getpid()),
 		Backing:      map[string]string{}, Visible: map[string]string{}, Remote: remote, AccountRoot: account,
-		MinFreeBytes: 15 << 30, AllowPilot: true,
+		MinFreeBytes: 15 << 30, AllowPilot: true, Tier2LimitBytes: limit,
 	}
 	if raw := os.Getenv("FIESTA_TEST_TIER2_LIMIT_BYTES"); raw != "" {
 		cfg.Tier2LimitBytes, err = strconv.ParseInt(raw, 10, 64)
@@ -113,13 +170,27 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 	write(cfg.ChunkyLock, nil)
 	write(filepath.Join(cfg.ControlDirectory, "control.lock"), nil)
 	key := index.Key{Dimension: "overworld", RegionX: 303, RegionZ: 303}
+	var remoteStore *sftpstore.Store
+	if volumeConfig != "" {
+		coordinate := 100_000_000 + time.Now().UnixNano()%100_000_000
+		key.RegionX, key.RegionZ = coordinate, -coordinate
+		remoteStore, err = sftpstore.NewWithLimit(remote, account, limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := remoteStore.Verify(context.Background(), key, strings.Repeat("a", 64)); !errors.Is(err, objectstore.ErrObjectAbsent) {
+			t.Fatalf("synthetic remote region is not confirmed absent: %v", err)
+		}
+	}
 	terrain := make([]byte, 3*4096)
 	terrain[2], terrain[3] = 2, 1
 	binary.BigEndian.PutUint32(terrain[8192:8196], 1)
 	terrain[8196] = 0x82
+	regionName := fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ)
+	chunkName := fmt.Sprintf("c.%d.%d.mcc", key.RegionX*32, key.RegionZ*32)
 	files := map[string][]byte{
-		"region/r.303.303.mca": terrain, "region/c.9696.9696.mcc": []byte("oversized chunk fixture"),
-		"entities/r.303.303.mca": make([]byte, 8192), "poi/r.303.303.mca": make([]byte, 8192),
+		"region/" + regionName: terrain, "region/" + chunkName: []byte("oversized chunk fixture"),
+		"entities/" + regionName: make([]byte, 8192), "poi/" + regionName: make([]byte, 8192),
 	}
 	for name, data := range files {
 		write(filepath.Join(cfg.Visible["overworld"], name), data)
@@ -258,6 +329,20 @@ sys.stdin.read()
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
+	cleanRemote := false
+	if remoteStore != nil {
+		t.Cleanup(func() {
+			if !cleanRemote {
+				t.Error("synthetic remote object retained for recovery review")
+				return
+			}
+			cleanupCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			defer cancel()
+			if err := remoteStore.RemoveVerified(cleanupCtx, key, index.BundleManifestHash(indexed)); err != nil {
+				t.Errorf("remove verified synthetic remote object: %v", err)
+			}
+		})
+	}
 	r, err := Start(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -342,7 +427,7 @@ sys.stdin.read()
 	if !errors.Is(busyErr, ErrPilotDeferred) {
 		t.Fatalf("busy Chunky did not defer before staging: %v", busyErr)
 	}
-	if _, err := os.Stat(filepath.Join(cfg.Backing["overworld"], "region", "r.303.303.mca")); err != nil {
+	if _, err := os.Stat(filepath.Join(cfg.Backing["overworld"], "region", regionName)); err != nil {
 		t.Fatalf("busy Chunky changed the source: %v", err)
 	}
 	reservations, err := r.index.Reservations(index.USA)
@@ -364,7 +449,7 @@ sys.stdin.read()
 		}
 	}
 	startRecall := time.Now()
-	data, err := os.ReadFile(filepath.Join(cfg.Visible["overworld"], "region", "r.303.303.mca"))
+	data, err := os.ReadFile(filepath.Join(cfg.Visible["overworld"], "region", regionName))
 	if err != nil || !bytes.Equal(data, terrain) {
 		t.Fatalf("cold read: %v", err)
 	}
@@ -379,6 +464,7 @@ sys.stdin.read()
 	if err != nil || row.Tier != index.India || row.State != index.Active || row.RemoteReady {
 		t.Fatalf("recalled state %+v: %v", row, err)
 	}
+	cleanRemote = true
 	if err := r.Close(); err == nil {
 		t.Fatal("runtime closed while Paper was active")
 	}

@@ -118,7 +118,8 @@ func OpenSFTP(ctx context.Context, sshClient *ssh.Client, root string) (*Session
 		return nil, errors.New("authenticated SSH client is required")
 	}
 	stop := context.AfterFunc(ctx, func() { _ = sshClient.Close() })
-	sftpClient, err := sftp.NewClient(sshClient, sftp.MaxPacket(32<<10), sftp.MaxConcurrentRequestsPerFile(8))
+	sftpClient, err := sftp.NewClient(sshClient, sftp.MaxPacket(32<<10),
+		sftp.MaxConcurrentRequestsPerFile(8), sftp.UseConcurrentWrites(true))
 	stop()
 	if err != nil {
 		_ = sshClient.Close()

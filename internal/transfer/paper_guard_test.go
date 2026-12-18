@@ -207,7 +207,17 @@ func TestPaperGuardDisposable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	db, err := index.Open(filepath.Join(base, "index.db"))
+	var config sftptransport.Config
+	var account string
+	limit := index.Tier2HardLimit
+	if dedicatedConfig != "" {
+		config, account, limit = dedicatedVolumeTestConfig(t, dedicatedConfig)
+	}
+	limits, err := index.Tier2LimitsFor(limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := index.OpenWithOptions(filepath.Join(base, "index.db"), index.Options{Tier2LimitBytes: limit})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,7 +238,7 @@ func TestPaperGuardDisposable(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := db.ConfigureQuota(index.USA, index.Tier2HardLimit, index.Tier2HighWater, 0); err != nil {
+	if err := db.ConfigureQuota(index.USA, limits.Hard, limits.High, 0); err != nil {
 		t.Fatal(err)
 	}
 	var store interface {
@@ -236,13 +246,10 @@ func TestPaperGuardDisposable(t *testing.T) {
 		recall.Fetcher
 	}
 	var tier2 Tier2Store
-	var config sftptransport.Config
-	var account string
 	var dedicatedObjects []fixtureObject
 	fixtureRoot := filepath.Join(base, "fixture-copy")
 	if dedicatedConfig != "" {
-		config, account = dedicatedVolumeTestConfig(t, dedicatedConfig)
-		remote, err := sftpstore.NewWithLimit(config, account, 30_000_000_000)
+		remote, err := sftpstore.NewWithLimit(config, account, limit)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -544,7 +551,7 @@ func TestPaperGuardDisposable(t *testing.T) {
 	for _, component := range []string{"region", "entities", "poi"} {
 		mounts = append(mounts, procscan.Mount{Visible: filepath.Join(visible, component), Backing: filepath.Join(backing, component)})
 	}
-	stack := &RemoteQuotaGuard{Transport: config, AccountRoot: account,
+	stack := &RemoteQuotaGuard{Transport: config, AccountRoot: account, Tier2LimitBytes: limit,
 		Base: &ChunkyGuard{Lock: chunky, Base: &DescriptorGuard{Base: guard, Mounts: mounts}}}
 	if err := db.ReconcileExternalUsage(index.USA, 0, time.Now()); err != nil {
 		t.Fatal(err)
@@ -647,7 +654,7 @@ func preserveDedicatedFixture(t *testing.T, backing, copyRoot string, key index.
 	return fixtureObject{key, hash}
 }
 
-func dedicatedVolumeTestConfig(t *testing.T, filename string) (sftptransport.Config, string) {
+func dedicatedVolumeTestConfig(t *testing.T, filename string) (sftptransport.Config, string, int64) {
 	t.Helper()
 	if !filepath.IsAbs(filename) || filepath.Clean(filename) != filename {
 		t.Fatal("dedicated volume config must be a clean absolute path")
@@ -680,8 +687,9 @@ func dedicatedVolumeTestConfig(t *testing.T, filename string) (sftptransport.Con
 	if err := decoder.Decode(&raw); err != nil || decoder.Decode(&struct{}{}) != io.EOF {
 		t.Fatal("invalid dedicated volume config")
 	}
-	if raw.VolumeImage == "" || raw.AccountRoot == "" || raw.AccountRoot != raw.TierRoot || raw.Tier2LimitBytes != index.Tier2HardLimit {
-		t.Fatal("test requires the dedicated volume and its default hard limit")
+	limits, err := index.Tier2LimitsFor(raw.Tier2LimitBytes)
+	if raw.VolumeImage == "" || raw.AccountRoot == "" || raw.AccountRoot != raw.TierRoot || err != nil || raw.Tier2LimitBytes != limits.Hard {
+		t.Fatal("test requires the dedicated volume and an explicit hard limit")
 	}
 	cfg := sftptransport.Config{Address: raw.Address, Username: raw.Username, IdentityFile: raw.IdentityFile,
 		HostKeySHA256: raw.HostKeySHA256, HostKeyAlgorithm: raw.HostKeyAlgorithm, Root: raw.TierRoot,
@@ -689,7 +697,7 @@ func dedicatedVolumeTestConfig(t *testing.T, filename string) (sftptransport.Con
 	if err := cfg.Validate(); err != nil {
 		t.Fatal("invalid dedicated volume transport")
 	}
-	return cfg, raw.AccountRoot
+	return cfg, raw.AccountRoot, limits.Hard
 }
 
 func removeDedicatedFixture(t *testing.T, store *sftpstore.Store, backing string, object fixtureObject) {

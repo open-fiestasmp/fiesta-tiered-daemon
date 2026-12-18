@@ -94,8 +94,8 @@ Offline recovery requires the daemon lifecycle lock, the Paper startup lock, the
 `cmd/fiesta-tier-runtime` assembles the recovery, catalog, FUSE mounts and
 guards. `serve -config /absolute/private.json
 -execute` requires a stopped managed Paper service, a valid index,
-empty visible component directories, and a verified dedicated 30 GB remote
-quota. Startup checks indexed regions without hashing every unindexed region.
+empty visible component directories, and a verified dedicated remote quota.
+Startup checks indexed regions without hashing every unindexed region.
 Unindexed regions cannot be evicted until guarded discovery records them and
 the full idle window passes. Prepare and independently review the world layout
 and all writer barriers before starting it. It does not move or reconfigure live
@@ -180,9 +180,11 @@ The coordinator requires a quota proof bound to the same pinned host, account, a
 
 ## Blockers before a production trial
 
-- The dedicated offload volume is limited to 30 GB with a 28 GB high-water
-  mark. The store checks the pinned volume and preserves 15 GiB of free space
-  on the host before upload. Existing data outside the volume is excluded.
+- The default offload limit is 30 GB with a 28 GB high-water mark. An explicit
+  80–100 GB allocation requires a matching dedicated volume and uses a 5 GB
+  high-water margin. The store checks the pinned volume and preserves 15 GiB
+  of free space on the host before upload. Existing data outside the volume is
+  excluded. Host free space can constrain usage below the volume limit.
 - Verify a complete independent backup, all world-writer barriers, the
   prepared mount layout and recovery procedures before a monitored pilot.
 - The synthetic Paper/FUSE integration and live synthetic SFTP volume check
@@ -286,6 +288,12 @@ This test writes synthetic regions to that remote volume, verifies the
 restored local copies before removing the matching remote objects, and keeps
 failed test files for review. Allow up to 12 minutes. Do not run it against
 an active production tier store or alongside another writer.
+
+The opt-in runtime test also accepts `FIESTA_TEST_RUNTIME_VOLUME_CONFIG`
+with a private, owned quota config. Run it only in the disposable mount
+namespace with `FIESTA_TEST_RUNTIME_E2E=1` and `FIESTA_TEST_FUSE=1`.
+It writes one synthetic region to the selected volume and retains it if
+recovery fails. No live world is mounted or modified.
 
 ### Disposable OpenSSH transfer check
 

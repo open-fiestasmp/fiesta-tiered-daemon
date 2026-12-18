@@ -40,6 +40,12 @@ func TestOpenSSHRoundTrip(t *testing.T) {
 		return remote, nil
 	})
 	source, key, files := fixture(t)
+	name := "entities/r.-1.-1.mca"
+	files[name] = make([]byte, 2<<20)
+	copy(files[name][8192:], bytes.Repeat([]byte("entity fixture"), 160_000))
+	if err := os.WriteFile(filepath.Join(source, name), files[name], 0600); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if _, err := store.Put(ctx, source, key); err == nil {
