@@ -346,16 +346,56 @@ func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.K
 	if err != nil {
 		return objectstore.Manifest{}, err
 	}
-	for _, expected := range manifest.Files {
-		if err := ctx.Err(); err != nil {
-			return objectstore.Manifest{}, err
-		}
+	err = forEachFile(ctx, manifest.Files, func(ctx context.Context, expected objectstore.File) error {
 		filename := path.Join(root, expected.Component, expected.Filename)
 		if err := verifyRemoteFile(ctx, remote, filename, expected); err != nil {
-			return objectstore.Manifest{}, fmt.Errorf("verify %s/%s: %w", expected.Component, expected.Filename, err)
+			return fmt.Errorf("verify %s/%s: %w", expected.Component, expected.Filename, err)
 		}
+		return nil
+	})
+	if err != nil {
+		return objectstore.Manifest{}, err
 	}
 	return manifest, nil
+}
+
+// Limit parallel files as well as SFTP requests per file.
+func forEachFile(ctx context.Context, files []objectstore.File, visit func(context.Context, objectstore.File) error) error {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan objectstore.File)
+	var workers sync.WaitGroup
+	var once sync.Once
+	var firstErr error
+	for range min(len(files), 4) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for file := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				if err := visit(ctx, file); err != nil {
+					once.Do(func() { firstErr = err; cancel() })
+					return
+				}
+			}
+		}()
+	}
+send:
+	for _, file := range files {
+		select {
+		case jobs <- file:
+		case <-ctx.Done():
+			break send
+		}
+	}
+	close(jobs)
+	workers.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
 }
 
 type removalInspection struct {
@@ -472,7 +512,7 @@ func verifyRemoteFile(ctx context.Context, remote remoteFS, filename string, exp
 		_ = file.Close()
 		return errors.New("opened Tier 2 member changed type or size")
 	}
-	copyErr := copyAndHash(ctx, io.Discard, file, expected.RawBytes, expected.SHA256)
+	copyErr := copyAndHashFromRemote(ctx, io.Discard, file, expected.RawBytes, expected.SHA256)
 	after, statErr := file.Stat()
 	closeErr := file.Close()
 	if copyErr != nil {
@@ -524,6 +564,48 @@ func copyAndHash(ctx context.Context, destination io.Writer, source io.Reader, s
 		return errors.New("file size or SHA-256 does not match the manifest")
 	}
 	return nil
+}
+
+// SFTP files implement WriterTo with bounded, concurrent read requests.
+// Keep hashing and cancellation in the write path when using that fast path.
+func copyAndHashFromRemote(ctx context.Context, destination io.Writer, source io.Reader, size int64, expectedHash string) error {
+	stream, ok := source.(io.WriterTo)
+	if !ok {
+		return copyAndHash(ctx, destination, source, size, expectedHash)
+	}
+	if size < 0 {
+		return errors.New("invalid file size")
+	}
+	hash := sha256.New()
+	writer := &boundedHashWriter{ctx: ctx, writer: io.MultiWriter(destination, hash), remaining: size}
+	if _, err := stream.WriteTo(writer); err != nil {
+		return err
+	}
+	if writer.remaining != 0 || hex.EncodeToString(hash.Sum(nil)) != strings.ToLower(expectedHash) {
+		return errors.New("file size or SHA-256 does not match the manifest")
+	}
+	return ctx.Err()
+}
+
+type boundedHashWriter struct {
+	ctx       context.Context
+	writer    io.Writer
+	remaining int64
+}
+
+func (w *boundedHashWriter) Write(data []byte) (int, error) {
+	if err := w.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if int64(len(data)) > w.remaining {
+		return 0, errors.New("file is larger than its manifest size")
+	}
+	n, err := w.writer.Write(data)
+	w.remaining -= int64(n)
+	if err == nil && n != len(data) {
+		err = io.ErrShortWrite
+	}
+	return n, err
 }
 
 func downloadMembers(ctx context.Context, remote remoteFS, root, destination string, files []objectstore.File) error {
@@ -586,7 +668,7 @@ func downloadFile(ctx context.Context, source remoteFile, destination string, ex
 	if err != nil {
 		return err
 	}
-	copyErr := copyAndHash(ctx, output, source, expected.RawBytes, expected.SHA256)
+	copyErr := copyAndHashFromRemote(ctx, output, source, expected.RawBytes, expected.SHA256)
 	if copyErr == nil {
 		copyErr = output.Sync()
 	}

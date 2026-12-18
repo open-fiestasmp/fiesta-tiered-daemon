@@ -264,17 +264,26 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 	if err := writeRemoteManifest(remote, path.Join(stage, "manifest.json"), manifest); err != nil {
 		return objectstore.Manifest{}, fmt.Errorf("write Tier 2 stage manifest; review incomplete stage: %w", err)
 	}
+	components := make(map[string]bool)
 	for _, file := range manifest.Files {
-		if err := ctx.Err(); err != nil {
-			return objectstore.Manifest{}, err
+		if components[file.Component] {
+			continue
 		}
 		componentDir := path.Join(stage, file.Component)
 		if err := s.ensureDirs(remote, componentDir); err != nil {
 			return objectstore.Manifest{}, err
 		}
-		if err := uploadFile(ctx, remote, pathJoinLocal(dimensionRoot, file.Component, file.Filename), path.Join(componentDir, file.Filename), file); err != nil {
-			return objectstore.Manifest{}, fmt.Errorf("upload %s/%s: %w", file.Component, file.Filename, err)
+		components[file.Component] = true
+	}
+	if err := forEachFile(ctx, manifest.Files, func(ctx context.Context, file objectstore.File) error {
+		err := uploadFile(ctx, remote, pathJoinLocal(dimensionRoot, file.Component, file.Filename),
+			path.Join(stage, file.Component, file.Filename), file)
+		if err != nil {
+			return fmt.Errorf("upload %s/%s: %w", file.Component, file.Filename, err)
 		}
+		return nil
+	}); err != nil {
+		return objectstore.Manifest{}, err
 	}
 	checked, err := verifyRemote(ctx, remote, stage, key)
 	if err != nil {

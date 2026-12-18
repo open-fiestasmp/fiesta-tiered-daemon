@@ -125,10 +125,12 @@ func TestDedicatedVolumeWorldSample(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ledger.Close() })
+	started = time.Now()
 	prepared, err := store.Fetch(ctx, key, copyRoot, manifest.BundleSHA256, ledger)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Logf("downloaded and verified sample in %s", time.Since(started))
 	t.Cleanup(func() {
 		if err := prepared.Cleanup(); err != nil {
 			t.Errorf("clean up sample recall: %v", err)

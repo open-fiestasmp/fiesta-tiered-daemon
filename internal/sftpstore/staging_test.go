@@ -86,8 +86,11 @@ func TestUploadStageRejectsChangedOrUnknownData(t *testing.T) {
 			for _, child := range children {
 				if child.IsDir() {
 					files, err := os.ReadDir(filepath.Join(stageRoot, child.Name()))
-					if err != nil || len(files) == 0 {
+					if err != nil {
 						t.Fatalf("stage files: %v", err)
+					}
+					if len(files) == 0 {
+						continue
 					}
 					member = filepath.Join(stageRoot, child.Name(), files[0].Name())
 				}
