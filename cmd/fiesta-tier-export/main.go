@@ -243,18 +243,28 @@ func main() {
 	stream := flag.Bool("stream", false, "write a snapshot tar to standard output")
 	verifyStream := flag.Bool("verify-stream", false, "verify a snapshot tar from standard input")
 	restoreStream := flag.Bool("restore-stream", false, "restore a snapshot tar from standard input into a new directory")
+	receiveStream := flag.Bool("receive-stream", false, "retain and verify a snapshot tar in a new file")
 	reserve := flag.Uint64("reserve-bytes", 0, "minimum free disk space during a stream restore")
 	limit := flag.Uint64("max-bytes", 0, "maximum total file bytes in a stream restore")
 	scratch := flag.String("scratch-parent", "", "private directory for bounded stream staging")
 	flag.Parse()
-	if *restoreStream {
-		if flag.NArg() != 0 || *configPath != "" || *output == "" || *execute || *snapshot || *stream || *verifyStream ||
+	if *restoreStream || *receiveStream {
+		if (*restoreStream && *receiveStream) || flag.NArg() != 0 || *configPath != "" || *output == "" || *execute || *snapshot || *stream || *verifyStream ||
 			*scratch != "" || *reserve < 15<<30 || *limit == 0 {
 			flag.Usage()
 			os.Exit(2)
 		}
 		ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 		defer cancel()
+		if *receiveStream {
+			digest, err := tierexport.ReceiveStream(ctx, os.Stdin, *output, *reserve, *limit)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			fmt.Println(digest)
+			return
+		}
 		if err := tierexport.RestoreStream(ctx, os.Stdin, *output, *reserve, *limit); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

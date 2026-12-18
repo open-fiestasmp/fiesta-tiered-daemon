@@ -406,8 +406,19 @@ fiesta-tier-export -config /private/runtime.json -stream -execute -scratch-paren
   | fiesta-tier-export -verify-stream
 ```
 
-This example verifies and discards the stream. A backup transport must retain
-the exact stream and verify it on the receiving side before declaring success.
+This example verifies and discards the stream. To retain it on a separately
+provisioned backup host, run `-receive-stream` there with a new private output
+path. It checks the size limit and free-space reserve while writing, syncs and
+rereads the archive, verifies both manifests, and prints its SHA-256. It never
+replaces an existing file. The transport must check both the exporter and
+receiver exit statuses before accepting the backup. Keep the digest separately
+on a trusted system. The receiving filesystem must have space for the whole
+archive plus the reserve.
+
+```sh
+fiesta-tier-export -receive-stream -output /private/backups/new-snapshot.tar \
+  -reserve-bytes 16106127360 -max-bytes 150000000000 < snapshot.tar
+```
 
 To recover a retained stream, use `-restore-stream` with a new output path
 under an existing private directory. Set an explicit maximum total file size
