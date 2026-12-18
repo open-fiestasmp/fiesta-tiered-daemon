@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import pwd
 import re
 import shutil
 import stat
@@ -140,7 +141,11 @@ def cleanup_snapshot(stage_root):
 
 def capture_root(request):
     root = Path(request["stage_root"])
-    if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
+    account = pwd.getpwnam("ubuntu")
+    if (root.parent != Path("/var/tmp") or not root.name.startswith("fiesta-world-backup-")
+            or root.resolve(strict=True) != root or not root.is_dir()
+            or root.stat().st_uid != account.pw_uid or root.stat().st_gid != account.pw_gid
+            or stat.S_IMODE(root.stat().st_mode) != 0o2770):
         raise ValueError("invalid staging root")
     return root, root / "tier-capture"
 

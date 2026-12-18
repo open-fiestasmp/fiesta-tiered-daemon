@@ -193,7 +193,15 @@ The coordinator requires a quota proof bound to the same pinned host, account, a
   verified offline export. It requires stopped Paper and tier runtime,
   pinned Git trees for all three dimensions, and the same protected writer
   barriers as the exporter. It does not stop services or publish releases.
-  A coordinated backup service and independent restore rehearsal are still
+  `integrations/offline_backup.py` provides separate capture, publish and
+  cleanup commands. Capture requires the managed Paper, tier runtime,
+  maintenance service and all other world writers to be stopped. Publish only
+  after services resume. The operator must use the existing backup script,
+  verified exporter and private runtime configuration, and supply a new
+  private staging directory under the backup temporary area. Publication
+  rechecks the pinned branches and staged files. Retain a failed capture for
+  inspection until recovery is confirmed.
+- A coordinated backup service and independent restore rehearsal are still
   needed before the live timer can use this path. A full snapshot must be
   read while writers are stopped, so measure the maintenance window first.
 - The synthetic Paper/FUSE integration and live synthetic SFTP volume check
