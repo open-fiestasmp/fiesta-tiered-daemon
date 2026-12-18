@@ -44,7 +44,7 @@ func (p *discoveryPermit) Snapshot(context.Context) (eviction.Evidence, error) {
 func (p *discoveryPermit) Close() error { p.closed = true; return p.closeErr }
 
 func TestObserveRegionRequiresHeldBarriersAndCompleteBundle(t *testing.T) {
-	for _, scenario := range []string{"success", "busy", "unverified", "stale", "future access", "player", "open", "new member", "invalid header", "duplicate", "canceled", "release failed"} {
+	for _, scenario := range []string{"success", "busy", "acquire failed", "unverified", "stale", "future access", "player", "open", "new member", "invalid header", "duplicate", "canceled", "release failed"} {
 		t.Run(scenario, func(t *testing.T) {
 			root := t.TempDir()
 			for _, component := range components {
@@ -81,7 +81,9 @@ func TestObserveRegionRequiresHeldBarriersAndCompleteBundle(t *testing.T) {
 			defer cancel()
 			switch scenario {
 			case "busy":
-				guard.err = errors.New("busy")
+				guard.err = transfer.ErrPaperBusy
+			case "acquire failed":
+				guard.err = errors.New("guard acquisition failed")
 			case "unverified":
 				permit.evidence.FDScanVerified = false
 			case "stale":
@@ -124,8 +126,14 @@ func TestObserveRegionRequiresHeldBarriersAndCompleteBundle(t *testing.T) {
 			if err == nil {
 				t.Fatal("unsafe observation succeeded")
 			}
+			if scenario == "acquire failed" {
+				if !errors.Is(err, errDiscoveryGuard) {
+					t.Fatalf("acquisition failure was not reported: %v", err)
+				}
+				return
+			}
 			if scenario == "release failed" {
-				if !errors.Is(err, errDiscoveryRelease) || !permit.closed {
+				if !errors.Is(err, errDiscoveryGuard) || !permit.closed {
 					t.Fatalf("release failure was not reported: %v", err)
 				}
 				return

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/chunkylock"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/eviction"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
@@ -23,7 +24,7 @@ type discoveryCursor struct {
 	after     [3]index.Key
 }
 
-var errDiscoveryRelease = errors.New("discovery writer guard release failed")
+var errDiscoveryGuard = errors.New("discovery writer guard requires review")
 
 // discoverNext considers one new region per pass. Discovery reads directory
 // entries only; the bundle is hashed after the writer barriers are held.
@@ -78,14 +79,17 @@ func observeRegion(ctx context.Context, db *index.Store, root string, key index.
 	}
 	permit, err := guard.Acquire(ctx, key, paths)
 	if err != nil {
+		if !errors.Is(err, chunkylock.ErrBusy) && !errors.Is(err, transfer.ErrPaperBusy) && !errors.Is(err, transfer.ErrPaperUnavailable) {
+			return errors.Join(errDiscoveryGuard, err)
+		}
 		return err
 	}
 	if permit == nil {
-		return errors.New("writer guard returned no permit")
+		return fmt.Errorf("%w: writer guard returned no permit", errDiscoveryGuard)
 	}
 	defer func() {
 		if closeErr := permit.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("%w: %v", errDiscoveryRelease, closeErr))
+			err = errors.Join(err, fmt.Errorf("%w: %v", errDiscoveryGuard, closeErr))
 		}
 	}()
 	check := func() error {

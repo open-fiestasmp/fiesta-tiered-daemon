@@ -55,7 +55,7 @@ func TestAutomaticStep(t *testing.T) {
 		{name: "space available", plan: Plan{LocalFreeBytes: 100}, wantState: "idle"},
 		{name: "unmeasured", plan: Plan{Candidates: []Candidate{candidate}}, wantState: "idle"},
 		{name: "plan failed", planErr: failed, wantState: "deferred"},
-		{name: "discovery release failed", planErr: errDiscoveryRelease, wantState: "stopped", wantStop: true},
+		{name: "discovery guard failed", planErr: errDiscoveryGuard, wantState: "stopped", wantStop: true},
 		{name: "no candidates", plan: Plan{RemoteMeasured: true}, wantState: "idle"},
 		{name: "invalid size", plan: Plan{RemoteMeasured: true, Candidates: []Candidate{{Key: key, Bytes: PilotMaxBytes + 1}}}, wantState: "stopped", wantStop: true},
 		{name: "guard busy", plan: Plan{RemoteMeasured: true, Candidates: []Candidate{candidate}}, moveErr: ErrPilotDeferred, wantState: "deferred", wantMove: true},

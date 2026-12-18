@@ -67,7 +67,7 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 			}
 			report(AutomaticEvent{State: state, Key: key, Error: err})
 		}
-		if errors.Is(err, errDiscoveryRelease) {
+		if errors.Is(err, errDiscoveryGuard) {
 			return Plan{}, err
 		}
 		return r.Plan(ctx, target)
@@ -107,7 +107,7 @@ func automaticStep(ctx context.Context, target uint64,
 	plan func(context.Context, uint64) (Plan, error),
 	move func(context.Context, index.Key) (transfer.Result, error), last index.Key) (AutomaticEvent, error) {
 	p, err := plan(ctx, target)
-	if errors.Is(err, errDiscoveryRelease) {
+	if errors.Is(err, errDiscoveryGuard) {
 		return AutomaticEvent{State: "stopped", Error: err}, fmt.Errorf("discovery requires review: %w", err)
 	}
 	if err != nil {
