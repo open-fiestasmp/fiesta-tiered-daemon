@@ -114,22 +114,39 @@ def stage_snapshot(exporter, config, stage_root, remote, repos):
     base = base_tree(remote, repos)
     request = {"exporter": str(exporter), "config": str(config),
                "stage_root": str(stage_root), "base": base}
+    run_worker("--worker", request)
+    try:
+        output = stage_root / "tier-capture" / "delta"
+        with (output / "delta.json").open() as source:
+            delta = json.load(source)
+        delta["stage"] = output
+        return plans_from_delta(delta, remote, repos, base)
+    except BaseException:
+        cleanup_snapshot(stage_root)
+        raise
+
+
+def run_worker(mode, request):
     subprocess.run([
         "sudo", "-n", "-u", "fiesta-svc", "/usr/bin/python3", "-B",
-        str(Path(__file__).resolve()), "--worker",
+        str(Path(__file__).resolve()), mode,
     ], input=json.dumps(request), text=True, check=True)
-    output = stage_root / "tier-capture" / "delta"
-    with (output / "delta.json").open() as source:
-        delta = json.load(source)
-    delta["stage"] = output
-    return plans_from_delta(delta, remote, repos, base)
 
 
-def worker(request):
+def cleanup_snapshot(stage_root):
+    """Remove the worker-owned capture after the publisher has finished."""
+    run_worker("--cleanup-worker", {"stage_root": str(stage_root)})
+
+
+def capture_root(request):
     root = Path(request["stage_root"])
     if not root.is_absolute() or root.resolve(strict=True) != root or not root.is_dir():
         raise ValueError("invalid staging root")
-    capture = root / "tier-capture"
+    return root, root / "tier-capture"
+
+
+def worker(request):
+    root, capture = capture_root(request)
     capture.mkdir(mode=0o700)
     os.chmod(capture, 0o700)
     try:
@@ -167,6 +184,13 @@ def worker(request):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--worker"]:
+    if sys.argv[1:] == ["--cleanup-worker"]:
+        _, capture = capture_root(json.load(sys.stdin))
+        if capture.is_symlink():
+            raise ValueError("capture is a symlink")
+        if capture.exists():
+            shutil.rmtree(capture)
+    elif sys.argv[1:] == ["--worker"]:
+        worker(json.load(sys.stdin))
+    else:
         raise SystemExit("this module is called by the backup coordinator")
-    worker(json.load(sys.stdin))
