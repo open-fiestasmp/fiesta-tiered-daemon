@@ -73,5 +73,46 @@ class GitHubBackupTests(unittest.TestCase):
             backup.plans_from_delta(self.delta, self.remote, self.repos, self.base)
 
 
+    def test_private_paths_are_excluded_and_recovered(self):
+        private = lambda path: path.startswith("playerdata/")
+        self.remote["overworld"][3]["playerdata/id.dat"] = {
+            "sha": sha(b"private"), "size": 7,
+        }
+        base = backup.base_tree(self.remote, self.repos, private)
+        self.assertNotIn("overworld/playerdata/id.dat", base)
+        self.delta["files"]["overworld/playerdata/id.dat"] = {
+            "sha": sha(b"private"), "bytes": 7, "changed": True,
+        }
+        path = self.stage / "files" / "overworld" / "playerdata" / "id.dat"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"private")
+        plans = backup.plans_from_delta(self.delta, self.remote, self.repos, base, private)
+        self.assertIn("playerdata/id.dat", plans["overworld"]["selected"])
+        self.assertNotIn("playerdata/id.dat", plans["overworld"]["local_files"])
+        recovered = backup.private_staged_files(self.stage, self.delta, self.repos, private)
+        self.assertEqual(recovered, {"overworld/playerdata/id.dat": path})
+        path.write_bytes(b"changed")
+        with self.assertRaises(ValueError):
+            backup.private_staged_files(self.stage, self.delta, self.repos, private)
+
+    def test_private_unchanged_file_is_rejected(self):
+        self.delta["files"]["overworld/playerdata/id.dat"] = {
+            "sha": sha(b"private"), "bytes": 7, "changed": False,
+        }
+        with self.assertRaises(ValueError):
+            backup.plans_from_delta(
+                self.delta, self.remote, self.repos, self.base,
+                lambda path: path.startswith("playerdata/")
+            )
+
+    def test_private_entries_are_removed_even_when_missing_locally(self):
+        self.remote["end"][3]["playerdata/old.dat"] = {"sha": sha(b"old"), "size": 3}
+        private = lambda path: path.startswith("playerdata/")
+        base = backup.base_tree(self.remote, self.repos, private)
+        plans = backup.plans_from_delta(self.delta, self.remote, self.repos, base, private)
+        self.assertEqual(plans["end"]["selected"], {"playerdata/old.dat"})
+        self.assertEqual(plans["end"]["local_files"], {})
+
+
 if __name__ == "__main__":
     unittest.main()

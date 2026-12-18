@@ -25,14 +25,14 @@ def safe_path(name):
                 and ".." not in path.parts and "\\" not in name and name != ".")
 
 
-def base_tree(remote, repos):
+def base_tree(remote, repos, is_private=lambda name: False):
     base = {}
     if set(repos) != set(DIMENSIONS):
         raise ValueError("all three dimensions are required")
     for dim in DIMENSIONS:
         _, _, _, entries = remote[repos[dim][1]]
         for name, entry in entries.items():
-            if name == "README.md" or name == "session.lock":
+            if name in {"README.md", "session.lock"} or is_private(name):
                 continue
             if not safe_path(name) or not SHA.fullmatch(entry["sha"]):
                 raise ValueError("invalid Git tree entry")
@@ -51,7 +51,7 @@ def blob_sha(path):
     return digest.hexdigest()
 
 
-def plans_from_delta(delta, remote, repos, base):
+def plans_from_delta(delta, remote, repos, base, is_private=lambda name: False):
     if delta.get("version") != 1 or not isinstance(delta.get("files"), dict):
         raise ValueError("invalid delta manifest")
     files = delta["files"]
@@ -73,13 +73,18 @@ def plans_from_delta(delta, remote, repos, base):
     for dim in DIMENSIONS:
         folder, repo, label = repos[dim]
         commit, tree, _, old = remote[repo]
-        selected, local = set(), {}
+        selected = {name for name in old if is_private(name)}
+        local = {}
         stage = delta["stage"] / "files" / dim
         prefix = dim + "/"
         for name, entry in files.items():
             if not name.startswith(prefix):
                 continue
             rel = name[len(prefix):]
+            if is_private(rel):
+                if not entry["changed"]:
+                    raise ValueError("private file unexpectedly present in the public base")
+                continue
             if not entry["changed"]:
                 if old[rel].get("size") != entry["bytes"]:
                     raise ValueError("unchanged file size differs from Git tree")
@@ -99,7 +104,25 @@ def plans_from_delta(delta, remote, repos, base):
     return plans
 
 
-def stage_snapshot(exporter, config, stage_root, remote, repos):
+def private_staged_files(output, delta, repos, is_private):
+    files = {}
+    for name, entry in delta["files"].items():
+        dim, separator, rel = name.partition("/")
+        if not separator or dim not in DIMENSIONS or not safe_path(rel):
+            raise ValueError("invalid snapshot path")
+        if not is_private(rel):
+            continue
+        path = output / "files" / dim / rel
+        info = path.lstat()
+        if (not entry.get("changed") or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or path.resolve() != path or info.st_size != entry["bytes"]
+                or info.st_size > MAX_BLOB or blob_sha(path) != entry["sha"]):
+            raise ValueError("private staged file failed verification")
+        files[f"{repos[dim][1]}/{rel}"] = path
+    return files
+
+
+def stage_snapshot(exporter, config, stage_root, remote, repos, is_private=lambda name: False):
     """Capture while the exporter holds its offline writer barriers.
 
     The caller must keep Paper and all other world writers stopped until this
@@ -112,7 +135,7 @@ def stage_snapshot(exporter, config, stage_root, remote, repos):
             or not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o2770
             or info.st_uid != os.geteuid()):
         raise ValueError("stage root must be a private owned directory")
-    base = base_tree(remote, repos)
+    base = base_tree(remote, repos, is_private)
     request = {"exporter": str(exporter), "config": str(config),
                "stage_root": str(stage_root), "base": base}
     run_worker("--worker", request)
@@ -121,7 +144,7 @@ def stage_snapshot(exporter, config, stage_root, remote, repos):
         with (output / "delta.json").open() as source:
             delta = json.load(source)
         delta["stage"] = output
-        return plans_from_delta(delta, remote, repos, base)
+        return plans_from_delta(delta, remote, repos, base, is_private)
     except BaseException:
         cleanup_snapshot(stage_root)
         raise

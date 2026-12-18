@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from zoneinfo import ZoneInfo
 
 import github_backup as tier
@@ -18,6 +19,9 @@ IST = ZoneInfo("Asia/Kolkata")
 
 
 def load_backup(path):
+    directory = str(Path(path).resolve().parent)
+    if directory not in sys.path:
+        sys.path.insert(0, directory)
     spec = importlib.util.spec_from_file_location("fiesta_backup", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -68,8 +72,9 @@ def capture_maintenance(backup, stage, remote, remaining):
         str(Path(backup.__file__).resolve().with_name("check-world-tier-backup.py")), str(root),
     ], check=True)
     commit, tree, _, old = remote[repo]
-    files = backup.local_files(root)
-    if set(old) - set(files) - backup.REPOSITORY_METADATA:
+    files = backup.public_files(root)
+    private = {name for name in old if backup.private_backup.private_path(name)}
+    if set(old) - set(files) - backup.REPOSITORY_METADATA - private:
         raise ValueError("maintenance snapshot is missing files from the pinned tree")
     size = sum(info.st_size for info in files.values())
     if size > remaining or any(info.st_size > backup.MAX_API_FILE_BYTES for info in files.values()):
@@ -77,7 +82,7 @@ def capture_maintenance(backup, stage, remote, remaining):
     backup.require_free_space(stage, size)
     target = stage / repo
     backup.stage_as_server_user(root, target, sorted(files))
-    after = backup.local_files(root)
+    after = backup.public_files(root)
     if set(after) != set(files) or any(
         backup.stat_signature(after[name]) != backup.stat_signature(info)
         or (target / name).stat().st_size != info.st_size
@@ -86,16 +91,18 @@ def capture_maintenance(backup, stage, remote, remaining):
         raise ValueError("maintenance files changed during capture")
     return {
         "folder": folder, "repo": repo, "label": label, "commit": commit, "tree": tree,
-        "remote_files": old, "local_files": files, "selected": set(files), "stage": target,
+        "remote_files": old, "local_files": files, "selected": set(files) | private, "stage": target,
     }
 
 
-def load_delta(stage, remote, repos):
+def load_delta(stage, remote, repos, is_private):
     output = stage / "tier-capture" / "delta"
     with (output / "delta.json").open() as source:
         delta = json.load(source)
     delta["stage"] = output
-    return tier.plans_from_delta(delta, remote, repos, tier.base_tree(remote, repos))
+    return tier.plans_from_delta(
+        delta, remote, repos, tier.base_tree(remote, repos, is_private), is_private
+    )
 
 
 def capture(backup, exporter, config, stage, maintenance_unit):
@@ -109,14 +116,38 @@ def capture(backup, exporter, config, stage, maintenance_unit):
     os.chmod(stage, 0o2770)
     (stage / ".fiesta-tier-backup").write_text("fiesta-tier-backup-v1\n")
     captured = dt.datetime.now(IST)
-    plans = tier.stage_snapshot(exporter, config, stage, remote, repos)
+    is_private = backup.private_backup.private_path
+    plans = tier.stage_snapshot(exporter, config, stage, remote, repos, is_private)
     used = sum(info.st_size for plan in plans.values() for info in plan["local_files"].values())
     maintenance = capture_maintenance(backup, stage, remote, tier.MAX_DELTA - used)
+    output = stage / "tier-capture" / "delta"
+    with (output / "delta.json").open() as source:
+        delta = json.load(source)
+    private_files = tier.private_staged_files(output, delta, repos, is_private)
+    folder, repo, _ = backup.WORLD_REPOS[3]
+    root = backup.ROOT / folder
+    private_stats = {name: info for name, info in backup.local_files(root).items() if is_private(name)}
+    private_stage = stage / "private-maintenance"
+    backup.stage_as_server_user(root, private_stage, sorted(private_stats))
+    after = {name: info for name, info in backup.local_files(root).items() if is_private(name)}
+    if set(after) != set(private_stats) or any(
+        backup.stat_signature(after[name]) != backup.stat_signature(info)
+        or (private_stage / name).stat().st_size != info.st_size
+        for name, info in private_stats.items()
+    ):
+        raise ValueError("private maintenance files changed during capture")
+    private_files.update({f"{repo}/{name}": private_stage / name for name in private_stats})
     require_stopped(maintenance_unit)
-    hashes = {name: tier.blob_sha(maintenance["stage"] / name) for name in maintenance["selected"]}
+    hashes = {name: tier.blob_sha(maintenance["stage"] / name) for name in maintenance["local_files"]}
     state = {"captured": captured.isoformat(), "commits": {name: data[0] for name, data in remote.items()},
              "maintenance_hashes": hashes}
-    with (stage / "ready.json").open("x") as out:
+    if not private_files:
+        raise ValueError("private recovery files are missing")
+    recovery = stage / "player-recovery.tar.gpg"
+    state["recovery_manifest"] = backup.private_backup.encrypt_snapshot(private_files, recovery)
+    state["recovery_sha256"] = backup.private_backup.file_digest(recovery)
+    fd = os.open(stage / "ready.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as out:
         json.dump(state, out)
 
 
@@ -131,20 +162,26 @@ def publish(backup, stage):
     remote = remote_trees(backup)
     if state["commits"] != {name: data[0] for name, data in remote.items()}:
         raise ValueError("a pinned branch changed since capture")
-    plans = load_delta(stage, remote, dimensions(backup))
+    plans = load_delta(stage, remote, dimensions(backup), backup.private_backup.private_path)
     folder, repo, label = backup.WORLD_REPOS[3]
     target = stage / repo
-    files = backup.local_files(target)
+    files = backup.public_files(target)
     old = remote[repo][3]
-    if set(old) - set(files) - backup.REPOSITORY_METADATA:
+    private = {name for name in old if backup.private_backup.private_path(name)}
+    if set(old) - set(files) - backup.REPOSITORY_METADATA - private:
         raise ValueError("staged maintenance files are incomplete")
     if {name: tier.blob_sha(target / name) for name in files} != state["maintenance_hashes"]:
         raise ValueError("staged maintenance files changed")
     plans[repo] = {
         "folder": folder, "repo": repo, "label": label, "commit": remote[repo][0],
         "tree": remote[repo][1], "remote_files": old, "local_files": files,
-        "selected": set(files), "stage": target,
+        "selected": set(files) | private, "stage": target,
     }
+    recovery = stage / "player-recovery.tar.gpg"
+    if recovery.is_symlink() or backup.private_backup.file_digest(recovery) != state["recovery_sha256"]:
+        raise ValueError("private recovery archive changed")
+    backup.private_backup.verify_snapshot(recovery, state["recovery_manifest"])
+    backup.private_backup.upload_snapshot(recovery, captured, backup.api)
     return backup.publish(plans, captured, None)
 
 

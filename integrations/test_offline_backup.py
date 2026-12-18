@@ -14,6 +14,9 @@ class OfflineBackupTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.stage = Path(self.tmp.name)
         self.backup = mock.Mock()
+        self.backup.__file__ = str(self.stage / "backup-worlds.py")
+        self.backup.REPOSITORY_METADATA = {"README.md"}
+        self.backup.MAX_API_FILE_BYTES = 18_000_000
         self.backup.WORLD_REPOS = (
             ("world", "world", "Overworld"),
             ("world_nether", "world-nether", "Nether"),
@@ -60,6 +63,33 @@ class OfflineBackupTests(unittest.TestCase):
                 offline.capture(self.backup, "exporter", "config", stage, "maintenance.service")
         self.assertFalse((self.stage / stage.name / "ready.json").exists())
         self.backup.publish.assert_not_called()
+
+    def test_maintenance_excludes_private_files_and_schedules_removal(self):
+        root = self.stage / "maintenance"
+        root.mkdir()
+        (root / "level.dat").write_bytes(b"world")
+        (root / "playerdata").mkdir()
+        (root / "playerdata" / "new.dat").write_bytes(b"private")
+        self.backup.ROOT = self.stage
+        self.backup.private_backup.private_path.side_effect = lambda p: p.startswith("playerdata/")
+        self.backup.public_files.return_value = {"level.dat": (root / "level.dat").stat()}
+        self.backup.stat_signature.side_effect = lambda s: (s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        self.remote["world-maintaince"][3]["playerdata/old.dat"] = {"sha": "old", "size": 3}
+        target = self.stage / "world-maintaince"
+
+        def stage_files(source, destination, names):
+            self.assertEqual(names, ["level.dat"])
+            destination.mkdir()
+            (destination / "level.dat").write_bytes((source / "level.dat").read_bytes())
+
+        with (
+            mock.patch.object(offline.subprocess, "run"),
+            mock.patch.object(self.backup, "stage_as_server_user", side_effect=stage_files),
+        ):
+            plan = offline.capture_maintenance(self.backup, self.stage, self.remote, 100)
+        self.assertEqual(plan["selected"], {"level.dat", "playerdata/old.dat"})
+        self.assertEqual(set(plan["local_files"]), {"level.dat"})
+        self.assertTrue((target / "level.dat").exists())
 
 
 if __name__ == "__main__":
