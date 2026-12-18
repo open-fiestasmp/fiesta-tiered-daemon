@@ -147,11 +147,17 @@ func TestUploadStageLostRemovalAcknowledgement(t *testing.T) {
 	for _, entry := range entries {
 		if entry.IsDir() {
 			files, err := os.ReadDir(filepath.Join(stageRoot, entry.Name()))
-			if err != nil || len(files) == 0 {
+			if err != nil {
 				t.Fatalf("members: %v", err)
+			}
+			if len(files) == 0 {
+				continue
 			}
 			remote.loseRemoveAckOn = path.Join("/tier2/.staging", stage.Name, entry.Name(), files[0].Name())
 		}
+	}
+	if remote.loseRemoveAckOn == "" {
+		t.Fatal("missing interrupted member")
 	}
 	if err := store.DiscardUploadStage(context.Background(), stage, source); err == nil {
 		t.Fatal("expected lost acknowledgement")
