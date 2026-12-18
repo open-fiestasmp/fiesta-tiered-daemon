@@ -244,10 +244,55 @@ func main() {
 	verifyStream := flag.Bool("verify-stream", false, "verify a snapshot tar from standard input")
 	restoreStream := flag.Bool("restore-stream", false, "restore a snapshot tar from standard input into a new directory")
 	receiveStream := flag.Bool("receive-stream", false, "retain and verify a snapshot tar in a new file")
+	deltaStream := flag.Bool("delta-stream", false, "verify a snapshot tar and stage changed Git blobs")
+	captureDelta := flag.Bool("capture-delta", false, "capture and stage an offline snapshot against a Git tree")
+	baseTree := flag.String("base-tree", "", "private JSON map of snapshot paths to pinned Git blob IDs")
 	reserve := flag.Uint64("reserve-bytes", 0, "minimum free disk space during a stream restore")
 	limit := flag.Uint64("max-bytes", 0, "maximum total file bytes in a stream restore")
 	scratch := flag.String("scratch-parent", "", "private directory for bounded stream staging")
 	flag.Parse()
+	if *captureDelta {
+		if flag.NArg() != 0 || *configPath == "" || *output == "" || *baseTree == "" ||
+			!*execute || *snapshot || *stream || *verifyStream || *restoreStream || *receiveStream ||
+			*deltaStream || *scratch == "" || *reserve < 15<<30 || *limit == 0 {
+			flag.Usage()
+			os.Exit(2)
+		}
+		base, err := readBaseTree(*baseTree)
+		if err == nil {
+			ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			err = captureDeltaSnapshot(ctx, *configPath, *scratch, *output, base, *reserve, *limit)
+			cancel()
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stderr, "offline snapshot verified and changed blobs staged")
+		return
+	}
+	if *deltaStream {
+		if flag.NArg() != 0 || *configPath != "" || *output == "" || *baseTree == "" || *execute ||
+			*snapshot || *stream || *verifyStream || *restoreStream || *receiveStream ||
+			*scratch != "" || *reserve < 15<<30 || *limit == 0 {
+			flag.Usage()
+			os.Exit(2)
+		}
+		base, err := readBaseTree(*baseTree)
+		if err == nil {
+			err = tierexport.StageDeltaStream(context.Background(), os.Stdin, *output, base, *reserve, *limit)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stderr, "snapshot verified and changed blobs staged")
+		return
+	}
+	if *baseTree != "" {
+		flag.Usage()
+		os.Exit(2)
+	}
 	if *restoreStream || *receiveStream {
 		if (*restoreStream && *receiveStream) || flag.NArg() != 0 || *configPath != "" || *output == "" || *execute || *snapshot || *stream || *verifyStream ||
 			*scratch != "" || *reserve < 15<<30 || *limit == 0 {

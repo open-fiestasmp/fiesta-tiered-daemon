@@ -22,10 +22,10 @@ import (
 // VerifyStream checks a streamed snapshot against its manifests without
 // extracting it. The caller must also check the producer's exit status.
 func VerifyStream(ctx context.Context, input io.Reader) error {
-	return readStream(ctx, input, "", 0, 0)
+	return readStream(ctx, input, "", 0, 0, nil)
 }
 
-func readStream(ctx context.Context, input io.Reader, output string, reserve, limit uint64) error {
+func readStream(ctx context.Context, input io.Reader, output string, reserve, limit uint64, consume func(context.Context, io.Reader, *tar.Header) (string, error)) error {
 	if input == nil {
 		return errors.New("snapshot input is required")
 	}
@@ -124,7 +124,9 @@ func readStream(ctx context.Context, input io.Reader, output string, reserve, li
 			return errors.New("duplicate snapshot file")
 		}
 		var digest string
-		if output != "" {
+		if consume != nil {
+			digest, err = consume(ctx, reader, header)
+		} else if output != "" {
 			digest, err = restoreFile(ctx, reader, output, name, header, reserve)
 		} else {
 			hash := sha256.New()

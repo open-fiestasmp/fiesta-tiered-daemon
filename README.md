@@ -188,6 +188,14 @@ The coordinator requires a quota proof bound to the same pinned host, account, a
   grow independently. Host free space can further constrain the budget.
 - Verify a complete independent backup, all world-writer barriers, the
   prepared mount layout and recovery procedures before a monitored pilot.
+- The existing live backup timer refuses mounted worlds. The candidate
+  `integrations/github_backup.py` stages only changed Git blobs from a
+  verified offline export. It requires stopped Paper and tier runtime,
+  pinned Git trees for all three dimensions, and the same protected writer
+  barriers as the exporter. It does not stop services or publish releases.
+  A coordinated backup service and independent restore rehearsal are still
+  needed before the live timer can use this path. A full snapshot must be
+  read while writers are stopped, so measure the maintenance window first.
 - The synthetic Paper/FUSE integration and live synthetic SFTP volume check
   passed. Host power-loss recovery and real-client latency remain unverified.
 - Keep production eviction and automatic transfers disabled until the

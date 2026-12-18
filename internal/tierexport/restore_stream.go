@@ -32,7 +32,7 @@ func RestoreStream(ctx context.Context, input io.Reader, final string, reserve, 
 			err = errors.Join(err, os.RemoveAll(partial))
 		}
 	}()
-	if err := readStream(ctx, input, partial, reserve, limit); err != nil {
+	if err := readStream(ctx, input, partial, reserve, limit, nil); err != nil {
 		return err
 	}
 	if err := VerifySnapshot(ctx, partial); err != nil {
