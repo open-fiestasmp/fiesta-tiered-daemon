@@ -9,7 +9,9 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -27,11 +29,13 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/procscan"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/quota"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/recall"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/regionfs"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftpstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
+	"golang.org/x/sys/unix"
 )
 
 func TestParsePaperAccess(t *testing.T) {
@@ -97,6 +101,7 @@ func TestPaperGuardDisposable(t *testing.T) {
 	if !filepath.IsAbs(jar) {
 		t.Fatal("Paper jar must be absolute")
 	}
+	dedicatedConfig := os.Getenv("FIESTA_TEST_DEDICATED_VOLUME_CONFIG")
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +115,13 @@ func TestPaperGuardDisposable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.RemoveAll(base) })
+	t.Cleanup(func() {
+		if dedicatedConfig != "" && t.Failed() {
+			t.Logf("retaining failed disposable test files at %s", base)
+			return
+		}
+		_ = os.RemoveAll(base)
+	})
 	control := filepath.Join(base, "ctl")
 	serverDir := filepath.Join(base, "server")
 	visible := filepath.Join(serverDir, "world")
@@ -133,12 +144,24 @@ func TestPaperGuardDisposable(t *testing.T) {
 	}
 	var coldKey index.Key
 	coldPlugin := os.Getenv("FIESTA_TEST_COLD_PLUGIN")
+	keyToMove := index.Key{Dimension: "overworld", RegionX: 202, RegionZ: 202}
+	if dedicatedConfig != "" {
+		if coldPlugin == "" || os.Getenv("FIESTA_TEST_QUOTA_SFTP") == "1" {
+			t.Fatal("dedicated volume test requires a cold client and no loopback SFTP fixture")
+		}
+		// Keep synthetic objects away from normal world coordinates and each other.
+		x := int64(10000) + time.Now().UnixNano()%20000
+		keyToMove = index.Key{Dimension: "overworld", RegionX: x, RegionZ: -x}
+	}
 	if coldPlugin != "" {
 		if os.Getenv("FIESTA_TEST_NODE_MODULES") == "" {
 			t.Fatal("cold client test requires FIESTA_TEST_NODE_MODULES")
 		}
-		seedDisposableWorld(t, jar, serverDir, coldPlugin, base)
 		coldKey = index.Key{Dimension: "overworld", RegionX: 10, RegionZ: 10}
+		if dedicatedConfig != "" {
+			coldKey = index.Key{Dimension: "overworld", RegionX: keyToMove.RegionX + 8, RegionZ: keyToMove.RegionZ}
+		}
+		seedDisposableWorld(t, jar, serverDir, coldPlugin, base, coldKey.RegionX*32, coldKey.RegionZ*32)
 		for _, component := range []string{"region", "entities", "poi"} {
 			source, target := filepath.Join(visible, component), filepath.Join(backing, component)
 			if err := os.MkdirAll(target, 0700); err != nil {
@@ -162,16 +185,18 @@ func TestPaperGuardDisposable(t *testing.T) {
 		}
 	}
 	// A second, untouched region exercises the full move and FUSE recall path.
-	keyToMove := index.Key{Dimension: "overworld", RegionX: 202, RegionZ: 202}
 	terrain := make([]byte, 3*4096)
 	terrain[2], terrain[3] = 2, 1
 	binary.BigEndian.PutUint32(terrain[8192:8196], 1)
 	terrain[8196] = 0x82
+	regionName := fmt.Sprintf("r.%d.%d.mca", keyToMove.RegionX, keyToMove.RegionZ)
+	// The fixture's external chunk is the first chunk in the region.
+	chunkName := fmt.Sprintf("c.%d.%d.mcc", keyToMove.RegionX*32, keyToMove.RegionZ*32)
 	files := map[string][]byte{
-		"region/r.202.202.mca":   terrain,
-		"region/c.6464.6464.mcc": []byte("oversized chunk fixture"),
-		"entities/r.202.202.mca": make([]byte, 8192),
-		"poi/r.202.202.mca":      make([]byte, 8192),
+		"region/" + regionName:   terrain,
+		"region/" + chunkName:    []byte("oversized chunk fixture"),
+		"entities/" + regionName: make([]byte, 8192),
+		"poi/" + regionName:      make([]byte, 8192),
 	}
 	for name, data := range files {
 		path := filepath.Join(backing, name)
@@ -213,7 +238,27 @@ func TestPaperGuardDisposable(t *testing.T) {
 	var tier2 Tier2Store
 	var config sftptransport.Config
 	var account string
-	if os.Getenv("FIESTA_TEST_QUOTA_SFTP") == "1" {
+	var dedicatedObjects []fixtureObject
+	fixtureRoot := filepath.Join(base, "fixture-copy")
+	if dedicatedConfig != "" {
+		config, account = dedicatedVolumeTestConfig(t, dedicatedConfig)
+		remote, err := sftpstore.NewWithLimit(config, account, 30_000_000_000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, key := range []index.Key{keyToMove, coldKey} {
+			_, err := remote.Verify(context.Background(), key, strings.Repeat("a", 64))
+			if !errors.Is(err, objectstore.ErrObjectAbsent) {
+				t.Fatalf("synthetic region is not confirmed absent: %v", err)
+			}
+		}
+		store, tier2 = remote, remote
+		t.Cleanup(func() {
+			for _, object := range dedicatedObjects {
+				removeDedicatedFixture(t, remote, fixtureRoot, object)
+			}
+		})
+	} else if os.Getenv("FIESTA_TEST_QUOTA_SFTP") == "1" {
 		config = sftptransport.Config{
 			Address: os.Getenv("FIESTA_TEST_SFTP_ADDRESS"), Username: os.Getenv("FIESTA_TEST_SFTP_USER"),
 			IdentityFile: os.Getenv("FIESTA_TEST_SFTP_IDENTITY"), HostKeySHA256: os.Getenv("FIESTA_TEST_SFTP_FINGERPRINT"),
@@ -244,7 +289,7 @@ func TestPaperGuardDisposable(t *testing.T) {
 		t.Fatal(err)
 	}
 	minFree := uint64(1)
-	if os.Getenv("FIESTA_TEST_QUOTA_SFTP") == "1" {
+	if dedicatedConfig != "" || os.Getenv("FIESTA_TEST_QUOTA_SFTP") == "1" {
 		minFree = 15 << 30
 	}
 	ledger, err := localspace.Open(filepath.Join(base, "space.db"), minFree)
@@ -295,7 +340,8 @@ func TestPaperGuardDisposable(t *testing.T) {
 	args := []string{"-XX:ActiveProcessorCount=2", "-Xms512M", "-Xmx1G",
 		"-Dfiesta.worldTier.controlDirectory=" + control, "-Dfiesta.worldTier.accessTrackingEnabled=true"}
 	if coldPlugin != "" {
-		args = append(args, "-Dfiesta.test.mode=cold", "-Dfiesta.test.chunkX=320", "-Dfiesta.test.chunkZ=320",
+		args = append(args, "-Dfiesta.test.mode=cold", fmt.Sprintf("-Dfiesta.test.chunkX=%d", coldKey.RegionX*32),
+			fmt.Sprintf("-Dfiesta.test.chunkZ=%d", coldKey.RegionZ*32),
 			"-Dfiesta.test.keepAliveSeconds=120", "-Dfiesta.test.result="+filepath.Join(base, "cold-result"))
 	}
 	cmd := exec.Command("java", append(args, "-jar", jar, "nogui")...)
@@ -331,7 +377,11 @@ func TestPaperGuardDisposable(t *testing.T) {
 			t.Logf("Paper log tail: %s", b)
 		}
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Second)
+	testTimeout := 200 * time.Second
+	if dedicatedConfig != "" {
+		testTimeout = 10 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
 	defer cancel()
 	for {
 		b, _ := os.ReadFile(logPath)
@@ -503,6 +553,14 @@ func TestPaperGuardDisposable(t *testing.T) {
 	time.Sleep(1200 * time.Millisecond)
 	mover := &Mover{Index: db, Tier2: tier2, Guard: stack,
 		Source: FilesystemSourceRemover{}, IdleTTL: time.Second}
+	if dedicatedConfig != "" {
+		if _, err := quota.RefreshTier2AccountUsage(ctx, store.(*sftpstore.Store), db, account); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if dedicatedConfig != "" {
+		dedicatedObjects = append(dedicatedObjects, preserveDedicatedFixture(t, backing, fixtureRoot, keyToMove))
+	}
 	result, err := mover.Move(ctx, backing, keyToMove)
 	if err != nil || result.State != index.Warm {
 		t.Fatalf("move under Paper guard: %+v, %v", result, err)
@@ -519,9 +577,9 @@ func TestPaperGuardDisposable(t *testing.T) {
 		checkSFTPOutage(t, ctx, config, account, fetcher, db, keyToMove, visible, backing)
 	}
 	startRecall := time.Now()
-	data, err := os.ReadFile(filepath.Join(visible, "region", "r.202.202.mca"))
+	data, err := os.ReadFile(filepath.Join(visible, "region", regionName))
 	if err != nil || !bytes.Equal(data, terrain) {
-		t.Fatalf("FUSE cold read failed: %v", err)
+		t.Fatalf("FUSE cold read failed or returned different bytes: %v", err)
 	}
 	t.Logf("isolated FUSE cold read and full bundle recall: %s", time.Since(startRecall))
 	for name, want := range files {
@@ -535,14 +593,116 @@ func TestPaperGuardDisposable(t *testing.T) {
 		t.Fatalf("recalled state: %+v, %v", state, err)
 	}
 	if coldPlugin != "" {
-		if err := db.ReconcileExternalUsage(index.USA, 0, time.Now()); err != nil {
+		if dedicatedConfig != "" {
+			if _, err := quota.RefreshTier2AccountUsage(ctx, store.(*sftpstore.Store), db, account); err != nil {
+				t.Fatal(err)
+			}
+		} else if err := db.ReconcileExternalUsage(index.USA, 0, time.Now()); err != nil {
 			t.Fatal(err)
+		}
+		if dedicatedConfig != "" {
+			dedicatedObjects = append(dedicatedObjects, preserveDedicatedFixture(t, backing, fixtureRoot, coldKey))
 		}
 		result, err := mover.Move(ctx, backing, coldKey)
 		if err != nil || result.State != index.Warm {
 			t.Fatalf("move seeded player target: %+v, %v", result, err)
 		}
 		checkColdClient(t, ctx, base, db, coldKey, port)
+	}
+}
+
+type fixtureObject struct {
+	key  index.Key
+	hash string
+}
+
+func preserveDedicatedFixture(t *testing.T, backing, copyRoot string, key index.Key) fixtureObject {
+	t.Helper()
+	files, err := bundle.ScanRegion(context.Background(), backing, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		name := filepath.Join(file.Component, file.Filename)
+		destination := filepath.Join(copyRoot, name)
+		if err := os.MkdirAll(filepath.Dir(destination), 0700); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(backing, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(destination, data, os.FileMode(file.Mode)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(destination, file.ModTime, file.ModTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hash := index.BundleManifestHash(files)
+	copied, err := bundle.ScanRegion(context.Background(), copyRoot, key)
+	if err != nil || index.BundleManifestHash(copied) != hash {
+		t.Fatalf("cannot verify preserved synthetic fixture: %v", err)
+	}
+	return fixtureObject{key, hash}
+}
+
+func dedicatedVolumeTestConfig(t *testing.T, filename string) (sftptransport.Config, string) {
+	t.Helper()
+	if !filepath.IsAbs(filename) || filepath.Clean(filename) != filename {
+		t.Fatal("dedicated volume config must be a clean absolute path")
+	}
+	fd, err := unix.Open(filename, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal("cannot open private dedicated volume config")
+	}
+	file := os.NewFile(uintptr(fd), filename)
+	defer file.Close()
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil || stat.Mode&unix.S_IFMT != unix.S_IFREG ||
+		stat.Mode&0077 != 0 || stat.Uid != uint32(os.Geteuid()) || stat.Nlink != 1 {
+		t.Fatal("dedicated volume config must be an owned private regular file")
+	}
+	var raw struct {
+		Address          string `json:"address"`
+		Username         string `json:"username"`
+		IdentityFile     string `json:"identity_file"`
+		HostKeySHA256    string `json:"host_key_sha256"`
+		HostKeyAlgorithm string `json:"host_key_algorithm"`
+		VolumeImage      string `json:"quota_volume_image"`
+		DriverSHA256     string `json:"quota_driver_sha256"`
+		AccountRoot      string `json:"account_root"`
+		TierRoot         string `json:"tier_root"`
+		Tier2LimitBytes  int64  `json:"tier2_limit_bytes"`
+	}
+	decoder := json.NewDecoder(io.LimitReader(file, 16*1024))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&raw); err != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		t.Fatal("invalid dedicated volume config")
+	}
+	if raw.VolumeImage == "" || raw.AccountRoot == "" || raw.AccountRoot != raw.TierRoot || raw.Tier2LimitBytes != index.Tier2HardLimit {
+		t.Fatal("test requires the dedicated volume and its default hard limit")
+	}
+	cfg := sftptransport.Config{Address: raw.Address, Username: raw.Username, IdentityFile: raw.IdentityFile,
+		HostKeySHA256: raw.HostKeySHA256, HostKeyAlgorithm: raw.HostKeyAlgorithm, Root: raw.TierRoot,
+		QuotaVolumeImage: raw.VolumeImage, QuotaDriverSHA256: raw.DriverSHA256, ConnectTimeout: 5 * time.Second}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal("invalid dedicated volume transport")
+	}
+	return cfg, raw.AccountRoot
+}
+
+func removeDedicatedFixture(t *testing.T, store *sftpstore.Store, backing string, object fixtureObject) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	files, err := bundle.ScanRegion(ctx, backing, object.key)
+	if err != nil || index.BundleManifestHash(files) != object.hash {
+		t.Errorf("retaining synthetic remote object: matching local copy could not be verified: %v", err)
+		return
+	}
+	if err := store.RemoveVerified(ctx, object.key, object.hash); err != nil {
+		t.Errorf("retaining synthetic remote object after cleanup failed: %v", err)
 	}
 }
 
@@ -626,7 +786,7 @@ func checkSFTPOutage(t *testing.T, ctx context.Context, config sftptransport.Con
 	t.Log("SFTP outage preserved the remote marker and concurrent recall recovered")
 }
 
-func seedDisposableWorld(t *testing.T, jar, serverDir, plugin, base string) {
+func seedDisposableWorld(t *testing.T, jar, serverDir, plugin, base string, chunkX, chunkZ int64) {
 	t.Helper()
 	data, err := os.ReadFile(plugin)
 	if err != nil {
@@ -641,7 +801,7 @@ func seedDisposableWorld(t *testing.T, jar, serverDir, plugin, base string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "java", "-XX:ActiveProcessorCount=2", "-Xms512M", "-Xmx1G",
-		"-Dfiesta.test.mode=seed", "-Dfiesta.test.chunkX=320", "-Dfiesta.test.chunkZ=320",
+		"-Dfiesta.test.mode=seed", fmt.Sprintf("-Dfiesta.test.chunkX=%d", chunkX), fmt.Sprintf("-Dfiesta.test.chunkZ=%d", chunkZ),
 		"-Dfiesta.test.result="+filepath.Join(base, "seed-result"), "-jar", jar, "nogui")
 	cmd.Dir = serverDir
 	log, err := os.Create(filepath.Join(base, "seed.log"))
@@ -662,7 +822,9 @@ func seedDisposableWorld(t *testing.T, jar, serverDir, plugin, base string) {
 func checkColdClient(t *testing.T, ctx context.Context, base string, db *index.Store, key index.Key, port int) {
 	t.Helper()
 	probe := exec.CommandContext(ctx, "node", "../../tests/cold-client.js", base)
-	probe.Env = append(os.Environ(), "FIESTA_TEST_PORT="+strconv.Itoa(port))
+	probe.Env = append(os.Environ(), "FIESTA_TEST_PORT="+strconv.Itoa(port),
+		fmt.Sprintf("FIESTA_TEST_TARGET_CHUNK_X=%d", key.RegionX*32),
+		fmt.Sprintf("FIESTA_TEST_TARGET_CHUNK_Z=%d", key.RegionZ*32))
 	log, err := os.Create(filepath.Join(base, "cold-client.log"))
 	if err != nil {
 		t.Fatal(err)

@@ -430,11 +430,17 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 		return Result{}, errors.New("Tier 2 reservation is absent from the shared quota index")
 	}
 	evidence.Now = now
-	evidence.QuotaMeasuredAt = quota.ExternalMeasuredAt
-	evidence.QuotaVerified = fresh(now, quota.ExternalMeasuredAt)
+	// The held OS proof covers the entire account and was collected after
+	// staging. A pre-transfer index sample may have expired during a slow
+	// upload. Keep the larger usage figure and all other reservations.
+	evidence.QuotaMeasuredAt = evidence.OSQuota.MeasuredAt()
+	evidence.QuotaVerified = fresh(now, evidence.QuotaMeasuredAt)
 	evidence.Tier2UsedBytes = quota.UsedBytes
 	evidence.Tier2ReservedBytes = quota.ReservedBytes - reservation.Bytes
 	evidence.GitStagingBytes = quota.ExternalBytes
+	if used := evidence.OSQuota.UsedBytes(); used > quota.UsedBytes && used-quota.UsedBytes > quota.ExternalBytes {
+		evidence.GitStagingBytes = used - quota.UsedBytes
+	}
 	evidence.Tier2HardLimit = quota.HardLimit
 	evidence.Tier2HighWater = quota.HighWater
 	evidence.ConfiguredTier2Limit = m.Index.Tier2Limits().Hard

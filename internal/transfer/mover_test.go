@@ -71,6 +71,43 @@ func TestMovePublishesVerifiedMarkerBeforeRemovingSource(t *testing.T) {
 	}
 }
 
+type oldQuotaSample struct{ Index }
+
+func (i oldQuotaSample) GetQuota(tier index.Tier) (index.Quota, error) {
+	quota, err := i.Index.GetQuota(tier)
+	quota.ExternalMeasuredAt = time.Now().Add(-2 * time.Minute)
+	return quota, err
+}
+
+func TestMoveUsesFreshHeldQuotaAfterSlowTransfer(t *testing.T) {
+	fixture := newMoveFixture(t)
+	fixture.mover.Index = oldQuotaSample{fixture.db}
+	fixture.mover.Source = FilesystemSourceRemover{}
+	result, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key)
+	if err != nil || result.State != index.Warm {
+		t.Fatalf("fresh held proof should permit move: %+v, %v", result, err)
+	}
+}
+
+func TestMoveAccountsForNewRemoteUsageBeforeRemoval(t *testing.T) {
+	fixture := newMoveFixture(t)
+	config := testutil.QuotaServerWithUsage(t, "/srv/fiesta", index.Tier2HardLimit, index.Tier2HighWater)
+	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(context.Background(), config, "/srv/fiesta", index.Tier2HardLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.guard.evidence.OSQuota = proof
+	fixture.mover.Tier2 = &fixtureStore{Store: fixture.store, config: config}
+	fixture.mover.Source = FilesystemSourceRemover{}
+	fixture.mover.Now = nil
+	if _, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key); !errors.Is(err, ErrNotIdle) {
+		t.Fatalf("move should be blocked at high water: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(fixture.root, "region", "r.0.0.mca")); err != nil {
+		t.Fatalf("local source must remain: %v", err)
+	}
+}
+
 type deniedLeaseStore struct{ Tier2Store }
 
 func (deniedLeaseStore) HoldVerified(context.Context, localspace.Reference) (localspace.SourceLease, error) {

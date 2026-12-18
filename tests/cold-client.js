@@ -6,6 +6,8 @@ const mc = require(path.join(process.env.FIESTA_TEST_NODE_MODULES, 'minecraft-pr
 const base = process.argv[2]
 const received = path.join(base, 'client-received')
 const release = path.join(base, 'client-release')
+const targetX = Number(process.env.FIESTA_TEST_TARGET_CHUNK_X ?? 320)
+const targetZ = Number(process.env.FIESTA_TEST_TARGET_CHUNK_Z ?? 320)
 const client = mc.createClient({
   host: '127.0.0.1',
   port: Number(process.env.FIESTA_TEST_PORT),
@@ -28,10 +30,10 @@ const timeout = setTimeout(() => {
   clearInterval(poll)
   process.exitCode = 1
   client.end()
-}, 90000)
+}, Number(process.env.FIESTA_TEST_CLIENT_TIMEOUT_MS ?? 90000))
 client.on('packet', (packet, meta) => {
   if (meta.name === 'position') client.write('teleport_confirm', { teleportId: packet.teleportId })
-  if (meta.name === 'map_chunk' && packet.x === 320 && packet.z === 320 && !receivedTarget) {
+  if (meta.name === 'map_chunk' && packet.x === targetX && packet.z === targetZ && !receivedTarget) {
     receivedTarget = true
     const timing = JSON.stringify({
       clientElapsedMs: Math.round(performance.now() - started),

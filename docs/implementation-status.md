@@ -21,10 +21,26 @@ hash. A configured image does not fall back to a shared filesystem quota.
 A synthetic SFTP bundle was uploaded, verified, synced, held against deletion
 and removed on the dedicated volume. A separate disposable image was tested
 for full-disk rejection and recovery after killing the mount process. These
-checks do not establish host power-loss durability or real-client latency.
+checks do not establish host power-loss durability or production gameplay latency.
 Production world eviction and automatic offload remain disabled. Review the
 exact candidate, validate an independent backup and test recovery and client
 behavior before a monitored pilot. No production world files were moved.
+
+## Dedicated-volume client recall — 2026-12-18
+
+An isolated patched Paper server and FUSE mounts moved synthetic bundles through
+the dedicated remote volume. A loopback protocol client received the restored
+target chunk 15.820 seconds after login. Paper verified the seeded block in
+10.592 seconds after requesting the teleport. A separate full-bundle FUSE
+read took 9.690 seconds. The client and Paper ran locally, so these measurements
+include the remote storage path and exclude a player's internet route. They
+represent one small synthetic fixture and do not establish production latency.
+
+The transfer gate now uses the fresh held OS quota proof after staging and
+counts the larger of the indexed and measured usage. A slow upload can leave
+the earlier index sample stale. Tests cover that case and reject a newly full
+volume. The disposable test verifies preserved local copies before removing
+its matching synthetic remote objects. Production eviction remains disabled.
 
 The source now holds a verified remote bundle lease through local removal
 and index commit. Other processes must share a writer barrier. Volume usage

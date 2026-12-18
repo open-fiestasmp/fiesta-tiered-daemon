@@ -52,8 +52,9 @@ The index requires a fresh usage sample. In dedicated-volume mode the sample
 comes from the verified volume's usable free space, including its overhead.
 Other modes use the configured account scan and require coordinated writers.
 The dedicated volume has been verified over pinned SSH with a synthetic SFTP
-round trip. Production eviction is still disabled. Remote durability across
-host power loss and real-client recall latency remain unverified.
+round trip and an isolated Paper client recall. Production eviction is still
+disabled. Host power-loss recovery and production gameplay latency remain
+unverified.
 
 ## Transfer ordering
 
@@ -252,6 +253,15 @@ chunk, moves its region, then verifies the client receives the target chunk and
 Paper finds the saved block. The logged client timing includes local login or
 spawn processing as indicated. It does not measure Luna SFTP or internet latency.
 The seed and test servers run on loopback in a temporary directory.
+
+For an explicitly authorized dedicated-volume test, set
+`FIESTA_TEST_DEDICATED_VOLUME_CONFIG` to an owned mode-0600 quota config and
+set the cold-client options above. Set `FIESTA_TEST_LOCAL_ROOT` to a private
+directory on the intended staging filesystem with at least 15 GiB free.
+This test writes synthetic regions to that remote volume, verifies the
+restored local copies before removing the matching remote objects, and keeps
+failed test files for review. Allow up to 12 minutes. Do not run it against
+an active production tier store or alongside another writer.
 
 ### Disposable OpenSSH transfer check
 
