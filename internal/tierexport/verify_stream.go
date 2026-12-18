@@ -12,13 +12,20 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 )
 
 // VerifyStream checks a streamed snapshot against its manifests without
 // extracting it. The caller must also check the producer's exit status.
 func VerifyStream(ctx context.Context, input io.Reader) error {
+	return readStream(ctx, input, "", 0, 0)
+}
+
+func readStream(ctx context.Context, input io.Reader, output string, reserve, limit uint64) error {
 	if input == nil {
 		return errors.New("snapshot input is required")
 	}
@@ -30,6 +37,8 @@ func VerifyStream(ctx context.Context, input io.Reader) error {
 	manifests := make(map[string]bool)
 	directories := make(map[string]bool)
 	var lastSize int64
+	var written uint64
+	var entries int
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -46,6 +55,10 @@ func VerifyStream(ctx context.Context, input io.Reader) error {
 		if err != nil {
 			return err
 		}
+		entries++
+		if entries > 2_000_000 {
+			return errors.New("snapshot has too many entries")
+		}
 		lastSize = header.Size
 		name := strings.TrimSuffix(header.Name, "/")
 		dim, _, _ := strings.Cut(name, "/")
@@ -58,13 +71,26 @@ func VerifyStream(ctx context.Context, input io.Reader) error {
 				return errors.New("snapshot directory conflicts with a file")
 			}
 			directories[name] = true
+			if output != "" {
+				if err := requireFileSpace(output, reserve, 32768); err != nil {
+					return err
+				}
+				if err := os.MkdirAll(filepath.Join(output, name), 0700); err != nil {
+					return err
+				}
+			}
 			continue
 		}
-		if header.Typeflag != tar.TypeReg || path.IsAbs(name) || path.Clean(name) != name || strings.Contains(name, "\\") {
+		if header.Typeflag != tar.TypeReg || header.Name != name || path.IsAbs(name) || path.Clean(name) != name || strings.Contains(name, "\\") {
 			return errors.New("invalid snapshot tar entry")
 		}
+		if header.Size < 0 || uint64(header.Size) > math.MaxUint64-written ||
+			(limit != 0 && (written > limit || uint64(header.Size) > limit-written)) {
+			return errors.New("snapshot exceeds the restore size limit")
+		}
+		written += uint64(header.Size)
 		if name == "manifest.json" || name == "local-manifest.json" {
-			if manifests[name] || header.Size <= 0 || header.Size > 128<<20 {
+			if manifests[name] || header.Size <= 0 || header.Size > 128<<20 || header.Mode != 0600 {
 				return errors.New("invalid snapshot manifest entry")
 			}
 			manifests[name] = true
@@ -84,6 +110,11 @@ func VerifyStream(ctx context.Context, input io.Reader) error {
 			if err := decoder.Decode(&struct{}{}); err != io.EOF {
 				return errors.New("snapshot manifest has trailing data")
 			}
+			if output != "" {
+				if _, err := restoreFile(ctx, bytes.NewReader(data), output, name, header, reserve); err != nil {
+					return err
+				}
+			}
 			continue
 		}
 		if !strings.Contains(name, "/") || (dim != "overworld" && dim != "nether" && dim != "end") || header.Mode&^0777 != 0 {
@@ -92,11 +123,18 @@ func VerifyStream(ctx context.Context, input io.Reader) error {
 		if _, exists := actual[name]; exists || directories[name] {
 			return errors.New("duplicate snapshot file")
 		}
-		hash := sha256.New()
-		if _, err := io.Copy(hash, &contextReader{ctx, reader}); err != nil {
+		var digest string
+		if output != "" {
+			digest, err = restoreFile(ctx, reader, output, name, header, reserve)
+		} else {
+			hash := sha256.New()
+			_, err = io.Copy(hash, &contextReader{ctx, reader})
+			digest = hex.EncodeToString(hash.Sum(nil))
+		}
+		if err != nil {
 			return err
 		}
-		actual[name] = expectedFile{header.Size, hex.EncodeToString(hash.Sum(nil)), uint32(header.Mode), header.ModTime}
+		actual[name] = expectedFile{header.Size, digest, uint32(header.Mode), header.ModTime}
 	}
 	// The Go tar reader also accepts EOF without the two terminating blocks.
 	if !tracked.ended() {
@@ -123,6 +161,43 @@ func VerifyStream(ctx context.Context, input io.Reader) error {
 		}
 	}
 	return nil
+}
+
+// restoreFile writes only into a new private staging tree. The caller checks
+// the archive path and publishes the tree only after independent verification.
+func restoreFile(ctx context.Context, input io.Reader, output, name string, header *tar.Header, reserve uint64) (digest string, err error) {
+	dest := filepath.Join(output, filepath.FromSlash(name))
+	if err := requireFileSpace(output, reserve, 32768); err != nil {
+		return "", err
+	}
+	if err := requireFileSpace(output, reserve, header.Size); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+		return "", err
+	}
+	file, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if err != nil {
+		return "", err
+	}
+	defer func() { err = errors.Join(err, file.Close()) }()
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(file, hash), &contextReader{ctx, input})
+	if err != nil || n != header.Size {
+		return "", errors.Join(errors.New("snapshot file is incomplete"), err)
+	}
+	if err := file.Chmod(os.FileMode(header.Mode)); err != nil {
+		return "", err
+	}
+	if name != "manifest.json" && name != "local-manifest.json" {
+		if err := os.Chtimes(dest, header.ModTime, header.ModTime); err != nil {
+			return "", err
+		}
+	}
+	if err := file.Sync(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
 }
 
 type contextReader struct {

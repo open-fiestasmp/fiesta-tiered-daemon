@@ -3,12 +3,9 @@
 package transfer
 
 import (
-	"archive/tar"
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -125,7 +122,7 @@ func TestOfflineSnapshotPaperRestore(t *testing.T) {
 	if err != nil || len(plan) != 1 {
 		t.Fatalf("snapshot plan: %v", err)
 	}
-	output, stage := testutil.PrivateDir(t), testutil.PrivateDir(t)
+	output, stage := filepath.Join(testutil.PrivateDir(t), "restored"), testutil.PrivateDir(t)
 	ledger, err := localspace.Open(filepath.Join(base, "space.db"), 1)
 	if err != nil {
 		t.Fatal(err)
@@ -138,7 +135,7 @@ func TestOfflineSnapshotPaperRestore(t *testing.T) {
 	if err := tierexport.VerifyStream(ctx, bytes.NewReader(archive.Bytes())); err != nil {
 		t.Fatalf("streamed Paper snapshot: %v", err)
 	}
-	if err := extractTestSnapshot(bytes.NewReader(archive.Bytes()), output); err != nil {
+	if err := tierexport.RestoreStream(ctx, bytes.NewReader(archive.Bytes()), output, 1, 1<<30); err != nil {
 		t.Fatal(err)
 	}
 	if err := tierexport.VerifySnapshot(ctx, output); err != nil {
@@ -181,45 +178,4 @@ func TestOfflineSnapshotPaperRestore(t *testing.T) {
 		t.Fatalf("restored Paper did not verify the saved data: %s, %v", receipt, err)
 	}
 	t.Log("restored Paper verified blocks, entities, POI and oversized chunk data from the remote-only region")
-}
-
-func extractTestSnapshot(input io.Reader, output string) error {
-	reader := tar.NewReader(input)
-	for {
-		header, err := reader.Next()
-		if err == io.EOF {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		name := strings.TrimSuffix(header.Name, "/")
-		if !filepath.IsLocal(name) || filepath.Clean(name) != name {
-			return errors.New("invalid test archive path")
-		}
-		path := filepath.Join(output, name)
-		if header.Typeflag == tar.TypeDir {
-			if err := os.MkdirAll(path, 0700); err != nil {
-				return err
-			}
-			continue
-		}
-		if header.Typeflag != tar.TypeReg {
-			return errors.New("unexpected test archive entry")
-		}
-		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
-			return err
-		}
-		file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, os.FileMode(header.Mode))
-		if err != nil {
-			return err
-		}
-		_, copyErr := io.Copy(file, reader)
-		if err := errors.Join(copyErr, file.Chmod(os.FileMode(header.Mode)), file.Close()); err != nil {
-			return err
-		}
-		if err := os.Chtimes(path, header.ModTime, header.ModTime); err != nil {
-			return err
-		}
-	}
 }

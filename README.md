@@ -408,3 +408,20 @@ fiesta-tier-export -config /private/runtime.json -stream -execute -scratch-paren
 
 This example verifies and discards the stream. A backup transport must retain
 the exact stream and verify it on the receiving side before declaring success.
+
+To recover a retained stream, use `-restore-stream` with a new output path
+under an existing private directory. Set an explicit maximum total file size
+and keep at least 15 GiB free on the destination filesystem. The tool stages
+the files, verifies their hashes and metadata against both manifests, rereads
+the staged files, then publishes the new directory without replacing anything.
+Failed restores remove only their own staging directory. The result contains
+`overworld`, `nether` and `end` in Paper's layout plus the two manifests. Copy
+the worlds into a separately stopped test server for a gameplay restore check.
+Ownership, ACLs and extended attributes require separate recovery. Store a
+trusted checksum of the retained stream separately to detect replacement of
+both the data and its manifests.
+
+```sh
+fiesta-tier-export -restore-stream -output /private/recovery/new-snapshot \
+  -reserve-bytes 16106127360 -max-bytes 150000000000 < /private/backup/snapshot.tar
+```
