@@ -8,8 +8,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/tierexport"
 )
 
 func TestOpenSSHRoundTrip(t *testing.T) {
@@ -78,6 +81,19 @@ func TestOpenSSHRoundTrip(t *testing.T) {
 		got, err := os.ReadFile(filepath.Join(prepared.Path, name))
 		if err != nil || !bytes.Equal(got, want) {
 			t.Fatalf("restored %s differs: %v", name, err)
+		}
+	}
+	output := testutil.PrivateDir(t)
+	region := index.Region{Key: key, Filename: "r.-1.-1.mca", RawBytes: manifest.RawBytes,
+		SHA256: manifest.BundleSHA256, StoredSHA256: manifest.BundleSHA256, Tier: index.USA,
+		State: index.Warm, RemoteReady: true}
+	if err := tierexport.Export(ctx, []index.Region{region}, store, testLedger(t, 1), testutil.PrivateDir(t), output); err != nil {
+		t.Fatalf("export over OpenSSH: %v", err)
+	}
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(output, key.Dimension, name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("exported %s differs: %v", name, err)
 		}
 	}
 	if err := store.RemoveVerified(ctx, key, manifest.BundleSHA256); err != nil {

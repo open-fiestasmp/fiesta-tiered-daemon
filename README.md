@@ -348,12 +348,13 @@ reads after recovery. The optional client variables described above also
 exercise a local protocol login. This is a disposable integration test and
 does not establish connectivity, capacity or latency on the live host.
 
-### Offline remote-region export
+### Offline world export
 
 `fiesta-tier-export` creates a private overlay of indexed remote-only region
-bundles for a separate backup copy. It never installs files into a world,
-changes the index, or deletes remote objects. It is not a complete world backup
-or an online snapshot mechanism.
+bundles. With `-snapshot`, it also copies local world files and metadata for
+the three configured dimensions, then verifies the combined files against
+their manifests. It never installs files into a world, changes the index, or
+deletes remote objects.
 
 Use the private runtime configuration with the daemon stopped, all three
 backing roots available without mounts, Paper stopped, and all other world
@@ -363,12 +364,15 @@ journals, pending transfers, retirements or legacy remote markers. The output
 parent must be an existing private directory outside the runtime paths and
 have enough free space to preserve the configured reserve.
 
-Run with `-config /absolute/private.json -output /private/parent/new-overlay`
-to inspect the plan. Add `-execute` to download and publish the verified
-overlay. The output contains dimension/component files and a checksum
-manifest. An interrupted export leaves private staging for review. The
-published overlay must be combined with a consistent copy of all local world
-files and metadata, then independently verified and restore-tested before
-calling the result a complete backup. The existing live backup job does not
-consume this overlay. Keep production eviction disabled until the full
-backup and recovery workflow has been tested.
+Run with `-config /absolute/private.json -output /private/parent/new-export`
+to inspect the plan. Add `-snapshot` to check local files and the space needed
+for the combined snapshot. Add `-execute` to download and publish it. The
+space check includes one recall stage and allocation overhead. An interrupted
+export leaves private staging for review.
+
+The snapshot covers only the configured Overworld, Nether and End. Back up the
+maintenance world and other server data separately. File hashes, modes and
+modification times are checked. Ownership, ACLs and extended attributes are
+not preserved. This is an offline tool and the live backup timer does not
+consume its output. Restore-test the combined backup and integrate a safe backup
+workflow before enabling production eviction.

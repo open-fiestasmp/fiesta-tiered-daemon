@@ -1,6 +1,6 @@
 //go:build linux
 
-// fiesta-tier-export creates a verified remote-only overlay while Paper is stopped.
+// fiesta-tier-export creates a verified offline export while Paper is stopped.
 package main
 
 import (
@@ -80,7 +80,7 @@ func readConfig(path string) (config, error) {
 	if decoder.Decode(&cfg) != nil || decoder.Decode(&struct{}{}) != io.EOF {
 		return cfg, errors.New("invalid runtime config")
 	}
-	if cfg.MinFreeBytes < 15<<30 || len(cfg.Backing) != 3 {
+	if cfg.MinFreeBytes < 15<<30 || len(cfg.Backing) != 3 || len(cfg.Visible) != 3 {
 		return cfg, errors.New("three backing roots and a reserve of at least 15 GiB are required")
 	}
 	if _, err := index.Tier2LimitsFor(cfg.Tier2LimitBytes); err != nil {
@@ -107,7 +107,7 @@ func overlaps(a, b string) bool {
 		strings.HasPrefix(b, strings.TrimSuffix(a, "/")+"/")
 }
 
-func run(ctx context.Context, configPath, output string, execute bool) (count int, err error) {
+func run(ctx context.Context, configPath, output string, execute, snapshot bool) (count int, err error) {
 	cfg, err := readConfig(configPath)
 	if err != nil {
 		return 0, err
@@ -119,7 +119,9 @@ func run(ctx context.Context, configPath, output string, execute bool) (count in
 	if err := privateParent(parent); err != nil {
 		return 0, err
 	}
-	for _, path := range append([]string{cfg.StateDirectory, cfg.ControlDirectory, cfg.StagingRoot, cfg.ChunkyLock}, values(cfg.Backing)...) {
+	protected := append([]string{cfg.StateDirectory, cfg.ControlDirectory, cfg.StagingRoot, cfg.ChunkyLock}, values(cfg.Backing)...)
+	protected = append(protected, values(cfg.Visible)...)
+	for _, path := range protected {
 		if !filepath.IsAbs(path) || filepath.Clean(path) != path || overlaps(parent, path) {
 			return 0, errors.New("output parent must be separate from runtime paths")
 		}
@@ -156,6 +158,11 @@ func run(ctx context.Context, configPath, output string, execute bool) (count in
 	if err != nil {
 		return 0, err
 	}
+	if snapshot {
+		if _, err := tierexport.CheckSnapshotSpace(ctx, db, plan, cfg.Backing, cfg.Visible, parent, cfg.MinFreeBytes); err != nil {
+			return 0, err
+		}
+	}
 	if !execute {
 		return len(plan), nil
 	}
@@ -186,6 +193,12 @@ func run(ctx context.Context, configPath, output string, execute bool) (count in
 		return 0, errors.Join(err, ledger.Close())
 	}
 	exportErr := tierexport.Export(ctx, plan, store, ledger, stage, partial)
+	if exportErr == nil && snapshot {
+		exportErr = tierexport.CaptureLocal(ctx, cfg.Backing, cfg.Visible, partial, cfg.MinFreeBytes)
+		if exportErr == nil {
+			exportErr = tierexport.VerifySnapshot(ctx, partial)
+		}
+	}
 	pending, listErr := ledger.List(context.Background())
 	closeErr := ledger.Close()
 	if exportErr != nil || listErr != nil || closeErr != nil || len(pending) != 0 {
@@ -219,8 +232,9 @@ func values(m map[string]string) []string {
 
 func main() {
 	configPath := flag.String("config", "", "private runtime config")
-	output := flag.String("output", "", "new overlay directory under a private parent")
-	execute := flag.Bool("execute", false, "download and publish the overlay")
+	output := flag.String("output", "", "new export directory under a private parent")
+	execute := flag.Bool("execute", false, "download and publish the export")
+	snapshot := flag.Bool("snapshot", false, "include local world files and verify the full offline snapshot")
 	flag.Parse()
 	if flag.NArg() != 0 || *configPath == "" || *output == "" {
 		flag.Usage()
@@ -228,13 +242,17 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
-	count, err := run(ctx, *configPath, *output, *execute)
+	count, err := run(ctx, *configPath, *output, *execute, *snapshot)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 	if *execute {
-		fmt.Printf("published %d remote region bundles\n", count)
+		if *snapshot {
+			fmt.Printf("published verified offline snapshot with %d remote region bundles\n", count)
+		} else {
+			fmt.Printf("published %d remote region bundles\n", count)
+		}
 	} else {
 		fmt.Printf("plan verified for %d remote region bundles; no export written\n", count)
 	}

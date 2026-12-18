@@ -389,6 +389,30 @@ func requireCopySpace(path string, reserve uint64, raw int64, files int) error {
 	return nil
 }
 
+func syncTreeDirs(root string) error {
+	var dirs []string
+	if err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			return errors.New("export contains a symlink")
+		}
+		if entry.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := syncDir(dirs[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Publish makes a complete export visible without replacing an existing one.
 func Publish(partial, final string) error {
 	if !filepath.IsAbs(final) || filepath.Clean(final) != final || filepath.Dir(partial) != filepath.Dir(final) || partial == final {
@@ -403,7 +427,7 @@ func Publish(partial, final string) error {
 	if info, err := os.Lstat(filepath.Join(partial, "manifest.json")); err != nil || !info.Mode().IsRegular() {
 		return errors.New("completed export manifest is missing")
 	}
-	if err := syncDir(partial); err != nil {
+	if err := syncTreeDirs(partial); err != nil {
 		return err
 	}
 	if err := unix.Renameat2(unix.AT_FDCWD, partial, unix.AT_FDCWD, final, unix.RENAME_NOREPLACE); err != nil {

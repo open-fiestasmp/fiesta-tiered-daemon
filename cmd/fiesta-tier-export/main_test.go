@@ -15,7 +15,7 @@ import (
 func TestConfigAndOutputRequirePrivatePaths(t *testing.T) {
 	dir := testutil.PrivateDir(t)
 	path := filepath.Join(dir, "config.json")
-	cfg := config{MinFreeBytes: 15 << 30, Backing: map[string]string{"overworld": "/a", "nether": "/b", "end": "/c"}}
+	cfg := config{MinFreeBytes: 15 << 30, Backing: map[string]string{"overworld": "/a", "nether": "/b", "end": "/c"}, Visible: map[string]string{"overworld": "/d", "nether": "/e", "end": "/f"}}
 	data, err := json.Marshal(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -42,7 +42,7 @@ func TestConfigAndOutputRequirePrivatePaths(t *testing.T) {
 	if _, err := readConfig(alias); err == nil {
 		t.Fatal("accepted linked config")
 	}
-	if _, err := run(context.Background(), path, filepath.Join(dir, "output"), false); err == nil {
+	if _, err := run(context.Background(), path, filepath.Join(dir, "output"), false, false); err == nil {
 		t.Fatal("accepted incomplete runtime paths")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "output")); !os.IsNotExist(err) {
