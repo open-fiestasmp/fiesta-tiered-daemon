@@ -378,3 +378,15 @@ modification times are checked. Ownership, ACLs and extended attributes are
 not preserved. This is an offline tool and the live backup timer does not
 consume its output. Restore-test the combined backup and integrate a safe backup
 workflow before enabling production eviction.
+
+The optional `TestOfflineSnapshotPaperRestore` seeds a disposable Paper world,
+exports a remote-only region from a temporary object store, and starts another
+Paper instance to check restored blocks, entities, POI and oversized chunk data.
+Use the patched Paper bundler and the companion `FiestaTierE2E.jar`.
+
+```sh
+FIESTA_TEST_SNAPSHOT_PAPER=1 \
+FIESTA_TEST_PAPER_JAR=/path/to/paper-bundler.jar \
+FIESTA_TEST_COLD_PLUGIN=/path/to/FiestaTierE2E.jar \
+  go test -count=1 -timeout 420s -run '^TestOfflineSnapshotPaperRestore$' -v ./internal/transfer
+```

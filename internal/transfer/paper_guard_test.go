@@ -788,6 +788,11 @@ func checkSFTPOutage(t *testing.T, ctx context.Context, config sftptransport.Con
 
 func seedDisposableWorld(t *testing.T, jar, serverDir, plugin, base string, chunkX, chunkZ int64) {
 	t.Helper()
+	seedDisposableWorldMode(t, jar, serverDir, plugin, base, chunkX, chunkZ, "seed", "SEEDED:")
+}
+
+func seedDisposableWorldMode(t *testing.T, jar, serverDir, plugin, base string, chunkX, chunkZ int64, mode, receipt string) {
+	t.Helper()
 	data, err := os.ReadFile(plugin)
 	if err != nil {
 		t.Fatal(err)
@@ -801,7 +806,7 @@ func seedDisposableWorld(t *testing.T, jar, serverDir, plugin, base string, chun
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "java", "-XX:ActiveProcessorCount=2", "-Xms512M", "-Xmx1G",
-		"-Dfiesta.test.mode=seed", fmt.Sprintf("-Dfiesta.test.chunkX=%d", chunkX), fmt.Sprintf("-Dfiesta.test.chunkZ=%d", chunkZ),
+		"-Dfiesta.test.mode="+mode, fmt.Sprintf("-Dfiesta.test.chunkX=%d", chunkX), fmt.Sprintf("-Dfiesta.test.chunkZ=%d", chunkZ),
 		"-Dfiesta.test.result="+filepath.Join(base, "seed-result"), "-jar", jar, "nogui")
 	cmd.Dir = serverDir
 	log, err := os.Create(filepath.Join(base, "seed.log"))
@@ -814,7 +819,7 @@ func seedDisposableWorld(t *testing.T, jar, serverDir, plugin, base string, chun
 		t.Fatal("disposable seed server failed:", err)
 	}
 	result, err := os.ReadFile(filepath.Join(base, "seed-result"))
-	if err != nil || !strings.Contains(string(result), "SEEDED:") {
+	if err != nil || !strings.Contains(string(result), receipt) {
 		t.Fatalf("disposable seed failed: %s, %v", result, err)
 	}
 }
