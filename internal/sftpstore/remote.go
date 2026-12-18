@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
@@ -80,18 +81,35 @@ func verifyRemoteDirs(remote remoteFS, target string) error {
 	if !path.IsAbs(target) || path.Clean(target) != target || target == "/" {
 		return errors.New("unsafe remote root")
 	}
-	current := ""
-	for _, component := range strings.Split(strings.TrimPrefix(target, "/"), "/") {
-		current = path.Join(current, component)
-		if !strings.HasPrefix(current, "/") {
-			current = "/" + current
-		}
-		info, err := remote.Lstat(current)
+	parts := strings.Split(strings.TrimPrefix(target, "/"), "/")
+	paths := make([]string, len(parts))
+	for i := range parts {
+		paths[i] = "/" + strings.Join(parts[:i+1], "/")
+	}
+	errs := make([]error, len(paths))
+	var workers sync.WaitGroup
+	jobs := make(chan int)
+	for range min(len(paths), 8) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for i := range jobs {
+				info, err := remote.Lstat(paths[i])
+				if err == nil && (!info.IsDir() || info.Mode()&os.ModeSymlink != 0) {
+					err = errors.New("remote root contains a non-directory or symlink")
+				}
+				errs[i] = err
+			}
+		}()
+	}
+	for i := range paths {
+		jobs <- i
+	}
+	close(jobs)
+	workers.Wait()
+	for _, err := range errs {
 		if err != nil {
 			return err
-		}
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("remote root contains a non-directory or symlink")
 		}
 	}
 	return nil
@@ -233,7 +251,12 @@ func readStageManifest(remote remoteFS, root string) (objectstore.Manifest, erro
 	return manifest, nil
 }
 
-func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
+// inspectRemote checks the manifest and directory structure without reading
+// member contents. Callers must still hash every member they use.
+func inspectRemote(ctx context.Context, remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
+	if err := ctx.Err(); err != nil {
+		return objectstore.Manifest{}, err
+	}
 	manifest, err := readRemoteManifest(remote, root, key)
 	if err != nil {
 		return objectstore.Manifest{}, err
@@ -252,8 +275,17 @@ func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.K
 	if len(entries) != len(expectedComponents)+1 {
 		return objectstore.Manifest{}, errors.New("Tier 2 object has unexpected top-level entries")
 	}
+	type componentResult struct {
+		name     string
+		children []os.FileInfo
+		err      error
+	}
+	names := make([]string, 0, len(expectedComponents))
 	seenManifest := false
 	for _, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return objectstore.Manifest{}, err
+		}
 		if entry.Name() == "manifest.json" {
 			if !entry.Mode().IsRegular() || entry.Mode()&os.ModeSymlink != 0 {
 				return objectstore.Manifest{}, errors.New("Tier 2 manifest is not a regular file")
@@ -261,30 +293,58 @@ func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.K
 			seenManifest = true
 			continue
 		}
-		members, ok := expectedComponents[entry.Name()]
+		_, ok := expectedComponents[entry.Name()]
 		if !ok || !entry.IsDir() || entry.Mode()&os.ModeSymlink != 0 {
 			return objectstore.Manifest{}, errors.New("Tier 2 object has an unexpected component directory")
 		}
-		componentPath := path.Join(root, entry.Name())
-		children, err := remote.ReadDir(componentPath)
-		if err != nil {
-			return objectstore.Manifest{}, err
-		}
-		if len(children) != len(members) {
-			return objectstore.Manifest{}, errors.New("Tier 2 component has unexpected members")
-		}
-		for _, child := range children {
-			if !members[child.Name()] || !child.Mode().IsRegular() || child.Mode()&os.ModeSymlink != 0 {
-				return objectstore.Manifest{}, errors.New("Tier 2 component contains an unexpected file")
-			}
-			delete(members, child.Name())
-		}
-		if len(members) != 0 {
-			return objectstore.Manifest{}, errors.New("Tier 2 component is missing a manifest member")
-		}
+		names = append(names, entry.Name())
 	}
 	if !seenManifest {
 		return objectstore.Manifest{}, errors.New("Tier 2 object manifest is missing")
+	}
+	results := make(chan componentResult, len(names))
+	for _, name := range names {
+		go func() {
+			children, err := remote.ReadDir(path.Join(root, name))
+			results <- componentResult{name: name, children: children, err: err}
+		}()
+	}
+	// Wait for all requests before the caller can close the SFTP session.
+	var inspectionErr error
+	for range names {
+		result := <-results
+		if result.err != nil {
+			inspectionErr = errors.Join(inspectionErr, result.err)
+			continue
+		}
+		members := expectedComponents[result.name]
+		children := result.children
+		if len(children) != len(members) {
+			inspectionErr = errors.Join(inspectionErr, errors.New("Tier 2 component has unexpected members"))
+			continue
+		}
+		valid := true
+		for _, child := range children {
+			if !members[child.Name()] || !child.Mode().IsRegular() || child.Mode()&os.ModeSymlink != 0 {
+				valid = false
+				break
+			}
+			delete(members, child.Name())
+		}
+		if valid && len(members) == 0 {
+			delete(expectedComponents, result.name)
+		}
+	}
+	if inspectionErr != nil || len(expectedComponents) != 0 {
+		return objectstore.Manifest{}, errors.Join(inspectionErr, errors.New("Tier 2 object has missing or unexpected members"))
+	}
+	return manifest, nil
+}
+
+func verifyRemote(ctx context.Context, remote remoteFS, root string, key index.Key) (objectstore.Manifest, error) {
+	manifest, err := inspectRemote(ctx, remote, root, key)
+	if err != nil {
+		return objectstore.Manifest{}, err
 	}
 	for _, expected := range manifest.Files {
 		if err := ctx.Err(); err != nil {
@@ -466,7 +526,62 @@ func copyAndHash(ctx context.Context, destination io.Writer, source io.Reader, s
 	return nil
 }
 
+func downloadMembers(ctx context.Context, remote remoteFS, root, destination string, files []objectstore.File) error {
+	for _, file := range files {
+		if err := os.Mkdir(pathJoinLocal(destination, file.Component), 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	jobs := make(chan objectstore.File)
+	var workers sync.WaitGroup
+	var once sync.Once
+	var firstErr error
+	for range min(len(files), 4) {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			for file := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				source, err := remote.Open(path.Join(root, file.Component, file.Filename))
+				if err == nil {
+					err = downloadFile(ctx, source, pathJoinLocal(destination, file.Component, file.Filename), file)
+					err = errors.Join(err, source.Close())
+				}
+				if err != nil {
+					once.Do(func() {
+						firstErr = fmt.Errorf("recall %s/%s: %w", file.Component, file.Filename, err)
+						cancel()
+					})
+					return
+				}
+			}
+		}()
+	}
+send:
+	for _, file := range files {
+		select {
+		case jobs <- file:
+		case <-ctx.Done():
+			break send
+		}
+	}
+	close(jobs)
+	workers.Wait()
+	if firstErr != nil {
+		return firstErr
+	}
+	return ctx.Err()
+}
+
 func downloadFile(ctx context.Context, source remoteFile, destination string, expected objectstore.File) error {
+	before, err := source.Stat()
+	if err != nil || !before.Mode().IsRegular() || before.Size() != expected.RawBytes {
+		return errors.New("opened Tier 2 member is not the expected regular file")
+	}
 	output, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, os.FileMode(expected.Mode&0777))
 	if err != nil {
 		return err
@@ -481,6 +596,13 @@ func downloadFile(ctx context.Context, source remoteFile, destination string, ex
 	}
 	if closeErr != nil {
 		return closeErr
+	}
+	after, err := source.Stat()
+	if err != nil {
+		return err
+	}
+	if before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		return errors.New("Tier 2 member changed during recall")
 	}
 	return os.Chtimes(destination, expected.ModTime, expected.ModTime)
 }

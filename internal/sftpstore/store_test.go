@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -275,6 +276,66 @@ func TestPutVerifyFetchAndRemoveBundle(t *testing.T) {
 	}
 	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("verify after removal = %v", err)
+	}
+}
+
+type countingRemote struct {
+	remoteFS
+	mu     sync.Mutex
+	opened map[string]int
+}
+
+func (r *countingRemote) Open(name string) (remoteFile, error) {
+	r.mu.Lock()
+	r.opened[name]++
+	r.mu.Unlock()
+	return r.remoteFS.Open(name)
+}
+
+func TestFetchReadsEachMemberOnceAndRejectsCorruption(t *testing.T) {
+	source, key, files := fixture(t)
+	local := &localRemote{root: t.TempDir()}
+	if err := os.Mkdir(local.local("/tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	remote := &countingRemote{remoteFS: local, opened: make(map[string]int)}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(remote.opened)
+	staging := t.TempDir()
+	ledger := testLedger(t, 1)
+	prepared, err := store.Fetch(context.Background(), key, staging, manifest.BundleSHA256, ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range files {
+		remoteName := path.Join(store.objectPath(key), filepath.ToSlash(name))
+		if remote.opened[remoteName] != 1 {
+			t.Errorf("member opened %d times: %s", remote.opened[remoteName], name)
+		}
+		got, err := os.ReadFile(filepath.Join(prepared.Path, filepath.FromSlash(name)))
+		if err != nil || string(got) != string(want) {
+			t.Errorf("recalled member differs: %s, %v", name, err)
+		}
+	}
+	if err := prepared.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	member := manifest.Files[0]
+	name := local.local(path.Join(store.objectPath(key), member.Component, member.Filename))
+	corrupt := []byte(strings.Repeat("x", int(member.RawBytes)))
+	if err := os.WriteFile(name, corrupt, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Fetch(context.Background(), key, staging, manifest.BundleSHA256, ledger); err == nil {
+		t.Fatal("recalled a same-size corrupt member")
+	}
+	entries, err := os.ReadDir(staging)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("failed recall left a stage: %v, %v", entries, err)
 	}
 }
 

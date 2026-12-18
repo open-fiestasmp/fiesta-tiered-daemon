@@ -362,7 +362,9 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 	if err != nil {
 		return objectstore.Prepared{}, err
 	}
-	manifest, err := verifyRemote(ctx, remote, remoteDir, key)
+	// The download hashes every member against the trusted manifest. Avoid
+	// transferring the same data twice over the remote connection.
+	manifest, err := inspectRemote(ctx, remote, remoteDir, key)
 	if err != nil {
 		return objectstore.Prepared{}, err
 	}
@@ -390,25 +392,8 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 			err = errors.Join(err, prepared.Cleanup())
 		}
 	}()
-	for _, file := range manifest.Files {
-		if err := ctx.Err(); err != nil {
-			return objectstore.Prepared{}, err
-		}
-		componentDir := pathJoinLocal(prepared.Path, file.Component)
-		if err := os.Mkdir(componentDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-			return objectstore.Prepared{}, err
-		}
-		remoteFile, err := remote.Open(path.Join(remoteDir, file.Component, file.Filename))
-		if err != nil {
-			return objectstore.Prepared{}, err
-		}
-		if err := downloadFile(ctx, remoteFile, pathJoinLocal(componentDir, file.Filename), file); err != nil {
-			_ = remoteFile.Close()
-			return objectstore.Prepared{}, err
-		}
-		if err := remoteFile.Close(); err != nil {
-			return objectstore.Prepared{}, err
-		}
+	if err := downloadMembers(ctx, remote, remoteDir, prepared.Path, manifest.Files); err != nil {
+		return objectstore.Prepared{}, err
 	}
 	if err := writeLocalManifest(prepared.Path, manifest); err != nil {
 		return objectstore.Prepared{}, err

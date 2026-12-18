@@ -15,6 +15,7 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
 
 func TestDedicatedVolumeRoundTrip(t *testing.T) {
@@ -49,13 +50,13 @@ func TestDedicatedVolumeRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 480*time.Second)
 	defer cancel()
 	key := index.Key{Dimension: "overworld", RegionX: 100000000 + time.Now().UnixNano()%100000000, RegionZ: 100000000}
 	if _, err := store.Verify(ctx, key, string(bytes.Repeat([]byte("a"), 64))); !errors.Is(err, objectstore.ErrObjectAbsent) {
 		t.Fatalf("test object is not confirmed absent: %v", err)
 	}
-	source := t.TempDir()
+	source := testutil.PrivateDir(t)
 	for _, component := range []string{"region", "entities", "poi"} {
 		if err := os.Mkdir(filepath.Join(source, component), 0700); err != nil {
 			t.Fatal(err)
@@ -65,16 +66,48 @@ func TestDedicatedVolumeRoundTrip(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	started := time.Now()
 	manifest, err := store.Put(ctx, source, key)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Log("synthetic bundle uploaded and verified")
+	t.Logf("synthetic bundle uploaded and verified in %s", time.Since(started))
 	t.Cleanup(func() {
 		if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err != nil {
 			t.Errorf("clean up verified test object: %v", err)
 		}
 	})
+	ledger, err := localspace.Open(filepath.Join(source, "ledger.db"), 15<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := ledger.Close(); err != nil {
+			t.Errorf("close recall ledger: %v", err)
+		}
+	})
+	started = time.Now()
+	prepared, err := store.Fetch(ctx, key, source, manifest.BundleSHA256, ledger)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := prepared.Cleanup(); err != nil {
+			t.Errorf("clean up synthetic recall: %v", err)
+		}
+	})
+	for _, file := range manifest.Files {
+		name := filepath.Join(file.Component, file.Filename)
+		want, err := os.ReadFile(filepath.Join(source, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := os.ReadFile(filepath.Join(prepared.Path, name))
+		if err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("recalled synthetic member differs: %v", err)
+		}
+	}
+	t.Logf("synthetic bundle recalled and compared in %s", time.Since(started))
 	usage, err := store.MeasureAccountUsage(ctx, raw.AccountRoot)
 	if err != nil || usage.Tier2LogicalBytes < manifest.RawBytes || usage.FreeBytes == 0 || usage.MeasuredAt.IsZero() {
 		t.Fatalf("measure dedicated volume: %+v, %v", usage, err)
