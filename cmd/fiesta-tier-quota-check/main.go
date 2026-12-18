@@ -82,11 +82,12 @@ func check(ctx context.Context, filename string, output io.Writer) error {
 		return fmt.Errorf("remote quota could not be verified: %w", err)
 	}
 	return json.NewEncoder(output).Encode(struct {
-		Verified   bool      `json:"verified"`
-		LimitBytes int64     `json:"limit_bytes"`
-		UsedBytes  int64     `json:"used_bytes"`
-		MeasuredAt time.Time `json:"measured_at"`
-	}{true, proof.LimitBytes(), proof.UsedBytes(), proof.MeasuredAt()})
+		Verified      bool      `json:"verified"`
+		LimitBytes    int64     `json:"limit_bytes"`
+		UsedBytes     int64     `json:"used_bytes"`
+		ExternalBytes int64     `json:"external_bytes"`
+		MeasuredAt    time.Time `json:"measured_at"`
+	}{true, proof.LimitBytes(), proof.UsedBytes(), proof.ExternalBytes(), proof.MeasuredAt()})
 }
 
 func main() {

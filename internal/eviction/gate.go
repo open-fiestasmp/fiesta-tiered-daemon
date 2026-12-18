@@ -54,7 +54,7 @@ type Evidence struct {
 	QuotaVerified          bool
 	Tier2UsedBytes         int64
 	Tier2ReservedBytes     int64
-	GitStagingBytes        int64
+	ExternalBytes          int64
 	Tier2HardLimit         int64
 	Tier2HighWater         int64
 	ConfiguredTier2Limit   int64
@@ -125,15 +125,15 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 	}
 	if !fresh(evidence.Now, evidence.QuotaMeasuredAt) || !evidence.QuotaVerified {
 		reasons = append(reasons, "Tier 2 quota measurement is missing, stale, or unverified")
-	} else if limitsErr != nil || evidence.Tier2HardLimit != limits.Hard || evidence.Tier2HighWater != limits.High || evidence.Tier2UsedBytes < 0 || evidence.Tier2ReservedBytes < 0 || evidence.GitStagingBytes < 0 {
+	} else if limitsErr != nil || evidence.Tier2HardLimit != limits.Hard || evidence.Tier2HighWater != limits.High || evidence.Tier2UsedBytes < 0 || evidence.Tier2ReservedBytes < 0 || evidence.ExternalBytes < 0 {
 		reasons = append(reasons, "shared Tier 2 quota does not match the enforced limits or has invalid usage")
 	} else {
-		usage := []int64{evidence.Tier2UsedBytes, evidence.Tier2ReservedBytes, evidence.GitStagingBytes, candidate.BundleBytes}
+		usage := []int64{evidence.Tier2UsedBytes, evidence.Tier2ReservedBytes, evidence.ExternalBytes, candidate.BundleBytes}
 		if exceeds(evidence.Tier2HardLimit, usage...) {
-			reasons = append(reasons, "Tier 2 hard limit would be exceeded, including Git staging")
+			reasons = append(reasons, "Tier 2 hard limit would be exceeded, including external files")
 		}
 		if exceeds(evidence.Tier2HighWater, usage...) {
-			reasons = append(reasons, "Tier 2 high-water mark would be exceeded, including Git staging")
+			reasons = append(reasons, "Tier 2 high-water mark would be exceeded, including external files")
 		}
 	}
 	if !fresh(evidence.Now, evidence.OSQuota.MeasuredAt()) {
@@ -144,6 +144,8 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 		reasons = append(reasons, "OS-enforced Tier 2 quota does not match the hard limit or has invalid usage")
 	} else if exceeds(evidence.OSQuota.LimitBytes(), evidence.OSQuota.UsedBytes(), candidate.BundleBytes) {
 		reasons = append(reasons, "OS-enforced Tier 2 quota would be exceeded")
+	} else if exceeds(evidence.OSQuota.LimitBytes(), evidence.OSQuota.UsedBytes(), evidence.OSQuota.ExternalBytes(), candidate.BundleBytes) {
+		reasons = append(reasons, "combined Tier 2 storage budget would be exceeded")
 	}
 	sort.Strings(reasons)
 	return Decision{Eligible: len(reasons) == 0, Reasons: reasons}

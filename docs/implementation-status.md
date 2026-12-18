@@ -4,7 +4,16 @@
 
 The dedicated volume now has an enforced 100,000,000,000-byte capacity.
 The runtime uses a 95,000,000,000-byte high-water mark and retains a
-15 GiB host reserve. Other server files outside the volume are excluded.
+15 GiB host reserve. It also measures allocated blocks in the account home
+outside the volume before uploads and counts them against the budget.
+Other writers can grow independently, so the combined budget is not enforced
+by the filesystem. The volume cap alone remains enforced.
+
+The final quota check measured approximately 62 GB outside the volume and
+1.6 GB of volume usage. The isolated Paper/FUSE/SFTP test passed with a
+10.74-second synthetic cold read. A previous run returned an I/O error, so
+stable production recall and player latency remain unverified. The full Go
+race suite and vet passed. Production offloading remains disabled.
 
 A copied three-file world bundle stalled over the default TCP segment size.
 Two pinned SSH probes sent the same 256 KiB payload to a discard sink. The

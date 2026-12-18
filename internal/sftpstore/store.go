@@ -204,9 +204,10 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 		if err != nil {
 			return objectstore.Manifest{}, fmt.Errorf("verify remote quota before upload: %w", err)
 		}
+		budget := s.tier2Limits.High - int64(UploadHeadroomBytes)
 		if proof.Authority() != s.authority || proof.TierRoot() != s.root || proof.Path() != s.accountRoot ||
-			proof.UsedBytes() > s.tier2Limits.High-int64(UploadHeadroomBytes) ||
-			manifest.RawBytes > s.tier2Limits.High-int64(UploadHeadroomBytes)-proof.UsedBytes() {
+			proof.UsedBytes() > budget || proof.ExternalBytes() > budget-proof.UsedBytes() ||
+			manifest.RawBytes > budget-proof.UsedBytes()-proof.ExternalBytes() {
 			return objectstore.Manifest{}, errors.New("remote quota does not cover this upload")
 		}
 	}

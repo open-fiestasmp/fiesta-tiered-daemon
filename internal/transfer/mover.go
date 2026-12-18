@@ -436,10 +436,13 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 	evidence.QuotaMeasuredAt = evidence.OSQuota.MeasuredAt()
 	evidence.QuotaVerified = fresh(now, evidence.QuotaMeasuredAt)
 	evidence.Tier2UsedBytes = quota.UsedBytes
+	if used := evidence.OSQuota.UsedBytes(); used > evidence.Tier2UsedBytes {
+		evidence.Tier2UsedBytes = used
+	}
 	evidence.Tier2ReservedBytes = quota.ReservedBytes - reservation.Bytes
-	evidence.GitStagingBytes = quota.ExternalBytes
-	if used := evidence.OSQuota.UsedBytes(); used > quota.UsedBytes && used-quota.UsedBytes > quota.ExternalBytes {
-		evidence.GitStagingBytes = used - quota.UsedBytes
+	evidence.ExternalBytes = quota.ExternalBytes
+	if external := evidence.OSQuota.ExternalBytes(); external > evidence.ExternalBytes {
+		evidence.ExternalBytes = external
 	}
 	evidence.Tier2HardLimit = quota.HardLimit
 	evidence.Tier2HighWater = quota.HighWater

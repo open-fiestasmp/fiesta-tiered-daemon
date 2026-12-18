@@ -2,6 +2,7 @@ package osquota
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
@@ -25,6 +26,44 @@ func TestVolumeUsage(t *testing.T) {
 		used, err := parseVolumeUsage([]byte(tc.input), limit)
 		if (err == nil) != tc.valid || used != tc.used {
 			t.Fatalf("%s: used %d, error %v", tc.input, used, err)
+		}
+	}
+}
+
+func TestRemoteVolumeProofIncludesOtherAccountFiles(t *testing.T) {
+	const limit = int64(100_000_000_000)
+	const root = "/srv/fiesta-volume/mount/regions"
+	cfg := testutil.SSHServer(t, root, func(command string) (string, uint32) {
+		if !strings.Contains(command, "external_allocated") {
+			return "", 1
+		}
+		return `{"capacity":99600000000,"free":98400000000,"image_allocated":2000000000,"external_allocated":62000000000}`, 0
+	})
+	cfg.QuotaVolumeImage = "/srv/fiesta-volume/volume.ext4"
+	cfg.QuotaDriverSHA256 = strings.Repeat("a", 64)
+	proof, err := CollectRemoteQuota(context.Background(), cfg, root, limit)
+	if err != nil || proof.UsedBytes() != 2_000_000_000 || proof.ExternalBytes() != 62_000_000_000 {
+		t.Fatalf("volume proof: used %d, external %d, error %v", proof.UsedBytes(), proof.ExternalBytes(), err)
+	}
+}
+
+func TestAccountVolumeUsage(t *testing.T) {
+	const limit = int64(100_000_000_000)
+	for _, tc := range []struct {
+		input          string
+		used, external int64
+		valid          bool
+	}{
+		{`{"capacity":99600000000,"free":98400000000,"image_allocated":300000000,"external_allocated":62000000000}`, 1_600_000_000, 62_000_000_000, true},
+		{`{"capacity":99600000000,"free":98400000000,"image_allocated":2000000000,"external_allocated":62000000000}`, 2_000_000_000, 62_000_000_000, true},
+		{`{"capacity":99600000000,"free":98400000000,"image_allocated":2000000000}`, 0, 0, false},
+		{`{"capacity":99600000000,"free":98400000000,"image_allocated":2000000000,"external_allocated":99000000000}`, 0, 0, false},
+		{`{"capacity":99600000000,"free":98400000000,"image_allocated":-1,"external_allocated":0}`, 0, 0, false},
+		{`{"capacity":99600000000,"free":98400000000,"image_allocated":1,"external_allocated":0,"extra":0}`, 0, 0, false},
+	} {
+		used, external, err := parseAccountVolumeUsage([]byte(tc.input), limit)
+		if (err == nil) != tc.valid || used != tc.used || external != tc.external {
+			t.Fatalf("%s: used %d, external %d, error %v", tc.input, used, external, err)
 		}
 	}
 }

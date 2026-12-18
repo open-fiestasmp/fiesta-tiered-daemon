@@ -14,12 +14,13 @@ import (
 // private so callers must obtain it by parsing the command output they just
 // collected.
 type Proof struct {
-	path       string
-	limitBytes int64
-	usedBytes  int64
-	measuredAt time.Time
-	authority  string
-	tierRoot   string
+	path          string
+	limitBytes    int64
+	usedBytes     int64
+	externalBytes int64
+	measuredAt    time.Time
+	authority     string
+	tierRoot      string
 }
 
 // Subvolume identifies the Btrfs subvolume containing a configured path.
@@ -30,6 +31,7 @@ type Subvolume struct {
 
 func (p Proof) LimitBytes() int64     { return p.limitBytes }
 func (p Proof) UsedBytes() int64      { return p.usedBytes }
+func (p Proof) ExternalBytes() int64  { return p.externalBytes }
 func (p Proof) MeasuredAt() time.Time { return p.measuredAt }
 func (p Proof) Path() string          { return p.path }
 func (p Proof) Authority() string     { return p.authority }

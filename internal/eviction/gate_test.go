@@ -1,6 +1,7 @@
 package eviction
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
@@ -8,7 +9,28 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
+
+func TestEvaluateCountsOtherAccountFilesAgainstOSLimit(t *testing.T) {
+	candidate, evidence := validInputs()
+	const root = "/srv/fiesta-volume/mount/regions"
+	config := testutil.SSHServer(t, root, func(string) (string, uint32) {
+		return `{"capacity":29800000000,"free":28000000000,"image_allocated":1000000000,"external_allocated":28000000000}`, 0
+	})
+	config.QuotaVolumeImage = "/srv/fiesta-volume/volume.ext4"
+	config.QuotaDriverSHA256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	proof, err := osquota.CollectRemoteQuota(context.Background(), config, root, index.Tier2HardLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence.OSQuota, evidence.OSQuotaPath = proof, root
+	evidence.Now = time.Now()
+	decision := Evaluate(candidate, evidence)
+	if decision.Eligible || !containsReason(decision, "combined Tier 2 storage budget would be exceeded") {
+		t.Fatalf("accepted a bundle exceeding the combined account limit: %+v", decision)
+	}
+}
 
 const quotaStatusFixture = "Quotas on /srv/fiesta:\n  Enabled: yes\n  Mode: squota\n  Inconsistent: no\n  Override limits: no\n"
 
@@ -82,7 +104,7 @@ func validInputs() (Candidate, Evidence) {
 		QuotaMeasuredAt:        now.Add(-time.Second),
 		QuotaVerified:          true,
 		Tier2UsedBytes:         20_000_000_000,
-		GitStagingBytes:        7_000_000_000,
+		ExternalBytes:          7_000_000_000,
 		Tier2HardLimit:         index.Tier2HardLimit,
 		Tier2HighWater:         index.Tier2HighWater,
 		OSQuota:                quotaProof(now.Add(-time.Second), "20000000000"),
@@ -212,9 +234,9 @@ func TestEvaluateBlocksOpenBundleDescriptorIncludingDeletedPath(t *testing.T) {
 
 func TestEvaluateCountsGitStagingInTier2HighWater(t *testing.T) {
 	candidate, evidence := validInputs()
-	evidence.GitStagingBytes++
+	evidence.ExternalBytes++
 	decision := Evaluate(candidate, evidence)
-	if decision.Eligible || !containsReason(decision, "Tier 2 high-water mark would be exceeded, including Git staging") {
+	if decision.Eligible || !containsReason(decision, "Tier 2 high-water mark would be exceeded, including external files") {
 		t.Fatalf("decision = %#v, want high-water block", decision)
 	}
 }
@@ -289,7 +311,7 @@ func TestEvaluateDoesNotOverflowQuotaSum(t *testing.T) {
 	candidate, evidence := validInputs()
 	evidence.Tier2UsedBytes = int64(^uint64(0) >> 1)
 	decision := Evaluate(candidate, evidence)
-	if decision.Eligible || !containsReason(decision, "Tier 2 hard limit would be exceeded, including Git staging") {
+	if decision.Eligible || !containsReason(decision, "Tier 2 hard limit would be exceeded, including external files") {
 		t.Fatalf("decision = %#v, want hard-limit block", decision)
 	}
 }

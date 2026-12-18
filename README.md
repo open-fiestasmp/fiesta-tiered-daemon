@@ -183,8 +183,9 @@ The coordinator requires a quota proof bound to the same pinned host, account, a
 - The default offload limit is 30 GB with a 28 GB high-water mark. An explicit
   80–100 GB allocation requires a matching dedicated volume and uses a 5 GB
   high-water margin. The store checks the pinned volume and preserves 15 GiB
-  of free space on the host before upload. Existing data outside the volume is
-  excluded. Host free space can constrain usage below the volume limit.
+  of free space on the host before upload. Allocated files under the account
+  home outside the volume count against the high-water mark. Other writers can
+  grow independently. Host free space can further constrain the budget.
 - Verify a complete independent backup, all world-writer barriers, the
   prepared mount layout and recovery procedures before a monitored pilot.
 - The synthetic Paper/FUSE integration and live synthetic SFTP volume check
@@ -327,8 +328,12 @@ root. It prints a JSON result with the measured limit and usage on success.
 
 For Btrfs mode, the account subvolume must contain all data counted by its
 quota. Nested subvolumes and mounts are rejected. For dedicated-image mode,
-the cap applies only to the mounted offload volume. Proxy, queue, backups and
-other files outside it are excluded. Verify writer paths before any pilot.
+the filesystem cap applies to the offload volume. The runtime also measures
+allocated blocks under the account home outside that volume, including proxy,
+queue and backups, and counts them against the high-water mark before uploads.
+This is a point-in-time measurement. Other writers outside the volume can
+still grow independently, so the combined budget is not an OS-enforced cap.
+Verify writer paths before any pilot.
 The command does not enable quotas, transfer data or change services.
 No production offload is enabled by this check.
 

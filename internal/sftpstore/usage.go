@@ -29,8 +29,8 @@ type usageObservation struct {
 
 // MeasureAccountUsage measures the configured Tier 2 root separately from
 // other files under the Fiesta account root. A dedicated volume instead uses
-// its enforced capacity, including filesystem overhead, without walking every
-// region over SFTP. Other roots use a logical-size snapshot.
+// its enforced capacity, including filesystem overhead, and measures the
+// account's other allocated files without walking the mounted region store.
 func (s *Store) MeasureAccountUsage(ctx context.Context, accountRoot string) (Usage, error) {
 	if !path.IsAbs(s.root) || path.Clean(s.root) != s.root || !path.IsAbs(accountRoot) || path.Clean(accountRoot) != accountRoot || accountRoot == "/" || !withinOrEqual(accountRoot, s.root) {
 		return Usage{}, errors.New("clean account root must contain the Tier 2 root")
@@ -49,7 +49,8 @@ func (s *Store) MeasureAccountUsage(ctx context.Context, accountRoot string) (Us
 		if err != nil {
 			return Usage{}, fmt.Errorf("measure shared filesystem free space: %w", err)
 		}
-		return Usage{Tier2LogicalBytes: proof.UsedBytes(), FreeBytes: free, MeasuredAt: time.Now().UTC()}, nil
+		return Usage{Tier2LogicalBytes: proof.UsedBytes(), ExternalLogicalBytes: proof.ExternalBytes(),
+			FreeBytes: free, MeasuredAt: proof.MeasuredAt()}, nil
 	}
 	remote, err := s.connect(ctx)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"log"
 	"os"
 	"path/filepath"
 	"sort"
@@ -551,7 +552,7 @@ func (n *fileNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint3
 	return handle, fuse.FOPEN_DIRECT_IO, 0
 }
 
-func (r *Root) restoreFileLocked(ctx context.Context, name string) error {
+func (r *Root) restoreFileLocked(ctx context.Context, name string) (err error) {
 	meta, remote, err := r.lookup(ctx, name)
 	if err != nil {
 		return err
@@ -575,7 +576,15 @@ func (r *Root) restoreFileLocked(ctx context.Context, name string) error {
 			expected[file.Name] = file
 		}
 	}
+	wasBlocked := r.isBlocked(name)
 	r.setBlocked(name, true)
+	if !wasBlocked {
+		defer func() {
+			if err != nil {
+				log.Printf("region restore failed for %s: %v", name, err)
+			}
+		}()
+	}
 	if err := r.catalog.Restore(ctx, meta.Region); err != nil {
 		return err
 	}

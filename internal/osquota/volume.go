@@ -35,7 +35,7 @@ func CollectRemoteQuota(ctx context.Context, config sftptransport.Config, accoun
 		return Proof{}, err
 	}
 	defer client.Close()
-	return collectVolume(ctx, client, config, accountRoot, limit)
+	return collectVolume(ctx, client, config, accountRoot, limit, true)
 }
 
 // DialVerifiedVolume verifies the pinned volume and opens SFTP on the same
@@ -51,7 +51,7 @@ func DialVerifiedVolume(ctx context.Context, config sftptransport.Config, accoun
 	verifyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	client, err := sftptransport.DialSSH(verifyCtx, config)
 	if err == nil {
-		_, err = collectVolume(verifyCtx, client, config, accountRoot, limit)
+		_, err = collectVolume(verifyCtx, client, config, accountRoot, limit, false)
 	}
 	cancel()
 	if err != nil {
@@ -63,15 +63,24 @@ func DialVerifiedVolume(ctx context.Context, config sftptransport.Config, accoun
 	return sftptransport.OpenSFTP(ctx, client, config.Root)
 }
 
-func collectVolume(ctx context.Context, client *ssh.Client, config sftptransport.Config, accountRoot string, limit int64) (Proof, error) {
+func collectVolume(ctx context.Context, client *ssh.Client, config sftptransport.Config, accountRoot string, limit int64, includeAccount bool) (Proof, error) {
 	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
 	defer stop()
 	runner := remoteRunner{client: client}
-	output, err := runner.Run(ctx, "/usr/bin/python3", "-c", volumeProbe, config.QuotaVolumeImage, accountRoot, config.QuotaDriverSHA256, fmtLimit(limit))
+	probe := volumeProbe
+	if includeAccount {
+		probe = strings.Replace(probe, volumeResult, accountVolumeResult, 1)
+	}
+	output, err := runner.Run(ctx, "/usr/bin/python3", "-c", probe, config.QuotaVolumeImage, accountRoot, config.QuotaDriverSHA256, fmtLimit(limit))
 	if err != nil {
 		return Proof{}, errors.New("remote volume quota could not be verified")
 	}
-	used, err := parseVolumeUsage(output, limit)
+	var used, external int64
+	if includeAccount {
+		used, external, err = parseAccountVolumeUsage(output, limit)
+	} else {
+		used, err = parseVolumeUsage(output, limit)
+	}
 	if err != nil {
 		return Proof{}, err
 	}
@@ -79,7 +88,7 @@ func collectVolume(ctx context.Context, client *ssh.Client, config sftptransport
 		return Proof{}, err
 	}
 	return Proof{path: accountRoot, tierRoot: config.Root, authority: config.Authority(),
-		limitBytes: limit, usedBytes: used, measuredAt: time.Now()}, nil
+		limitBytes: limit, usedBytes: used, externalBytes: external, measuredAt: time.Now()}, nil
 }
 
 func fmtLimit(limit int64) string {
@@ -132,6 +141,34 @@ func parseVolumeUsage(output []byte, limit int64) (int64, error) {
 	}
 	return limit - result.Free, nil
 }
+
+func parseAccountVolumeUsage(output []byte, limit int64) (int64, int64, error) {
+	var result struct {
+		Capacity          int64  `json:"capacity"`
+		Free              int64  `json:"free"`
+		ImageAllocated    *int64 `json:"image_allocated"`
+		ExternalAllocated *int64 `json:"external_allocated"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(output))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&result); err != nil || decoder.Decode(&struct{}{}) != io.EOF ||
+		result.Capacity <= 0 || result.Capacity > limit || result.Capacity < limit-(1<<30) ||
+		result.Free < 0 || result.Free > result.Capacity || result.ImageAllocated == nil || result.ExternalAllocated == nil ||
+		*result.ImageAllocated < 0 || *result.ExternalAllocated < 0 {
+		return 0, 0, errors.New("invalid remote account capacity evidence")
+	}
+	// Sparse images can retain allocated host blocks after files are removed.
+	used := limit - result.Free
+	if *result.ImageAllocated > used {
+		used = *result.ImageAllocated
+	}
+	if used > limit || *result.ExternalAllocated > limit-used {
+		return 0, 0, errors.New("remote account exceeds its storage budget")
+	}
+	return used, *result.ExternalAllocated, nil
+}
+
+const volumeResult = `print(json.dumps({"capacity": v.f_blocks * v.f_frsize, "free": v.f_bavail * v.f_frsize}))`
 
 const volumeProbe = `
 import hashlib, json, os, re, stat, subprocess, sys
@@ -192,7 +229,71 @@ after = identity(image, stat.S_ISREG)
 require((before.st_dev, before.st_ino, before.st_size, before.st_nlink) ==
         (after.st_dev, after.st_ino, after.st_size, after.st_nlink))
 require(mounts() == mount_id)
-print(json.dumps({"capacity": v.f_blocks * v.f_frsize, "free": v.f_bavail * v.f_frsize}))
+` + volumeResult + "\n"
+
+// Account files outside the volume share the requested budget. They are
+// measured without following links or crossing other mounts. Other writers
+// can change these files after the sample, so the volume remains the only
+// filesystem-enforced cap.
+const accountVolumeResult = `
+import pwd, time
+home = pwd.getpwuid(uid).pw_dir
+require(os.path.isabs(home) and os.path.realpath(home, strict=True) == home)
+require(image.startswith(home + "/") and mount.startswith(home + "/"))
+home_stat = identity(home, stat.S_ISDIR)
+decode = lambda s: re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), s)
+with open("/proc/self/mountinfo") as f:
+    for line in f:
+        target = decode(line.split(" - ", 1)[0].split()[4])
+        require(not target.startswith(home + "/") or target == mount)
+seen = set()
+deadline = time.monotonic() + 8
+total = 0
+def scan(fd, directory):
+    global total
+    s = os.fstat(fd)
+    require(s.st_dev == home_stat.st_dev)
+    key = (s.st_dev, s.st_ino)
+    if key in seen:
+        return
+    seen.add(key)
+    total += s.st_blocks * 512
+    with os.scandir(fd) as entries:
+        for entry in entries:
+            require(time.monotonic() < deadline and len(seen) < 2000000)
+            name = entry.name
+            require(name not in (".", "..") and "/" not in name)
+            s = entry.stat(follow_symlinks=False)
+            full = os.path.join(directory, name)
+            if full in (image, mount):
+                continue
+            require(s.st_dev == home_stat.st_dev)
+            key = (s.st_dev, s.st_ino)
+            if key in seen:
+                continue
+            if stat.S_ISDIR(s.st_mode):
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    actual = os.fstat(child)
+                    require((actual.st_dev, actual.st_ino) == key)
+                    scan(child, full)
+                finally:
+                    os.close(child)
+            else:
+                seen.add(key)
+                total += s.st_blocks * 512
+fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    scan(fd, home)
+finally:
+    os.close(fd)
+after = identity(image, stat.S_ISREG)
+require((before.st_dev, before.st_ino, before.st_size, before.st_nlink) ==
+        (after.st_dev, after.st_ino, after.st_size, after.st_nlink))
+require(mounts() == mount_id)
+v = os.statvfs(root)
+print(json.dumps({"capacity": v.f_blocks * v.f_frsize, "free": v.f_bavail * v.f_frsize,
+                  "image_allocated": after.st_blocks * 512, "external_allocated": total}))
 `
 
 const volumeSync = `
