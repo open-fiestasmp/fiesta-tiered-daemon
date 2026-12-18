@@ -361,6 +361,32 @@ func TestRuntimeResetsOldLocalAccessEvidence(t *testing.T) {
 	}
 }
 
+func TestRuntimeLeavesUnindexedContentForGuardedDiscovery(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.AllowPilot = true
+	key := index.Key{Dimension: "overworld"}
+	path := filepath.Join(f.cfg.Backing[key.Dimension], "region", "r.0.0.mca")
+	data := make([]byte, 8192)
+	data[2], data[3] = 3, 1
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := start(context.Background(), f.cfg, f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := r.index.Get(key); !errors.Is(err, index.ErrNotFound) {
+		t.Fatalf("unvalidated region was indexed: %v", err)
+	}
+	if _, err := bundle.ScanRegion(context.Background(), f.cfg.Backing[key.Dimension], key); err == nil {
+		t.Fatal("invalid region passed bundle validation")
+	}
+	if _, err := r.Pilot(context.Background(), key); err == nil {
+		t.Fatal("unindexed region was eligible for offload")
+	}
+}
+
 func TestPilotRejectsFreshAndPinnedRegions(t *testing.T) {
 	f := newFixture(t)
 	f.cfg.AllowPilot = true

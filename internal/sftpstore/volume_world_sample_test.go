@@ -106,6 +106,9 @@ func TestDedicatedVolumeWorldSample(t *testing.T) {
 			t.Errorf("remove verified synthetic sample: %v", err)
 		}
 	})
+	if len(manifest.Files) != len(source) {
+		t.Fatal("sample manifest does not contain every copied file")
+	}
 	ledger, err := localspace.Open(filepath.Join(copyRoot, "ledger.db"), 15<<30)
 	if err != nil {
 		t.Fatal(err)

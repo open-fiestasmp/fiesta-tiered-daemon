@@ -92,7 +92,7 @@ type Runtime struct {
 	beginOffline func(context.Context, *transfer.OfflinePaperGuard) (offlineSession, error)
 }
 
-// Start requires stopped Paper and Chunky writers, a bootstrapped index, a
+// Start requires stopped Paper and Chunky writers, a valid index, a
 // dedicated verified remote quota and prearranged mount directories. The
 // caller must keep all world writers managed by the Paper startup gate.
 func Start(ctx context.Context, cfg Config) (*Runtime, error) {
