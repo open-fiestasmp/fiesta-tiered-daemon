@@ -14,11 +14,13 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
 
-func TestDedicatedVolumeRoundTrip(t *testing.T) {
+func liveVolumeConfig(t *testing.T) (sftptransport.Config, string) {
+	t.Helper()
 	filename := os.Getenv("FIESTA_TEST_VOLUME_CONFIG")
 	if filename == "" {
 		t.Skip("requires an explicitly selected private volume config")
@@ -46,7 +48,42 @@ func TestDedicatedVolumeRoundTrip(t *testing.T) {
 	cfg := sftptransport.Config{Address: raw.Address, Username: raw.Username, IdentityFile: raw.IdentityFile,
 		HostKeySHA256: raw.HostKeySHA256, HostKeyAlgorithm: raw.HostKeyAlgorithm, Root: raw.TierRoot,
 		QuotaVolumeImage: raw.VolumeImage, QuotaDriverSHA256: raw.DriverSHA256, ConnectTimeout: 5 * time.Second}
-	store, err := NewWithLimit(cfg, raw.AccountRoot, 30_000_000_000)
+	return cfg, raw.AccountRoot
+}
+
+func TestDedicatedVolumeReadLatency(t *testing.T) {
+	cfg, account := liveVolumeConfig(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	started := time.Now()
+	if _, err := osquota.CollectRemoteQuota(ctx, cfg, account, 30_000_000_000); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("quota verification: %s", time.Since(started))
+	started = time.Now()
+	session, err := sftptransport.Dial(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	t.Logf("SFTP connection: %s", time.Since(started))
+	started = time.Now()
+	if err := verifyRemoteDirs(&sftpFS{session: session}, account); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("directory verification: %s", time.Since(started))
+	started = time.Now()
+	verified, err := osquota.DialVerifiedVolume(ctx, cfg, account, 30_000_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer verified.Close()
+	t.Logf("verified SFTP connection: %s", time.Since(started))
+}
+
+func TestDedicatedVolumeRoundTrip(t *testing.T) {
+	cfg, account := liveVolumeConfig(t)
+	store, err := NewWithLimit(cfg, account, 30_000_000_000)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +145,7 @@ func TestDedicatedVolumeRoundTrip(t *testing.T) {
 		}
 	}
 	t.Logf("synthetic bundle recalled and compared in %s", time.Since(started))
-	usage, err := store.MeasureAccountUsage(ctx, raw.AccountRoot)
+	usage, err := store.MeasureAccountUsage(ctx, account)
 	if err != nil || usage.Tier2LogicalBytes < manifest.RawBytes || usage.FreeBytes == 0 || usage.MeasuredAt.IsZero() {
 		t.Fatalf("measure dedicated volume: %+v, %v", usage, err)
 	}

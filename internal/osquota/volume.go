@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
+	"golang.org/x/crypto/ssh"
 )
 
 // CollectRemoteQuota uses the configured enforcement mechanism. An image
@@ -34,6 +35,35 @@ func CollectRemoteQuota(ctx context.Context, config sftptransport.Config, accoun
 		return Proof{}, err
 	}
 	defer client.Close()
+	return collectVolume(ctx, client, config, accountRoot, limit)
+}
+
+// DialVerifiedVolume verifies the pinned volume and opens SFTP on the same
+// authenticated connection. The returned session owns that connection.
+func DialVerifiedVolume(ctx context.Context, config sftptransport.Config, accountRoot string, limit int64) (*sftptransport.Session, error) {
+	if err := config.Validate(); err != nil {
+		return nil, err
+	}
+	mount := path.Join(path.Dir(config.QuotaVolumeImage), "mount")
+	if config.QuotaVolumeImage == "" || limit <= 0 || accountRoot != path.Join(mount, "regions") || config.Root != accountRoot {
+		return nil, errors.New("volume quota requires the dedicated mounted regions directory")
+	}
+	verifyCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	client, err := sftptransport.DialSSH(verifyCtx, config)
+	if err == nil {
+		_, err = collectVolume(verifyCtx, client, config, accountRoot, limit)
+	}
+	cancel()
+	if err != nil {
+		if client != nil {
+			_ = client.Close()
+		}
+		return nil, err
+	}
+	return sftptransport.OpenSFTP(ctx, client, config.Root)
+}
+
+func collectVolume(ctx context.Context, client *ssh.Client, config sftptransport.Config, accountRoot string, limit int64) (Proof, error) {
 	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
 	defer stop()
 	runner := remoteRunner{client: client}

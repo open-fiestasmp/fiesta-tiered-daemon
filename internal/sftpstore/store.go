@@ -353,7 +353,9 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 		return objectstore.Prepared{}, err
 	}
 	defer unlock()
-	remote, err := s.connect(ctx)
+	// Recall only reads remote files. The trusted index and per-file hashes
+	// authenticate the downloaded bytes without a second quota probe.
+	remote, err := s.openChecked(ctx)
 	if err != nil {
 		return objectstore.Prepared{}, err
 	}
@@ -495,10 +497,31 @@ func (s *Store) connect(ctx context.Context) (remoteFS, error) {
 	if s.open == nil || !path.IsAbs(s.root) || path.Clean(s.root) != s.root || s.root == "/" {
 		return nil, errors.New("SFTP store is not configured")
 	}
+	var remote remoteFS
+	var err error
 	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
-		if _, err := osquota.CollectRemoteQuota(ctx, *s.quotaConfig, s.accountRoot, s.tier2Limits.Hard); err != nil {
+		var session *sftptransport.Session
+		session, err = osquota.DialVerifiedVolume(ctx, *s.quotaConfig, s.accountRoot, s.tier2Limits.Hard)
+		if err != nil {
 			return nil, fmt.Errorf("verify dedicated Tier 2 volume: %w", err)
 		}
+		remote = &sftpFS{session: session}
+	} else {
+		return s.openChecked(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyRemoteDirs(remote, s.root); err != nil {
+		_ = remote.Close()
+		return nil, fmt.Errorf("Tier 2 root is unavailable or unsafe: %w", err)
+	}
+	return remote, nil
+}
+
+func (s *Store) openChecked(ctx context.Context) (remoteFS, error) {
+	if s.open == nil || !path.IsAbs(s.root) || path.Clean(s.root) != s.root || s.root == "/" {
+		return nil, errors.New("SFTP store is not configured")
 	}
 	remote, err := s.open(ctx)
 	if err != nil {

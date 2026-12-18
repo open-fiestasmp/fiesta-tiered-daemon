@@ -17,6 +17,7 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
 
@@ -336,6 +337,34 @@ func TestFetchReadsEachMemberOnceAndRejectsCorruption(t *testing.T) {
 	entries, err := os.ReadDir(staging)
 	if err != nil || len(entries) != 0 {
 		t.Fatalf("failed recall left a stage: %v, %v", entries, err)
+	}
+}
+
+func TestFetchUsesTrustedHashesWhenQuotaProbeIsUnavailable(t *testing.T) {
+	source, key, files := fixture(t)
+	remote := &localRemote{root: t.TempDir()}
+	if err := os.Mkdir(remote.local("/tier2"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	store := newStore("/tier2", func(context.Context) (remoteFS, error) { return remote, nil })
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.quotaConfig = &sftptransport.Config{QuotaVolumeImage: "/unavailable/volume.ext4"}
+	prepared, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256, testLedger(t, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer prepared.Cleanup()
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(prepared.Path, filepath.FromSlash(name)))
+		if err != nil || string(got) != string(want) {
+			t.Fatalf("recalled member differs: %s, %v", name, err)
+		}
+	}
+	if _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); err == nil {
+		t.Fatal("verification used an unverified volume")
 	}
 }
 

@@ -109,6 +109,14 @@ func Dial(ctx context.Context, config Config) (*Session, error) {
 	if err != nil {
 		return nil, err
 	}
+	return OpenSFTP(ctx, sshClient, config.Root)
+}
+
+// OpenSFTP takes ownership of an authenticated SSH client, including on error.
+func OpenSFTP(ctx context.Context, sshClient *ssh.Client, root string) (*Session, error) {
+	if sshClient == nil {
+		return nil, errors.New("authenticated SSH client is required")
+	}
 	stop := context.AfterFunc(ctx, func() { _ = sshClient.Close() })
 	sftpClient, err := sftp.NewClient(sshClient, sftp.MaxPacket(32<<10), sftp.MaxConcurrentRequestsPerFile(8))
 	stop()
@@ -131,7 +139,7 @@ func Dial(ctx context.Context, config Config) (*Session, error) {
 		_ = sshClient.Close()
 		return nil, err
 	}
-	session := &Session{SSH: sshClient, SFTP: sftpClient, Root: config.Root, closed: make(chan struct{})}
+	session := &Session{SSH: sshClient, SFTP: sftpClient, Root: root, closed: make(chan struct{})}
 	if ctx.Done() != nil {
 		go func() {
 			select {
