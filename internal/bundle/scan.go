@@ -21,6 +21,8 @@ import (
 
 var components = []string{"region", "entities", "poi"}
 
+var ErrRegionTooLarge = errors.New("region bundle exceeds the requested limit")
+
 // Inventory records the canonical members of each region in a dimension.
 // Without a writer barrier it is only a hint. Recheck members under the barrier
 // before relying on the inventory.
@@ -193,7 +195,7 @@ func (i *Inventory) Scan(ctx context.Context, key index.Key) ([]index.BundleFile
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			file, refs, err := hashStableFile(ctx, filepath.Join(i.root, component), component, name, key)
+			file, refs, err := hashStableFile(ctx, filepath.Join(i.root, component), component, name, key, 0)
 			if err != nil {
 				return nil, err
 			}
@@ -209,6 +211,18 @@ func (i *Inventory) Scan(ctx context.Context, key index.Key) ([]index.BundleFile
 }
 
 func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]index.BundleFile, error) {
+	return scanRegion(ctx, dimensionRoot, key, 0)
+}
+
+// ScanRegionBounded checks the remaining byte budget before reading each member.
+func ScanRegionBounded(ctx context.Context, dimensionRoot string, key index.Key, maxBytes int64) ([]index.BundleFile, error) {
+	if maxBytes <= 0 {
+		return nil, errors.New("positive region bundle limit required")
+	}
+	return scanRegion(ctx, dimensionRoot, key, maxBytes)
+}
+
+func scanRegion(ctx context.Context, dimensionRoot string, key index.Key, maxBytes int64) ([]index.BundleFile, error) {
 	if !filepath.IsAbs(dimensionRoot) || key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
 		return nil, errors.New("absolute dimension root and valid dimension are required")
 	}
@@ -221,6 +235,7 @@ func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]ind
 	}
 
 	var files []index.BundleFile
+	remaining := maxBytes
 	for _, component := range components {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -257,9 +272,15 @@ func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]ind
 			if !matches || x != key.RegionX || z != key.RegionZ {
 				continue
 			}
-			file, refs, err := hashStableFile(ctx, dir, component, entry.Name(), key)
+			if maxBytes > 0 && remaining == 0 {
+				return nil, ErrRegionTooLarge
+			}
+			file, refs, err := hashStableFile(ctx, dir, component, entry.Name(), key, remaining)
 			if err != nil {
 				return nil, err
+			}
+			if maxBytes > 0 {
+				remaining -= file.RawBytes
 			}
 			files = append(files, file)
 			externalRefs = append(externalRefs, refs...)
@@ -325,9 +346,9 @@ func IsRegionMember(name string, key index.Key) (bool, error) {
 	return matches && x == key.RegionX && z == key.RegionZ, err
 }
 
-func hashStableFile(ctx context.Context, dir, component, name string, key index.Key) (index.BundleFile, []string, error) {
+func hashStableFile(ctx context.Context, dir, component, name string, key index.Key, maxBytes int64) (index.BundleFile, []string, error) {
 	path := filepath.Join(dir, name)
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return index.BundleFile{}, nil, err
 	}
@@ -339,6 +360,9 @@ func hashStableFile(ctx context.Context, dir, component, name string, key index.
 	}
 	if before.Mode&syscall.S_IFMT != syscall.S_IFREG || before.Size <= 0 {
 		return index.BundleFile{}, nil, errors.New("bundle members must be non-empty regular files")
+	}
+	if maxBytes > 0 && before.Size > maxBytes {
+		return index.BundleFile{}, nil, ErrRegionTooLarge
 	}
 	if strings.HasSuffix(name, ".mca") && before.Size < 8192 {
 		return index.BundleFile{}, nil, errors.New("region files smaller than their 8192-byte header are rejected")
@@ -352,13 +376,16 @@ func hashStableFile(ctx context.Context, dir, component, name string, key index.
 	}
 	hash := sha256.New()
 	buffer := make([]byte, 1<<20)
+	reader := io.LimitReader(file, before.Size)
+	var readBytes int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return index.BundleFile{}, nil, err
 		}
-		count, err := file.Read(buffer)
+		count, err := reader.Read(buffer)
 		if count > 0 {
 			_, _ = hash.Write(buffer[:count])
+			readBytes += int64(count)
 		}
 		if errors.Is(err, io.EOF) {
 			break
@@ -371,7 +398,7 @@ func hashStableFile(ctx context.Context, dir, component, name string, key index.
 	if err := syscall.Fstat(fd, &after); err != nil {
 		return index.BundleFile{}, nil, err
 	}
-	if before.Dev != after.Dev || before.Ino != after.Ino || before.Size != after.Size ||
+	if readBytes != before.Size || before.Dev != after.Dev || before.Ino != after.Ino || before.Size != after.Size ||
 		before.Mtim != after.Mtim || before.Ctim != after.Ctim {
 		return index.BundleFile{}, nil, errors.New("bundle member changed while it was being hashed")
 	}

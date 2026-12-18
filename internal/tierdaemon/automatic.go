@@ -59,18 +59,19 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 	}
 	var cursor discoveryCursor
 	plan := func(ctx context.Context, target uint64) (Plan, error) {
-		key, err := r.discoverNext(ctx, &cursor)
-		if report != nil && (key.Dimension != "" || err != nil) {
-			state := "indexed"
-			if err != nil {
-				state = "discovery-deferred"
-			}
-			report(AutomaticEvent{State: state, Key: key, Error: err})
+		p, err := r.Plan(ctx, target)
+		if err != nil || p.LocalFreeBytes >= target || !p.RemoteMeasured || p.RemoteHeadroomBytes < 8192 {
+			return p, err
 		}
-		if errors.Is(err, errDiscoveryGuard) {
+		// Newly indexed regions start their idle timer now and cannot appear
+		// in this pass's candidates. Avoid taking writer barriers while idle.
+		err = discoverBatch(ctx, func(ctx context.Context) (index.Key, error) {
+			return r.discoverNext(ctx, &cursor)
+		}, report)
+		if err != nil {
 			return Plan{}, err
 		}
-		return r.Plan(ctx, target)
+		return p, nil
 	}
 	return runAutomatic(ctx, config, plan, r.Pilot, report)
 }

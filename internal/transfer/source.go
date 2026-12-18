@@ -112,7 +112,7 @@ func (FilesystemSourceRemover) RemoveIfUnchanged(ctx context.Context, root strin
 			}
 			return fmt.Errorf("source component directory %s is missing", file.Component)
 		}
-		fd, err := unix.Openat(int(dir.Fd()), file.Filename, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+		fd, err := unix.Openat(int(dir.Fd()), file.Filename, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 		if errors.Is(err, unix.ENOENT) && allowMissing {
 			continue
 		}
@@ -186,13 +186,16 @@ func verifySourceHash(ctx context.Context, fd int, expectedHash string, before u
 	}
 	hash := sha256.New()
 	buffer := make([]byte, 1<<20)
+	reader := io.LimitReader(file, before.Size)
+	var readBytes int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		count, err := file.Read(buffer)
+		count, err := reader.Read(buffer)
 		if count > 0 {
 			_, _ = hash.Write(buffer[:count])
+			readBytes += int64(count)
 		}
 		if errors.Is(err, io.EOF) {
 			break
@@ -205,7 +208,7 @@ func verifySourceHash(ctx context.Context, fd int, expectedHash string, before u
 	if err := unix.Fstat(fd, &after); err != nil {
 		return err
 	}
-	if !sameSourceStat(before, after) || hex.EncodeToString(hash.Sum(nil)) != strings.ToLower(expectedHash) {
+	if readBytes != before.Size || !sameSourceStat(before, after) || hex.EncodeToString(hash.Sum(nil)) != strings.ToLower(expectedHash) {
 		return errors.New("source hash or file identity changed during verification")
 	}
 	return nil

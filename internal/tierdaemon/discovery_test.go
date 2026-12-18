@@ -16,6 +16,43 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
 )
 
+func TestDiscoveryBatchIsBoundedAndStopsOnGuardFailure(t *testing.T) {
+	for _, scenario := range []string{"bounded", "empty", "busy", "oversized", "guard failure", "canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if scenario == "canceled" {
+				cancel()
+			}
+			calls := 0
+			err := discoverBatch(ctx, func(context.Context) (index.Key, error) {
+				calls++
+				switch scenario {
+				case "empty":
+					return index.Key{}, nil
+				case "busy":
+					return index.Key{Dimension: "overworld"}, transfer.ErrPaperBusy
+				case "oversized":
+					return index.Key{Dimension: "overworld"}, bundle.ErrRegionTooLarge
+				case "guard failure":
+					return index.Key{Dimension: "overworld"}, errDiscoveryGuard
+				}
+				return index.Key{Dimension: "overworld", RegionX: int64(calls)}, nil
+			}, nil)
+			wantCalls := 1
+			if scenario == "bounded" || scenario == "oversized" {
+				wantCalls = discoveryBatchSize
+			} else if scenario == "canceled" {
+				wantCalls = 0
+			}
+			wantErr := scenario == "guard failure" || scenario == "canceled"
+			if calls != wantCalls || (err != nil) != wantErr {
+				t.Fatalf("calls %d, error %v", calls, err)
+			}
+		})
+	}
+}
+
 type discoveryGuard struct {
 	permit *discoveryPermit
 	err    error

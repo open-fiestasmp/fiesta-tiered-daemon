@@ -26,6 +26,40 @@ type discoveryCursor struct {
 
 var errDiscoveryGuard = errors.New("discovery writer guard requires review")
 
+const discoveryBatchSize = 8
+
+func discoverBatch(ctx context.Context, next func(context.Context) (index.Key, error), report func(AutomaticEvent)) error {
+	for range discoveryBatchSize {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		key, err := next(ctx)
+		if report != nil && (key.Dimension != "" || err != nil) {
+			state := "indexed"
+			if err != nil {
+				state = "discovery-deferred"
+				if errors.Is(err, bundle.ErrRegionTooLarge) {
+					state = "discovery-skipped"
+				}
+			}
+			report(AutomaticEvent{State: state, Key: key, Error: err})
+		}
+		if errors.Is(err, errDiscoveryGuard) {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if errors.Is(err, bundle.ErrRegionTooLarge) && key.Dimension != "" {
+			continue
+		}
+		if err != nil || key.Dimension == "" {
+			return nil
+		}
+	}
+	return nil
+}
+
 // discoverNext considers one new region per pass. Discovery reads directory
 // entries only; the bundle is hashed after the writer barriers are held.
 func (r *Runtime) discoverNext(ctx context.Context, cursor *discoveryCursor) (key index.Key, err error) {
@@ -129,7 +163,7 @@ func observeRegion(ctx context.Context, db *index.Store, root string, key index.
 	if err := checkDiscoverySize(paths); err != nil {
 		return err
 	}
-	files, err := bundle.ScanRegion(ctx, root, key)
+	files, err := bundle.ScanRegionBounded(ctx, root, key, PilotMaxBytes)
 	if err != nil {
 		return err
 	}
@@ -166,8 +200,11 @@ func checkDiscoverySize(paths []string) error {
 	var size int64
 	for _, path := range paths {
 		info, err := os.Lstat(path)
-		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > PilotMaxBytes-size {
-			return errors.New("region is unavailable or exceeds the pilot limit")
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+			return errors.New("region is unavailable")
+		}
+		if info.Size() > PilotMaxBytes-size {
+			return bundle.ErrRegionTooLarge
 		}
 		size += info.Size()
 	}

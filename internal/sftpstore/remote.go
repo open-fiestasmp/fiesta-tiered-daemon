@@ -116,7 +116,7 @@ func verifyRemoteDirs(remote remoteFS, target string) error {
 }
 
 func uploadFile(ctx context.Context, remote remoteFS, sourcePath, destination string, expected objectstore.File) error {
-	fd, err := syscall.Open(sourcePath, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	fd, err := syscall.Open(sourcePath, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}

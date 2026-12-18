@@ -32,6 +32,21 @@ func moverQuotaProof(t *testing.T, limit int64) (osquota.Proof, sftptransport.Co
 	return proof, config
 }
 
+func TestMoveRejectsOversizedSourceBeforeReserving(t *testing.T) {
+	fixture := newMoveFixture(t)
+	fixture.mover.MaxBytes = 8191
+	if _, err := fixture.mover.Move(context.Background(), fixture.root, fixture.key); !errors.Is(err, bundle.ErrRegionTooLarge) {
+		t.Fatalf("oversized move: %v", err)
+	}
+	if _, err := fixture.db.GetReservation(reservationID(fixture.key)); !errors.Is(err, index.ErrNotFound) {
+		t.Fatalf("unexpected reservation: %v", err)
+	}
+	region, err := fixture.db.Get(fixture.key)
+	if err != nil || region.State != index.Active || region.Tier != index.India {
+		t.Fatalf("source state: %+v, %v", region, err)
+	}
+}
+
 func TestMoveWithExplicitLargerQuota(t *testing.T) {
 	fixture := newMoveFixtureWithLimit(t, 80_000_000_000)
 	fixture.mover.Source = FilesystemSourceRemover{}

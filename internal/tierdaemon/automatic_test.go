@@ -38,6 +38,37 @@ func TestAutomaticRequiresExplicitAuthorization(t *testing.T) {
 	}
 }
 
+func TestAutomaticDoesNotAcquireWriterBarriersWhenSpaceIsSufficient(t *testing.T) {
+	f := newFixture(t)
+	free, _, err := filesystemSpace(f.cfg.StagingRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if free < f.cfg.MinFreeBytes {
+		t.Skip("filesystem has less than the required reserve")
+	}
+	f.cfg.AllowPilot = true
+	f.cfg.Automatic = &AutomaticConfig{TargetFreeBytes: f.cfg.MinFreeBytes, IntervalSeconds: 300}
+	r, err := start(context.Background(), f.cfg, f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	var events []AutomaticEvent
+	err = r.RunAutomatic(ctx, func(event AutomaticEvent) {
+		events = append(events, event)
+		cancel()
+	})
+	if err != nil || len(events) != 1 || events[0].State != "idle" {
+		t.Fatalf("idle scheduler events: %+v, %v", events, err)
+	}
+	if _, err := r.index.Get(index.Key{Dimension: "overworld"}); !errors.Is(err, index.ErrNotFound) {
+		t.Fatalf("idle scheduler indexed a region: %v", err)
+	}
+}
+
 func TestAutomaticStep(t *testing.T) {
 	key := index.Key{Dimension: "overworld", RegionX: 2, RegionZ: 3}
 	candidate := Candidate{Key: key, Bytes: 8192}

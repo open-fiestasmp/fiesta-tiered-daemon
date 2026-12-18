@@ -161,7 +161,12 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 		return objectstore.Manifest{}, err
 	}
 	defer unlock()
-	files, err := bundle.ScanRegion(ctx, dimensionRoot, key)
+	var files []index.BundleFile
+	if maxBytes > 0 {
+		files, err = bundle.ScanRegionBounded(ctx, dimensionRoot, key, maxBytes)
+	} else {
+		files, err = bundle.ScanRegion(ctx, dimensionRoot, key)
+	}
 	if err != nil {
 		return objectstore.Manifest{}, err
 	}
@@ -293,7 +298,12 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 	if checked.BundleSHA256 != manifest.BundleSHA256 {
 		return objectstore.Manifest{}, errors.New("Tier 2 stage hash differs from source bundle")
 	}
-	current, err := bundle.ScanRegion(ctx, dimensionRoot, key)
+	var current []index.BundleFile
+	if maxBytes > 0 {
+		current, err = bundle.ScanRegionBounded(ctx, dimensionRoot, key, maxBytes)
+	} else {
+		current, err = bundle.ScanRegion(ctx, dimensionRoot, key)
+	}
 	if err != nil {
 		return objectstore.Manifest{}, err
 	}

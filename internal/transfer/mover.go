@@ -86,9 +86,11 @@ type Mover struct {
 	Offline OfflineGuard
 	Source  SourceRemover
 	IdleTTL time.Duration
-	Now     func() time.Time
-	locksMu sync.Mutex
-	locks   map[index.Key]*keyLock
+	// MaxBytes bounds source scans when positive.
+	MaxBytes int64
+	Now      func() time.Time
+	locksMu  sync.Mutex
+	locks    map[index.Key]*keyLock
 }
 
 type keyLock struct {
@@ -111,6 +113,9 @@ type Result struct {
 func (m *Mover) Move(ctx context.Context, dimensionRoot string, key index.Key) (Result, error) {
 	if m.Index == nil || m.Tier2 == nil || m.Guard == nil || m.Source == nil || !filepath.IsAbs(dimensionRoot) {
 		return Result{}, errors.New("index, Tier 2 store, held safety guard, source remover, and absolute dimension root are required")
+	}
+	if m.MaxBytes < 0 {
+		return Result{}, errors.New("region bundle limit cannot be negative")
 	}
 	if key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
 		return Result{}, errors.New("invalid region dimension")
@@ -146,7 +151,7 @@ func (m *Mover) moveActive(ctx context.Context, root string, region index.Region
 	if retiring {
 		return Result{}, errors.New("previous Tier 2 copy is awaiting guarded retirement")
 	}
-	files, err := bundle.ScanRegion(ctx, root, key)
+	files, err := m.scanSource(ctx, root, key)
 	if err != nil {
 		return Result{}, err
 	}
@@ -230,10 +235,19 @@ func (m *Mover) resumeMove(ctx context.Context, root string, region index.Region
 	if len(files) == 0 {
 		return Result{}, errors.New("in-progress transfer has no durable bundle manifest")
 	}
+	if m.MaxBytes > 0 {
+		size, err := bundleBytes(files)
+		if err != nil {
+			return Result{}, err
+		}
+		if size > m.MaxBytes {
+			return Result{}, bundle.ErrRegionTooLarge
+		}
+	}
 	if region.PendingReady {
 		return m.resumeReady(ctx, root, region, files)
 	}
-	currentFiles, err := bundle.ScanRegion(ctx, root, key)
+	currentFiles, err := m.scanSource(ctx, root, key)
 	if err != nil {
 		return Result{}, fmt.Errorf("read Tier 1 source while resuming: %w", err)
 	}
@@ -374,7 +388,7 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 		}
 		return Result{}, fmt.Errorf("collect final eviction evidence: %w", err)
 	}
-	currentFiles, err := bundle.ScanRegion(ctx, root, key)
+	currentFiles, err := m.scanSource(ctx, root, key)
 	if err != nil {
 		if begin {
 			return Result{}, abandon(fmt.Errorf("rescan source under eviction gate: %w", err))
@@ -499,6 +513,13 @@ func (m *Mover) idleTTL() time.Duration {
 		return m.IdleTTL
 	}
 	return 4 * time.Hour
+}
+
+func (m *Mover) scanSource(ctx context.Context, root string, key index.Key) ([]index.BundleFile, error) {
+	if m.MaxBytes > 0 {
+		return bundle.ScanRegionBounded(ctx, root, key, m.MaxBytes)
+	}
+	return bundle.ScanRegion(ctx, root, key)
 }
 
 func makeCandidate(key index.Key, accessed time.Time, pinned bool, files []index.BundleFile, paths []string, scannedAt time.Time) eviction.Candidate {

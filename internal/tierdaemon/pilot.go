@@ -62,7 +62,10 @@ func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.D
 		time.Since(region.LastAccessed) < idleTTL {
 		return transfer.Result{}, fmt.Errorf("%w: requires an unpinned local region idle for the required duration", ErrPilotDeferred)
 	}
-	files, err := bundle.ScanRegion(ctx, r.cfg.Backing[key.Dimension], key)
+	files, err := bundle.ScanRegionBounded(ctx, r.cfg.Backing[key.Dimension], key, PilotMaxBytes)
+	if errors.Is(err, bundle.ErrRegionTooLarge) {
+		return transfer.Result{}, fmt.Errorf("%w: %v", ErrPilotDeferred, err)
+	}
 	if err != nil {
 		return transfer.Result{}, err
 	}
@@ -116,7 +119,7 @@ func (r *Runtime) pilotRegion(ctx context.Context, key index.Key, idleTTL time.D
 		return transfer.Result{}, fmt.Errorf("%w: %s", ErrPilotDeferred, strings.Join(decision.Reasons, "; "))
 	}
 	mover := &transfer.Mover{Index: r.index, Tier2: boundedStore{r.store}, Guard: guard,
-		Source: transfer.FilesystemSourceRemover{}, IdleTTL: idleTTL}
+		Source: transfer.FilesystemSourceRemover{}, IdleTTL: idleTTL, MaxBytes: PilotMaxBytes}
 	return mover.Move(ctx, r.cfg.Backing[key.Dimension], key)
 }
 

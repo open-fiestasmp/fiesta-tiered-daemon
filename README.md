@@ -145,8 +145,9 @@ Automatic transfers are disabled unless the private config explicitly sets
 `allow_pilot` and an `automatic` object containing `target_free_bytes` and
 `interval_seconds`. The interval must be 300–86400 seconds and the target must
 cover the local reserve without exceeding filesystem capacity. Each pass can
-index one newly discovered region under the writer barriers, using the current
-time as its first observed access. It must then remain idle for four hours
+index up to eight newly discovered regions under the writer barriers, using the
+current time as each region's first observed access. It must then remain idle
+for four hours
 before it can be moved. Each pass replans from current free space and shared
 remote usage, then attempts at most one 64 MiB bundle through the same guards
 as the manual pilot. The current Paper guard requires an empty server and can
@@ -155,6 +156,11 @@ release or transfer stops scheduling for operator
 review and may require offline recovery. No automatic remote retirement is
 performed. Leave this option absent in production until the rollout gates
 have been independently approved.
+
+The scheduler avoids acquiring writer barriers while local space meets the
+target or remote headroom is insufficient. It indexes up to eight regions per
+pass, skipping oversized bundles. Source scans enforce the 64 MiB limit before
+reading each member, including during final verification.
 
 The private
 `plan -state /absolute/state -target-free-bytes BYTES` command reports a
