@@ -48,6 +48,38 @@ func TestVerifyHostKeyPinsExactKey(t *testing.T) {
 	}
 }
 
+func TestSmallSegmentControl(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	dialer := net.Dialer{Control: smallSegmentControl, Timeout: 3 * time.Second}
+	conn, err := dialer.DialContext(context.Background(), "tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	raw, err := conn.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mss int
+	var userTimeout int
+	var socketErr error
+	if err := raw.Control(func(fd uintptr) {
+		mss, socketErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG)
+		if socketErr == nil {
+			userTimeout, socketErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT)
+		}
+	}); err != nil || socketErr != nil || mss <= 0 || mss > 1200 {
+		t.Fatalf("negotiated MSS %d, control error %v, socket error %v", mss, err, socketErr)
+	}
+	if userTimeout != 60000 {
+		t.Fatalf("TCP user timeout = %d, want 60000 ms", userTimeout)
+	}
+}
+
 func TestValidateRequiresCompletePinnedConfiguration(t *testing.T) {
 	cfg := Config{
 		Address:        "storage.example.invalid:22",

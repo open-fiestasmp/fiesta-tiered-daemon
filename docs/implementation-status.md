@@ -1,5 +1,31 @@
 # Implementation status
 
+## Dedicated-volume transfer recovery — 2026-12-18
+
+The dedicated volume now has an enforced 100,000,000,000-byte capacity.
+The runtime uses a 95,000,000,000-byte high-water mark and retains a
+15 GiB host reserve. Other server files outside the volume are excluded.
+
+A copied three-file world bundle stalled over the default TCP segment size.
+Two pinned SSH probes sent the same 256 KiB payload to a discard sink. The
+connection using a 1,200-byte maximum segment completed and the default
+connection timed out. Dedicated-volume connections now use that smaller
+segment size and a 60-second TCP unacknowledged-data timeout. The copied
+2,465,792-byte bundle then uploaded and verified in
+39.8 seconds and recalled and verified in 12.1 seconds. The test removed
+only its synthetic remote object. The source world was read only.
+
+The default-size test left an interrupted synthetic stage. Guarded recovery
+verified the stage against its local copy before removing it. A subsequent
+isolated Paper/FUSE run is recorded separately. Production eviction remains
+disabled pending a reviewed rollout, tier-aware backup and recovery, and
+real-client latency verification. The isolated Paper/FUSE test passed a
+full guarded move and recall in 189.9 seconds, including a 10.25-second
+synthetic cold read. An earlier attempt returned an I/O error, so this result
+does not establish production readiness. The final configuration also passed
+the full Go race suite, `go vet`, and another isolated Paper/FUSE/SFTP run on
+2026-12-18 at 19:07 IST. Its synthetic cold read took 10.46 seconds.
+
 ## 100 GB volume and verified transfers — 2026-12-18
 
 The dedicated offload volume was expanded to 100,000,000,000 bytes. Its

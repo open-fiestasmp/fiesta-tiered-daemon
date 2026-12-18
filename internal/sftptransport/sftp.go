@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -164,6 +165,10 @@ func DialSSH(ctx context.Context, config Config) (*ssh.Client, error) {
 		return nil, err
 	}
 	dialer := net.Dialer{Timeout: config.ConnectTimeout}
+	if config.QuotaVolumeImage != "" {
+		// A smaller MSS restored transfers on the affected route.
+		dialer.Control = smallSegmentControl
+	}
 	conn, err := dialer.DialContext(ctx, "tcp", config.Address)
 	if err != nil {
 		return nil, fmt.Errorf("connect to Tier 2: %w", err)
@@ -201,6 +206,19 @@ func DialSSH(ctx context.Context, config Config) (*ssh.Client, error) {
 	}
 	_ = conn.SetDeadline(time.Time{})
 	return sshClient, nil
+}
+
+func smallSegmentControl(_, _ string, raw syscall.RawConn) error {
+	var socketErr error
+	if err := raw.Control(func(fd uintptr) {
+		socketErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG, 1200)
+		if socketErr == nil {
+			socketErr = unix.SetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT, 60000)
+		}
+	}); err != nil {
+		return err
+	}
+	return socketErr
 }
 
 // A fingerprint identifies a key, not its algorithm. Prefer Ed25519 when the
