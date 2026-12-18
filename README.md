@@ -390,3 +390,21 @@ FIESTA_TEST_PAPER_JAR=/path/to/paper-bundler.jar \
 FIESTA_TEST_COLD_PLUGIN=/path/to/FiestaTierE2E.jar \
   go test -count=1 -timeout 420s -run '^TestOfflineSnapshotPaperRestore$' -v ./internal/transfer
 ```
+
+For worlds too large to stage locally, `-stream -execute -scratch-parent`
+writes a PAX tar to standard output using one verified region recall stage at a
+time. The same offline barriers apply. A private destination must check both
+the producer's exit status and `-verify-stream` on the received archive.
+Verification checks every file against the included manifests without extracting
+the world. The stream is uncompressed, may be large, and needs an independently
+provisioned destination. Do not publish an incomplete stream. Maintenance and
+other server data still require a separate backup.
+
+```sh
+set -o pipefail
+fiesta-tier-export -config /private/runtime.json -stream -execute -scratch-parent /private/scratch \
+  | fiesta-tier-export -verify-stream
+```
+
+This example verifies and discards the stream. A backup transport must retain
+the exact stream and verify it on the receiving side before declaring success.

@@ -252,25 +252,8 @@ func export(ctx context.Context, regions []index.Region, source Fetcher, ledger 
 
 func copyBundle(ctx context.Context, output string, region index.Region, prepared objectstore.Prepared) (Record, error) {
 	m := prepared.Manifest
-	if m.Version != 1 || m.Dimension != region.Dimension || m.RegionX != region.RegionX || m.RegionZ != region.RegionZ ||
-		m.BundleSHA256 != region.SHA256 || m.RawBytes != region.RawBytes || len(m.Files) == 0 {
-		return Record{}, errors.New("fetched bundle differs from the indexed marker")
-	}
-	files := make([]index.BundleFile, 0, len(m.Files))
-	seen := make(map[string]bool)
-	for _, f := range m.Files {
-		member, err := bundle.IsRegionMember(f.Filename, region.Key)
-		id := f.Component + "/" + f.Filename
-		if err != nil || !member || (f.Component != "region" && f.Component != "entities" && f.Component != "poi") || seen[id] {
-			return Record{}, errors.New("invalid fetched bundle member")
-		}
-		seen[id] = true
-		files = append(files, index.BundleFile{Component: f.Component, Filename: f.Filename, RawBytes: f.RawBytes,
-			SHA256: f.SHA256, Mode: f.Mode, ModTime: f.ModTime})
-	}
-	size, hash, err := index.CheckBundleManifest(region.Key, files)
-	if err != nil || size != region.RawBytes || !seen["region/"+region.Filename] || hash != region.SHA256 {
-		return Record{}, errors.New("fetched member manifest differs from the indexed marker")
+	if err := checkPrepared(region, m); err != nil {
+		return Record{}, err
 	}
 	for _, f := range m.Files {
 		if err := ctx.Err(); err != nil {
@@ -291,6 +274,30 @@ func copyBundle(ctx context.Context, output string, region index.Region, prepare
 		}
 	}
 	return Record{region.Dimension, region.RegionX, region.RegionZ, region.SHA256, m.Files}, nil
+}
+
+func checkPrepared(region index.Region, m objectstore.Manifest) error {
+	if m.Version != 1 || m.Dimension != region.Dimension || m.RegionX != region.RegionX || m.RegionZ != region.RegionZ ||
+		m.BundleSHA256 != region.SHA256 || m.RawBytes != region.RawBytes || len(m.Files) == 0 {
+		return errors.New("fetched bundle differs from the indexed marker")
+	}
+	files := make([]index.BundleFile, 0, len(m.Files))
+	seen := make(map[string]bool)
+	for _, f := range m.Files {
+		member, err := bundle.IsRegionMember(f.Filename, region.Key)
+		id := f.Component + "/" + f.Filename
+		if err != nil || !member || (f.Component != "region" && f.Component != "entities" && f.Component != "poi") || seen[id] {
+			return errors.New("invalid fetched bundle member")
+		}
+		seen[id] = true
+		files = append(files, index.BundleFile{Component: f.Component, Filename: f.Filename, RawBytes: f.RawBytes,
+			SHA256: f.SHA256, Mode: f.Mode, ModTime: f.ModTime})
+	}
+	size, hash, err := index.CheckBundleManifest(region.Key, files)
+	if err != nil || size != region.RawBytes || !seen["region/"+region.Filename] || hash != region.SHA256 {
+		return errors.New("fetched member manifest differs from the indexed marker")
+	}
+	return nil
 }
 
 func copyMember(ctx context.Context, source, dest string, f objectstore.File) (err error) {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -17,6 +18,7 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/tierexport"
 )
 
 func liveVolumeConfig(t *testing.T) (sftptransport.Config, string) {
@@ -167,4 +169,49 @@ func TestDedicatedVolumeRoundTrip(t *testing.T) {
 	if _, err := store.Verify(ctx, key, manifest.BundleSHA256); err != nil {
 		t.Fatal(err)
 	}
+
+	base := testutil.PrivateDir(t)
+	backing, visible := map[string]string{}, map[string]string{}
+	for _, dim := range []string{"overworld", "nether", "end"} {
+		backing[dim] = filepath.Join(base, "backing-"+dim)
+		world := filepath.Join(base, "world-"+dim)
+		visible[dim] = world
+		if dim == "nether" {
+			visible[dim] = filepath.Join(world, "DIM-1")
+		} else if dim == "end" {
+			visible[dim] = filepath.Join(world, "DIM1")
+		}
+		for _, component := range []string{"region", "entities", "poi"} {
+			for _, root := range []string{backing[dim], visible[dim]} {
+				if err := os.MkdirAll(filepath.Join(root, component), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := os.WriteFile(filepath.Join(world, "level.dat"), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	region := index.Region{Key: key, Filename: fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ),
+		RawBytes: manifest.RawBytes, SHA256: manifest.BundleSHA256, StoredSHA256: manifest.BundleSHA256,
+		Tier: index.USA, State: index.Warm, RemoteReady: true}
+	stage := testutil.PrivateDir(t)
+	streamLedger, err := localspace.Open(filepath.Join(stage, "space.db"), 15<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer streamLedger.Close()
+	reader, writer := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		err := tierexport.Stream(ctx, []index.Region{region}, store, streamLedger, stage, backing, visible, writer)
+		_ = writer.CloseWithError(err)
+		done <- err
+	}()
+	verifyErr := tierexport.VerifyStream(ctx, reader)
+	_ = reader.CloseWithError(verifyErr)
+	if err := errors.Join(verifyErr, <-done); err != nil {
+		t.Fatal(err)
+	}
+	t.Log("verified a streamed snapshot using the synthetic SFTP bundle")
 }

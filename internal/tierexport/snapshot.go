@@ -452,50 +452,11 @@ func VerifySnapshot(ctx context.Context, output string) error {
 	if err := read("local-manifest.json", &local); err != nil {
 		return err
 	}
-	if remote.Version != 1 || local.Version != 1 {
-		return errors.New("unsupported snapshot manifest")
+	expected, err := snapshotFiles(remote, local)
+	if err != nil {
+		return err
 	}
-	type expectedFile struct {
-		size     int64
-		hash     string
-		mode     uint32
-		modified time.Time
-	}
-	expected := make(map[string]expectedFile)
-	add := func(dim, relative string, value expectedFile) error {
-		if (dim != "overworld" && dim != "nether" && dim != "end") ||
-			!filepath.IsLocal(relative) || filepath.Clean(relative) != relative || relative == "." ||
-			strings.Contains(relative, "\\") || value.size < 0 || value.mode&^0777 != 0 {
-			return errors.New("invalid snapshot file entry")
-		}
-		path := filepath.Join(dim, relative)
-		if _, exists := expected[path]; exists {
-			return errors.New("duplicate snapshot file")
-		}
-		expected[path] = value
-		return nil
-	}
-	for _, f := range local.Files {
-		if err := add(f.Dimension, f.Path, expectedFile{f.Bytes, f.SHA256, f.Mode, f.ModTime}); err != nil {
-			return err
-		}
-	}
-	for _, region := range remote.Records {
-		key := index.Key{Dimension: region.Dimension, RegionX: region.RegionX, RegionZ: region.RegionZ}
-		files := make([]index.BundleFile, 0, len(region.Files))
-		for _, f := range region.Files {
-			files = append(files, index.BundleFile{Component: f.Component, Filename: f.Filename, RawBytes: f.RawBytes,
-				SHA256: f.SHA256, Mode: f.Mode, ModTime: f.ModTime})
-			if err := add(region.Dimension, filepath.Join(dimensionDirectory(region.Dimension), f.Component, f.Filename),
-				expectedFile{f.RawBytes, f.SHA256, f.Mode, f.ModTime}); err != nil {
-				return err
-			}
-		}
-		if _, hash, err := index.CheckBundleManifest(key, files); err != nil || hash != region.Hash {
-			return errors.New("invalid remote bundle in snapshot manifest")
-		}
-	}
-	err := filepath.WalkDir(output, func(path string, entry os.DirEntry, walkErr error) error {
+	err = filepath.WalkDir(output, func(path string, entry os.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -558,4 +519,58 @@ func VerifySnapshot(ctx context.Context, output string) error {
 		return errors.New("snapshot is missing files")
 	}
 	return nil
+}
+
+type expectedFile struct {
+	size     int64
+	hash     string
+	mode     uint32
+	modified time.Time
+}
+
+func snapshotFiles(remote Manifest, local LocalManifest) (map[string]expectedFile, error) {
+	if remote.Version != 1 || local.Version != 1 {
+		return nil, errors.New("unsupported snapshot manifest")
+	}
+	expected := make(map[string]expectedFile)
+	add := func(dim, relative string, value expectedFile) error {
+		if (dim != "overworld" && dim != "nether" && dim != "end") ||
+			!filepath.IsLocal(relative) || filepath.Clean(relative) != relative || relative == "." ||
+			strings.Contains(relative, "\\") || value.size < 0 || value.mode&^0777 != 0 ||
+			len(value.hash) != 64 || value.modified.IsZero() {
+			return errors.New("invalid snapshot file entry")
+		}
+		path := filepath.Join(dim, relative)
+		if _, exists := expected[path]; exists {
+			return errors.New("duplicate snapshot file")
+		}
+		expected[path] = value
+		return nil
+	}
+	for _, f := range local.Files {
+		if err := add(f.Dimension, f.Path, expectedFile{f.Bytes, f.SHA256, f.Mode, f.ModTime}); err != nil {
+			return nil, err
+		}
+	}
+	for _, region := range remote.Records {
+		key := index.Key{Dimension: region.Dimension, RegionX: region.RegionX, RegionZ: region.RegionZ}
+		files := make([]index.BundleFile, 0, len(region.Files))
+		for _, f := range region.Files {
+			files = append(files, index.BundleFile{Component: f.Component, Filename: f.Filename, RawBytes: f.RawBytes,
+				SHA256: f.SHA256, Mode: f.Mode, ModTime: f.ModTime})
+			if err := add(region.Dimension, filepath.Join(dimensionDirectory(region.Dimension), f.Component, f.Filename),
+				expectedFile{f.RawBytes, f.SHA256, f.Mode, f.ModTime}); err != nil {
+				return nil, err
+			}
+		}
+		if _, hash, err := index.CheckBundleManifest(key, files); err != nil || hash != region.Hash {
+			return nil, errors.New("invalid remote bundle in snapshot manifest")
+		}
+	}
+	for _, dim := range dimensions {
+		if _, ok := expected[filepath.Join(dim, "level.dat")]; !ok {
+			return nil, errors.New("snapshot is missing world metadata")
+		}
+	}
+	return expected, nil
 }

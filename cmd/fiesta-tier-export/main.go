@@ -240,13 +240,39 @@ func main() {
 	output := flag.String("output", "", "new export directory under a private parent")
 	execute := flag.Bool("execute", false, "download and publish the export")
 	snapshot := flag.Bool("snapshot", false, "include local world files and verify the full offline snapshot")
+	stream := flag.Bool("stream", false, "write a snapshot tar to standard output")
+	verifyStream := flag.Bool("verify-stream", false, "verify a snapshot tar from standard input")
+	scratch := flag.String("scratch-parent", "", "private directory for bounded stream staging")
 	flag.Parse()
-	if flag.NArg() != 0 || *configPath == "" || *output == "" {
+	if *verifyStream {
+		if flag.NArg() != 0 || *configPath != "" || *output != "" || *execute || *snapshot || *stream || *scratch != "" {
+			flag.Usage()
+			os.Exit(2)
+		}
+		if err := tierexport.VerifyStream(context.Background(), os.Stdin); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stderr, "snapshot stream verified")
+		return
+	}
+	if flag.NArg() != 0 || *configPath == "" ||
+		(*stream && (!*execute || *output != "" || *snapshot || *scratch == "")) ||
+		(!*stream && (*output == "" || *scratch != "")) {
 		flag.Usage()
 		os.Exit(2)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
+	if *stream {
+		// A closed pipe must return an error so the recall stage is cleaned up.
+		signal.Ignore(syscall.SIGPIPE)
+		if err := streamSnapshot(ctx, *configPath, *scratch, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	count, err := run(ctx, *configPath, *output, *execute, *snapshot)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
