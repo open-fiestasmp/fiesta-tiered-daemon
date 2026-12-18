@@ -347,3 +347,28 @@ checks that an SFTP outage preserves its remote marker, and retries concurrent
 reads after recovery. The optional client variables described above also
 exercise a local protocol login. This is a disposable integration test and
 does not establish connectivity, capacity or latency on the live host.
+
+### Offline remote-region export
+
+`fiesta-tier-export` creates a private overlay of indexed remote-only region
+bundles for a separate backup copy. It never installs files into a world,
+changes the index, or deletes remote objects. It is not a complete world backup
+or an online snapshot mechanism.
+
+Use the private runtime configuration with the daemon stopped, all three
+backing roots available without mounts, Paper stopped, and all other world
+writers excluded. The tool holds the lifecycle, Paper startup and Chunky
+locks for the whole run. The index must be closed with no outstanding SQLite
+journals, pending transfers, retirements or legacy remote markers. The output
+parent must be an existing private directory outside the runtime paths and
+have enough free space to preserve the configured reserve.
+
+Run with `-config /absolute/private.json -output /private/parent/new-overlay`
+to inspect the plan. Add `-execute` to download and publish the verified
+overlay. The output contains dimension/component files and a checksum
+manifest. An interrupted export leaves private staging for review. The
+published overlay must be combined with a consistent copy of all local world
+files and metadata, then independently verified and restore-tested before
+calling the result a complete backup. The existing live backup job does not
+consume this overlay. Keep production eviction disabled until the full
+backup and recovery workflow has been tested.
