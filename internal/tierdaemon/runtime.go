@@ -29,6 +29,7 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftpstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/startup"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/tierexport"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
 	"golang.org/x/sys/unix"
 	_ "modernc.org/sqlite"
@@ -170,6 +171,15 @@ func start(ctx context.Context, cfg Config, deps dependencies) (_ *Runtime, err 
 	}
 	if r.offline == nil {
 		return fail(errors.New("offline barrier is missing"))
+	}
+	// Legacy remote markers live at the visible dimension root, outside the
+	// relocated components. The new index cannot restore those regions.
+	for _, dimension := range dimensions {
+		for _, root := range []string{cfg.Visible[dimension], cfg.Backing[dimension]} {
+			if err := tierexport.CheckLegacyTierState(ctx, root); err != nil {
+				return fail(fmt.Errorf("%s legacy tier preflight: %w", dimension, err))
+			}
+		}
 	}
 	indexPath := filepath.Join(cfg.StateDirectory, "region-index.db")
 	if err := privateDatabase(indexPath); err != nil {

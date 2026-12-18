@@ -1,5 +1,21 @@
 # Implementation status
 
+## 100 GB volume and verified transfers — 2026-12-18
+
+The dedicated offload volume was expanded to 100,000,000,000 bytes. Its
+filesystem remains separate from the account and host quotas. The candidate
+uses a 95 GB high-water mark and preserves 15 GiB of host free space, which
+can limit actual allocation below 100 GB.
+
+The candidate streams verified SFTP transfers with bounded concurrency. A
+disposable Paper/FUSE test with a loopback Java client restored a target chunk
+after login in about 18 seconds. This test used synthetic data and does not
+measure a remote player's latency. Production eviction remains disabled.
+
+Startup now rejects legacy remote markers in both visible and backing world
+directories before recovery or mounting. Production rollout still requires
+an independent tier-aware backup and a reviewed rollback procedure.
+
 ## Offline layout rehearsal — 2026-12-18
 
 The isolated layout utility moves component directories by same-filesystem

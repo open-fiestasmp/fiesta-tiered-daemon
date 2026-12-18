@@ -74,7 +74,7 @@ func Plan(ctx context.Context, db Index, roots map[string]string) ([]index.Regio
 	}
 	var regions []index.Region
 	for _, dim := range dimensions {
-		if err := checkTierFiles(ctx, roots[dim]); err != nil {
+		if err := CheckLegacyTierState(ctx, roots[dim]); err != nil {
 			return nil, err
 		}
 		inventory, err := bundle.Discover(ctx, roots[dim], dim)
@@ -148,8 +148,9 @@ func checkMounts(mountinfo string, roots map[string]string) error {
 
 var accessMarker = regexp.MustCompile(`^r\.-?[0-9]+\.-?[0-9]+\.touch$`)
 
-// Legacy tier markers are not represented by the daemon index.
-func checkTierFiles(ctx context.Context, root string) error {
+// CheckLegacyTierState rejects legacy remote markers that the daemon index
+// cannot account for. Access-only markers are safe to leave in place.
+func CheckLegacyTierState(ctx context.Context, root string) error {
 	return filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return err

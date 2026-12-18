@@ -295,12 +295,12 @@ func validateLocal(ctx context.Context, backing, visible map[string]string, outp
 		return err
 	}
 	for _, world := range worlds {
-		if err := checkTierFiles(ctx, world); err != nil {
+		if err := CheckLegacyTierState(ctx, world); err != nil {
 			return err
 		}
 	}
 	for _, dim := range dimensions {
-		if err := checkTierFiles(ctx, backing[dim]); err != nil {
+		if err := CheckLegacyTierState(ctx, backing[dim]); err != nil {
 			return err
 		}
 		level, err := os.Lstat(filepath.Join(worldDirectory(visible[dim], dim), "level.dat"))

@@ -209,7 +209,7 @@ func TestRuntimeLifecycleAndInventory(t *testing.T) {
 }
 
 func TestRuntimeFailsClosedBeforeMount(t *testing.T) {
-	for _, scenario := range []string{"quota", "missing index", "staging", "symlink", "local missing", "offline"} {
+	for _, scenario := range []string{"quota", "missing index", "staging", "symlink", "local missing", "legacy visible", "legacy backing", "offline"} {
 		t.Run(scenario, func(t *testing.T) {
 			f := newFixture(t)
 			switch scenario {
@@ -242,6 +242,14 @@ func TestRuntimeFailsClosedBeforeMount(t *testing.T) {
 				}
 				_ = db.Close()
 				if err := os.Remove(filepath.Join(f.cfg.Backing["end"], "region", "r.0.0.mca")); err != nil {
+					t.Fatal(err)
+				}
+			case "legacy visible", "legacy backing":
+				root := f.cfg.Visible["nether"]
+				if scenario == "legacy backing" {
+					root = f.cfg.Backing["nether"]
+				}
+				if err := os.MkdirAll(filepath.Join(root, ".world-tier", "remote"), 0700); err != nil {
 					t.Fatal(err)
 				}
 			case "offline":
