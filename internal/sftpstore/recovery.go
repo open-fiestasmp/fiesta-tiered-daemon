@@ -9,6 +9,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 )
 
 type sourceLease struct {
@@ -53,6 +54,12 @@ func (s *Store) HoldVerified(ctx context.Context, ref localspace.Reference) (loc
 			return nil, fmt.Errorf("verify Tier 2 recovery source: %w", err)
 		}
 		return nil, errors.New("Tier 2 recovery source differs from the trusted hash")
+	}
+	if s.quotaConfig != nil {
+		if err := osquota.SyncRemoteVolume(ctx, *s.quotaConfig, s.root, path, s.tier2Limits.Hard); err != nil {
+			unlock()
+			return nil, err
+		}
 	}
 	return &sourceLease{unlock: unlock}, nil
 }

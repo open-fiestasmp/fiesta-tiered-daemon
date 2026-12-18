@@ -200,7 +200,7 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 		return objectstore.Manifest{}, err
 	}
 	if s.quotaConfig != nil {
-		proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, *s.quotaConfig, s.accountRoot, s.tier2Limits.Hard)
+		proof, err := osquota.CollectRemoteQuota(ctx, *s.quotaConfig, s.accountRoot, s.tier2Limits.Hard)
 		if err != nil {
 			return objectstore.Manifest{}, fmt.Errorf("verify remote quota before upload: %w", err)
 		}
@@ -210,7 +210,7 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 			return objectstore.Manifest{}, errors.New("remote quota does not cover this upload")
 		}
 	}
-	if err := ensureRemoteDirs(remote, path.Dir(final)); err != nil {
+	if err := s.ensureDirs(remote, path.Dir(final)); err != nil {
 		return objectstore.Manifest{}, err
 	}
 	stageName, err := randomStageName()
@@ -218,7 +218,7 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 		return objectstore.Manifest{}, err
 	}
 	stage := path.Join(s.root, ".staging", stageName)
-	if err := ensureRemoteDirs(remote, path.Dir(stage)); err != nil {
+	if err := s.ensureDirs(remote, path.Dir(stage)); err != nil {
 		return objectstore.Manifest{}, err
 	}
 	// A previous process may have stopped during upload. Do not discard its
@@ -230,7 +230,11 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 	if len(entries) != 0 {
 		return objectstore.Manifest{}, errors.New("Tier 2 staging is not empty; review interrupted uploads before continuing")
 	}
-	freeBytes, err := remote.FreeBytes(s.root)
+	freePath := s.root
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		freePath = path.Dir(s.quotaConfig.QuotaVolumeImage)
+	}
+	freeBytes, err := remote.FreeBytes(freePath)
 	if err != nil {
 		return objectstore.Manifest{}, fmt.Errorf("measure Tier 2 free space: %w", err)
 	}
@@ -246,6 +250,12 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 	if freeBytes < required {
 		return objectstore.Manifest{}, errors.New("Tier 2 disk reserve blocks upload")
 	}
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		volumeFree, err := remote.FreeBytes(s.root)
+		if err != nil || volumeFree < uint64(manifest.RawBytes)+UploadHeadroomBytes {
+			return objectstore.Manifest{}, errors.New("Tier 2 volume space blocks upload")
+		}
+	}
 	if err := remote.Mkdir(stage); err != nil {
 		return objectstore.Manifest{}, err
 	}
@@ -259,7 +269,7 @@ func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.
 			return objectstore.Manifest{}, err
 		}
 		componentDir := path.Join(stage, file.Component)
-		if err := ensureRemoteDirs(remote, componentDir); err != nil {
+		if err := s.ensureDirs(remote, componentDir); err != nil {
 			return objectstore.Manifest{}, err
 		}
 		if err := uploadFile(ctx, remote, pathJoinLocal(dimensionRoot, file.Component, file.Filename), path.Join(componentDir, file.Filename), file); err != nil {
@@ -500,6 +510,11 @@ func (s *Store) connect(ctx context.Context) (remoteFS, error) {
 	if s.open == nil || !path.IsAbs(s.root) || path.Clean(s.root) != s.root || s.root == "/" {
 		return nil, errors.New("SFTP store is not configured")
 	}
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		if _, err := osquota.CollectRemoteQuota(ctx, *s.quotaConfig, s.accountRoot, s.tier2Limits.Hard); err != nil {
+			return nil, fmt.Errorf("verify dedicated Tier 2 volume: %w", err)
+		}
+	}
 	remote, err := s.open(ctx)
 	if err != nil {
 		return nil, err
@@ -518,6 +533,11 @@ func (s *Store) objectPath(key index.Key) string {
 // The connected store root has already been verified. Missing descendants
 // mean absence, while symlinks and errors never authorize cleanup.
 func (s *Store) checkedObjectPath(remote remoteFS, key index.Key) (string, error) {
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		if err := verifyRemoteDirs(remote, s.root); err != nil {
+			return "", errors.New("dedicated Tier 2 volume is unavailable")
+		}
+	}
 	root := s.objectPath(key)
 	for _, name := range []string{path.Join(s.root, "objects"), path.Dir(root), root} {
 		info, err := remote.Lstat(name)
@@ -532,6 +552,13 @@ func (s *Store) checkedObjectPath(remote remoteFS, key index.Key) (string, error
 		}
 	}
 	return root, nil
+}
+
+func (s *Store) ensureDirs(remote remoteFS, target string) error {
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		return ensureDirsBelowRoot(remote, s.root, target)
+	}
+	return ensureRemoteDirs(remote, target)
 }
 
 func (s *Store) lock(ctx context.Context, key index.Key) (func(), error) {

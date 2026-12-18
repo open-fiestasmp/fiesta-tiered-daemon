@@ -8,6 +8,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/eviction"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
@@ -25,6 +26,9 @@ func (quotaLocation) Verify(context.Context, index.Key, string) (objectstore.Man
 }
 func (quotaLocation) RemoveVerified(context.Context, index.Key, string) error {
 	return errors.New("unused")
+}
+func (quotaLocation) HoldVerified(context.Context, localspace.Reference) (localspace.SourceLease, error) {
+	return nil, errors.New("unused")
 }
 
 func TestRemoteQuotaGuardBindsProofToStore(t *testing.T) {

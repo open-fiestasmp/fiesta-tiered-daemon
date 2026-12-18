@@ -106,7 +106,7 @@ func productionDependencies() dependencies {
 			if err != nil {
 				return err
 			}
-			_, err = osquota.CollectRemoteBtrfsSimpleQuota(ctx, c.Remote, c.AccountRoot, limits.Hard)
+			_, err = osquota.CollectRemoteQuota(ctx, c.Remote, c.AccountRoot, limits.Hard)
 			return err
 		},
 		store: func(c Config) (remoteStore, error) {

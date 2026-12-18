@@ -20,14 +20,16 @@ import (
 )
 
 type config struct {
-	Address          string `json:"address"`
-	Username         string `json:"username"`
-	IdentityFile     string `json:"identity_file"`
-	HostKeySHA256    string `json:"host_key_sha256"`
-	HostKeyAlgorithm string `json:"host_key_algorithm"`
-	AccountRoot      string `json:"account_root"`
-	TierRoot         string `json:"tier_root"`
-	Tier2LimitBytes  int64  `json:"tier2_limit_bytes"`
+	Address           string `json:"address"`
+	Username          string `json:"username"`
+	IdentityFile      string `json:"identity_file"`
+	HostKeySHA256     string `json:"host_key_sha256"`
+	HostKeyAlgorithm  string `json:"host_key_algorithm"`
+	QuotaVolumeImage  string `json:"quota_volume_image"`
+	QuotaDriverSHA256 string `json:"quota_driver_sha256"`
+	AccountRoot       string `json:"account_root"`
+	TierRoot          string `json:"tier_root"`
+	Tier2LimitBytes   int64  `json:"tier2_limit_bytes"`
 }
 
 func readConfig(filename string) (config, error) {
@@ -69,13 +71,13 @@ func check(ctx context.Context, filename string, output io.Writer) error {
 	transport := sftptransport.Config{
 		Address: cfg.Address, Username: cfg.Username, IdentityFile: cfg.IdentityFile,
 		HostKeySHA256: cfg.HostKeySHA256, Root: cfg.TierRoot, ConnectTimeout: 5 * time.Second,
-		HostKeyAlgorithm: cfg.HostKeyAlgorithm,
+		HostKeyAlgorithm: cfg.HostKeyAlgorithm, QuotaVolumeImage: cfg.QuotaVolumeImage, QuotaDriverSHA256: cfg.QuotaDriverSHA256,
 	}
 	limits, err := index.Tier2LimitsFor(cfg.Tier2LimitBytes)
 	if err != nil {
 		return err
 	}
-	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, transport, cfg.AccountRoot, limits.Hard)
+	proof, err := osquota.CollectRemoteQuota(ctx, transport, cfg.AccountRoot, limits.Hard)
 	if err != nil {
 		return fmt.Errorf("remote quota could not be verified: %w", err)
 	}

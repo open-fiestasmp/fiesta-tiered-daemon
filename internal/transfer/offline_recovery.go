@@ -226,6 +226,11 @@ func (m *Mover) RecoverOffline(ctx context.Context, root string, key index.Key) 
 	if !sameObjectFiles(stored, files) || stored.RawBytes != bytes {
 		return errors.New("authoritative Tier 2 copy differs from the durable manifest")
 	}
+	lease, err := holdTier2(ctx, m.Tier2, key, region.PendingStoredSHA256)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, lease.Close()) }()
 	if err := m.Source.RemoveIfUnchanged(ctx, root, key, files, true); err != nil {
 		return fmt.Errorf("finish interrupted source removal: %w", err)
 	}

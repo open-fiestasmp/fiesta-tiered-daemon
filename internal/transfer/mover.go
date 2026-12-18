@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/eviction"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 )
 
@@ -40,6 +42,20 @@ type Tier2Store interface {
 	Put(context.Context, string, index.Key) (objectstore.Manifest, error)
 	Verify(context.Context, index.Key, string) (objectstore.Manifest, error)
 	RemoveVerified(context.Context, index.Key, string) error
+	HoldVerified(context.Context, localspace.Reference) (localspace.SourceLease, error)
+}
+
+func holdTier2(ctx context.Context, store Tier2Store, key index.Key, hash string) (io.Closer, error) {
+	lease, err := store.HoldVerified(ctx, localspace.Reference{
+		Source: "tier2", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ, BundleSHA256: hash,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("hold verified Tier 2 source: %w", err)
+	}
+	if lease == nil {
+		return nil, errors.New("Tier 2 store returned no source lease")
+	}
+	return lease, nil
 }
 
 type Guard interface {
@@ -264,7 +280,7 @@ func (m *Mover) resumeMove(ctx context.Context, root string, region index.Region
 	return m.finalize(ctx, root, region, files, stored, reservation, false)
 }
 
-func (m *Mover) resumeReady(ctx context.Context, root string, region index.Region, files []index.BundleFile) (Result, error) {
+func (m *Mover) resumeReady(ctx context.Context, root string, region index.Region, files []index.BundleFile) (result Result, err error) {
 	key := region.Key
 	verified, err := m.Tier2.Verify(ctx, key, region.PendingStoredSHA256)
 	if err != nil {
@@ -273,6 +289,11 @@ func (m *Mover) resumeReady(ctx context.Context, root string, region index.Regio
 	if !sameObjectFiles(verified, files) || verified.RawBytes != region.PendingBytes {
 		return Result{}, errors.New("pending Tier 2 bundle differs from the durable index manifest")
 	}
+	lease, err := holdTier2(ctx, m.Tier2, key, region.PendingStoredSHA256)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { err = errors.Join(err, lease.Close()) }()
 	paths, err := absolutePaths(root, files)
 	if err != nil {
 		return Result{}, err
@@ -284,7 +305,7 @@ func (m *Mover) resumeReady(ctx context.Context, root string, region index.Regio
 	if permit == nil {
 		return Result{}, errors.New("recovery gate returned no permit")
 	}
-	defer permit.Close()
+	defer func() { err = errors.Join(err, permit.Close()) }()
 	evidence, err := permit.Snapshot(ctx)
 	if err != nil {
 		return Result{}, fmt.Errorf("collect recovery evidence: %w", err)
@@ -313,6 +334,11 @@ func (m *Mover) resumeReady(ctx context.Context, root string, region index.Regio
 
 func (m *Mover) finalize(ctx context.Context, root string, region index.Region, expectedFiles []index.BundleFile, stored objectstore.Manifest, reservation index.Reservation, begin bool) (result Result, err error) {
 	key := region.Key
+	lease, err := holdTier2(ctx, m.Tier2, key, stored.BundleSHA256)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { err = errors.Join(err, lease.Close()) }()
 	paths, err := absolutePaths(root, expectedFiles)
 	if err != nil {
 		return Result{}, fmt.Errorf("prepare eviction paths; reservation retained: %w", err)

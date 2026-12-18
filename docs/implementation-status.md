@@ -1,5 +1,35 @@
 # Implementation status
 
+## Dedicated offload volume — 2026-12-18
+
+A private, account-owned 30,000,000,000-byte image now provides a separate
+offload filesystem without changing system-wide or account-wide quotas. A
+read-only pinned SSH check verified its mount, image size, service identity,
+driver hash and available space. The cap applies only to files in the image.
+Existing proxy, queue, backups and older offload data outside the image are
+excluded. Host copy-on-write and snapshots can consume extra physical space.
+
+The image is mounted with `fuse2fs` by an account-level systemd unit. Its
+startup helper checks ownership, the exact image size and driver hash, and
+runs `e2fsck -p` before mounting. If recovery cannot finish, startup fails.
+Install the helper and unit with private permissions, verify the driver against
+the distribution's signed package, and create the empty `regions` directory
+only after the mount is confirmed. Never run `e2fsck` on a mounted image.
+The runtime must use the mounted directory as both roots and pin the driver
+hash. A configured image does not fall back to a shared filesystem quota.
+
+A synthetic SFTP bundle was uploaded, verified, synced, held against deletion
+and removed on the dedicated volume. A separate disposable image was tested
+for full-disk rejection and recovery after killing the mount process. These
+checks do not establish host power-loss durability or real-client latency.
+Production world eviction and automatic offload remain disabled. Review the
+exact candidate, validate an independent backup and test recovery and client
+behavior before a monitored pilot. No production world files were moved.
+
+The source now holds a verified remote bundle lease through local removal
+and index commit. Other processes must share a writer barrier. Volume usage
+is measured from the filesystem's usable space and includes its overhead.
+
 At 17:57 IST on 2026-12-15, a read-only remote quota check authenticated with
 the explicitly pinned Ed25519 host key, then rejected the account scope during
 subvolume inspection. The shared filesystem separately reported quotas disabled.
@@ -27,7 +57,7 @@ verify the live host quota or real-client latency.
 
 ## Present in the prototype
 
-- A SQLite WAL index for region states, manifests, transfer phases, and atomic byte reservations. Tier 2 uses a 30,000,000,000-byte hard limit and a 28,000,000,000-byte high-water mark. Tier 2 and Tier 3 reservations fail closed without an external usage sample newer than 60 seconds. Tier 3 can atomically settle a transfer against measured bytes for its archive prefix and other account usage; no remote measurement caller exists yet. These application checks are not OS-enforced quotas, and no Fiesta-specific Luna quota has been verified.
+- A SQLite WAL index for region states, manifests, transfer phases, and atomic byte reservations. Tier 2 uses a 30,000,000,000-byte hard limit and a 28,000,000,000-byte high-water mark. Tier 2 and Tier 3 reservations fail closed without an external usage sample newer than 60 seconds. Tier 3 can atomically settle a transfer against measured bytes for its archive prefix and other account usage; no remote measurement caller exists yet. The application checks are supplemented by the dedicated volume described above.
 - An external-usage scanner helper for configured staging directories. It has no live roots or periodic scheduler yet.
 - A read-only SFTP account usage scan that separates logical Tier 2 file sizes from other files under a Fiesta account root, records filesystem free space, and rejects symlinks or changed entries. A helper can report the snapshot to the quota index; the runtime uses it when planning and preparing moves. No shared-writer barrier is connected, and logical sizes do not verify allocated disk usage or an OS quota.
 - A Btrfs simple-quota parser that produces an immutable OS-quota proof only when `inspect-internal rootid`, `subvolume show`, the Btrfs subvolume-root inode, and the quota-status output path agree on the isolated target, quota status is enabled, consistent, not overridden, in simple-quota mode, and the exact referenced-size limit matches. The read-only collector is described below; it is not wired into eviction.
@@ -48,18 +78,18 @@ verify the live host quota or real-client latency.
 
 ## Not implemented
 
-- A production catalog that connects the SQLite index, FUSE, SFTP store, and transfer coordinator. Pinned SSH and a disposable remote Btrfs quota were tested over loopback. Live host quota enforcement, shared staging accounting, and remote crash durability remain unverified.
+- A production catalog that connects the SQLite index, FUSE, SFTP store, and transfer coordinator. Pinned SSH and a disposable remote Btrfs quota were tested over loopback. The dedicated volume was verified with synthetic data. Shared writer coordination and host power-loss durability remain unverified.
 - Production catalog wiring for startup reconciliation and crash recovery across all transfer and restore phases. The helper handles Tier 1-to-Tier 2 moves and Tier 2 recalls when a restorer is supplied; Tier 3 states keep mount blocked.
 - A daemon process, service unit, safe Paper helper plugin, player-movement IPC, live Chunky lock path/configuration, live proximity collection, verified Paper process/mount wiring, or production catalog wiring for the SFTP store.
 - Production guard configuration and live-root wiring. The local source remover assumes caller-held player/FUSE/Chunky barriers and is only tested against temporary fixtures.
-- Live staging-root configuration, integration that makes every writer reserve from the same index, and an operating-system quota on the USA host. Until these pieces are in place, the shared hard cap is not enforced.
+- Live staging-root configuration and coordination of all world writers. The dedicated volume bounds offload data only.
 - A production configuration for the local-space ledger, startup recovery orchestration, Tier 3 source leasing, and coordination with other local filesystem and source writers.
 - Integration with the existing Git world-archive staging process, the Tier 3 Drive uploader, remote quota reconciliation, and the enable script.
 - Stock Paper compatibility, remote SFTP outage/restart/corruption/full-disk tests, or real-client cold-load and latency checks.
 
 ## Deployment gate
 
-Do not enable production eviction or offload until a full baseline backup succeeds with the required free-space reserve, the USA allocation and shared hard quota are independently enforced, startup recovery survives crash tests, exact-head Paper integration tests pass, and a small monitored client trial has a rollback path. No production pilot is authorized by this prototype or its unit tests.
+Do not enable production eviction or offload until a full baseline backup succeeds with the required free-space reserve, the dedicated offload volume is verified and all world writers are coordinated, startup recovery survives crash tests, exact-head Paper integration tests pass, and a small monitored client trial has a rollback path. No production pilot is authorized by this prototype or its unit tests.
 
 ## Checks
 
@@ -154,6 +184,6 @@ is gone, remounts and starts Paper again with the same control directory. The
 full runtime and Paper guard tests passed locally. The synthetic cold read took
 about 86 ms on loopback.
 
-The live host still reported Btrfs quotas disabled at the read-only check.
-Production offload remains disabled. A dedicated, owner-approved quota covering
-all Fiesta storage is required before a live pilot.
+The live host reported Btrfs quotas disabled at that check. The dedicated
+offload volume described above was subsequently verified. Production offload
+remains disabled pending rollout and recovery review.

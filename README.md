@@ -2,7 +2,34 @@
 
 This is an isolated prototype for moving whole Minecraft region bundles between storage tiers while stock Paper keeps using normal region-file paths.
 
-It is not connected to either live server. Do not mount it over a world or enable eviction.
+The dedicated remote volume can be checked independently. The runtime is not
+connected to a live world. Do not mount it over a world or enable eviction
+without a reviewed rollout and recovery plan.
+
+## Dedicated offload volume
+
+The remote config may specify `quota_volume_image` and
+`quota_driver_sha256` together. The image must be named `volume.ext4`, have
+exactly the configured Tier 2 limit in bytes, and be owned privately by the
+SSH account. The Tier 2 root must be `mount/regions` next to the image. The
+volume is mounted by the account's `fiesta-tier-volume.service` using a pinned
+`fuse2fs` executable named `fuse2fs` beside the image.
+
+The checker verifies the image, driver, running service, mount and usable
+space over pinned SSH. A configured image never falls back to a shared
+filesystem quota. The store retains the host free-space reserve and flushes
+the published object and image before allowing local removal. This cap covers
+the dedicated offload volume only. Proxy, queue, backups and other files
+outside it remain separate. Host snapshots and filesystem copy-on-write can
+consume additional physical space. The image does not protect against host
+disk failure.
+
+The volume uses userspace ext4. Keep independent backups and run `e2fsck` on
+the unmounted image after an unclean shutdown. Never run filesystem repair
+against a mounted image. A failed mount or quota check must leave offload
+disabled. Use a single managed runtime and exclude other writers before any
+pilot. Test crashes and network outages with disposable data before enabling
+production eviction.
 
 ## Current code
 
@@ -10,7 +37,7 @@ It is not connected to either live server. Do not mount it over a world or enabl
 - `internal/index` stores region state in SQLite WAL mode. It tracks raw and stored hashes separately, records transfer phases and retained remote copies, and rejects invalid state changes. `transfer.Retirer` can remove a retained Tier 2 copy only after checking the local bundle under held safety barriers.
 - `internal/bundle` scans terrain, entity, POI, and oversized-chunk files for one region. It rejects symlinks, changing files, invalid region headers, missing `.mcc` files referenced by a region header, and non-canonical filenames.
 - `internal/osquota` validates that `btrfs inspect-internal rootid`, `btrfs subvolume show`, the subvolume-root inode, and the `btrfs quota status` path identify the same isolated target, then parses Btrfs simple-quota status and qgroup output for it. Its read-only collector uses fixed absolute command paths and checks subvolume identity before and after measurement. It rejects disabled or inconsistent quotas, other accounting modes, mismatched limits, and malformed data. It is not called by a live daemon. The quota proof must come from a dedicated subvolume containing all Fiesta-managed data, not only the world-region object directory.
-- `internal/eviction` is a side-effect-free, deny-by-default gate evaluator for idle time, pins, fresh player/descriptor/quota evidence, held movement/FUSE and Chunky-writer barriers, validated bundles and headers, and Tier 2 high-water accounting including Git staging. Eviction also requires a fresh OS quota proof matching the configured hard limit and enough measured capacity for the candidate bundle. The caller must supply a proof for the dedicated subvolume that covers all Fiesta-managed storage.
+- `internal/eviction` is a side-effect-free, deny-by-default gate evaluator for idle time, pins, fresh player/descriptor/quota evidence, held movement/FUSE and Chunky-writer barriers, validated bundles and headers, and Tier 2 high-water accounting including Git staging. Eviction also requires a fresh OS quota proof matching the configured hard limit and enough measured capacity for the candidate bundle. The caller must supply a proof for the configured dedicated volume or subvolume.
 - `internal/transfer` contains an isolated Tier 1-to-Tier 2 coordinator. It stages and verifies a complete bundle, rechecks the source under held safety barriers, conditionally publishes a durable ready marker against the last-access timestamp, removes source files through an idempotent filesystem adapter, and resumes interrupted cleanup. Its startup reconciler recovers interrupted Tier 2 moves and, when configured with the shared restorer, interrupted Tier 2 recalls before mount. Unsupported states fail closed. `internal/chunkylock` and `ChunkyGuard` hold a cross-process lock compatible with FiestaChunky's Java `FileChannel` lock across the transfer guard. The runtime assembles these guards for explicit pilots and an opt-in scheduler. No production service is configured.
 - `internal/catalog` connects the durable index to each FUSE component. It validates remote markers and manifests before mount, records access on open and release, and recalls a whole region before creating a new member. `internal/recall` verifies the staged bundle and installs files without overwriting existing files, syncing file data and directories before publishing the local state. All component catalogs must share one restorer.
 - `internal/objectstore` stages and verifies complete region bundles on a local filesystem, then publishes them by directory rename. Fetch returns a verified temporary bundle for a later installer. Fetch, verify, put, and delete serialize by region within the daemon process, preventing cleanup from removing an object while a recall copies it. It is not connected to SSH/SFTP or a remote host, and it does not independently enforce the shared Tier 2 quota.
@@ -21,9 +48,12 @@ It is not connected to either live server. Do not mount it over a world or enabl
 - `internal/sftpstore.MeasureAccountUsage` scans a configured Fiesta account root over pinned SFTP, separates logical Tier 2 file sizes from other account files, and reports shared-filesystem free space. It rejects symlinks and entries that change during the scan. `internal/quota.RefreshTier2AccountUsage` can report that snapshot to the index, and the runtime checks it before each planned move. It does not coordinate other writers, so it is measurement support rather than quota enforcement.
 - Tier 3 has no connection or credentials. It remains unconfigured and disabled.
 
-The index quota guard only works if every Tier 2 region write, archive staging write, and Git staging write uses the same quota index, and the external-usage scanner reports all existing staging files. No live roots are configured, no scheduled reporter or shared writer is connected, and no OS-enforced quota covering all Fiesta files has been verified. The eviction gate now blocks without quota evidence, but this code still does not enforce the USA cap in production.
-
-The SFTP store has been exercised with local fixtures. A read-only check of the USA account confirmed that SFTP `statvfs` works and measured the shared filesystem. No current Fiesta-specific OS quota has been verified. The new pinned SSH quota collector was tested against a disposable Btrfs subvolume, not the live USA host. Remote directory durability after a host crash or power loss has not been verified, so this remains a transport prototype rather than a production mover.
+The index requires a fresh usage sample. In dedicated-volume mode the sample
+comes from the verified volume's usable free space, including its overhead.
+Other modes use the configured account scan and require coordinated writers.
+The dedicated volume has been verified over pinned SSH with a synthetic SFTP
+round trip. Production eviction is still disabled. Remote durability across
+host power loss and real-client recall latency remain unverified.
 
 ## Transfer ordering
 
@@ -76,7 +106,9 @@ The private JSON config takes `state_directory`, `staging_root`,
 `overworld`, `nether`, and `end`. Each dimension has `region`, `entities`,
 and `poi` directories. The remote object takes `address`, `username`,
 `identity_file`, `host_key_sha256`, `host_key_algorithm`, `tier_root`, and
-`account_root`. Keep the owned config file at mode 0600 outside Git. Use a
+`account_root`. For a dedicated image, also set `quota_volume_image` and
+`quota_driver_sha256`, and set both roots to the mounted `regions` directory.
+Keep the owned config file at mode 0600 outside Git. Use a
 trusted host fingerprint and a minimum local reserve of 15 GiB.
 
 After all mounts are ready, start the managed Paper service through its
@@ -119,17 +151,20 @@ installed or enabled on the production server.
 
 FUSE handle releases can finish while the eviction gate is held. A handle remains visible to the gate until its final access timestamp is recorded; a failed record blocks eviction. SFTP region operations share a process-wide lock for the same pinned account and root. Other processes still require an independent writer barrier.
 
-The coordinator requires a quota proof bound to the same pinned host, account, and Tier 2 root as the store before removing source files. The remote quota guard collects the proof before taking the Paper and Chunky barriers, and rejects it if it expires. The runtime connects the coordinator, remote transport, startup reconciler, catalog and opt-in scheduler. It has no production service configuration. The source remover requires caller-held barriers and has only been exercised against temporary fixtures. The Chunky lock adapter is tested against separate Go processes and Java `FileChannel`. These tests do not establish that transfers run today or that Paper, quota, player, and FUSE barriers can be safely acquired in production.
+The coordinator requires a quota proof bound to the same pinned host, account, and Tier 2 root as the store before removing source files. The remote quota guard collects the proof before taking the Paper and Chunky barriers, and rejects it if it expires. A verified remote source lease is held across local removal and the index commit. The runtime connects the coordinator, remote transport, startup reconciler, catalog and opt-in scheduler. It has no production service configuration. The source remover requires caller-held barriers and has only been exercised against temporary fixtures. The Chunky lock adapter is tested against separate Go processes and Java `FileChannel`. These tests do not establish that transfers run today or that Paper, quota, player, and FUSE barriers can be safely acquired in production.
 
 ## Blockers before a production trial
 
-- Read-only capacity checks on 2026-12-12 found limited headroom on the shared USA filesystem after preserving the 15 GiB free-space reserve. No Fiesta-specific allocation is verified; recheck before any transfer and require room for the complete candidate bundle.
-- The prototype defaults to a 30 GB Tier 2 hard cap and a 28 GB high-water mark. Before each upload, the SFTP store requires the server's `statvfs` extension and preserves a 15 GiB free-space reserve; uploads are serialized within one store instance. The SFTP store also requires a fresh pinned SSH proof of the dedicated account subvolume and its configured hard limit before creating a stage. The OS quota must cover the shared Fiesta account's proxy, queue, backups, staging, and offload files together. The account must be configured to keep all those files in the subvolume.
-- Before any transfer, the usage sample must cover all Fiesta-owned data sharing the USA disk, including proxy, queue, backups, object storage, and Git staging. The remote filesystem is shared and no Fiesta-specific OS quota has been verified, so production offload remains disabled.
-- No retained check verifies a WireGuard path between the India and USA nodes.
-- The catalog and recall installer are exercised with an isolated SQLite index, object store and disposable FUSE mount. They are not wired to a production process or live remote transport.
-- The patched Paper 1.21.11 has been exercised against disposable FUSE mounts. Production integration, real-client latency and full crash/recovery testing remain unverified.
-- Paper's live region-file cache remains at its existing value. Do not change it until a full backup and a controlled compatibility test are available.
+- The dedicated offload volume is limited to 30 GB with a 28 GB high-water
+  mark. The store checks the pinned volume and preserves 15 GiB of free space
+  on the host before upload. Existing data outside the volume is excluded.
+- Verify a complete independent backup, all world-writer barriers, the
+  prepared mount layout and recovery procedures before a monitored pilot.
+- The synthetic Paper/FUSE integration and live synthetic SFTP volume check
+  passed. Host power-loss recovery and real-client latency remain unverified.
+- Keep production eviction and automatic transfers disabled until the
+  rollout and rollback have been reviewed.
+- Paper's live region-file cache remains at its existing value.
 
 ## Development checks
 
@@ -248,10 +283,10 @@ runs read-only checks over pinned SSH and exits nonzero if it cannot verify
 the dedicated subvolume, its configured simple quota, or the Tier 2
 root. It prints a JSON result with the measured limit and usage on success.
 
-The account subvolume must contain all Fiesta-managed data, including proxy,
-queue, backups and staging. Nested subvolumes and mounts are rejected. The
-check cannot prove that services are configured to write only inside that
-subvolume, so verify their paths with the host owner before any pilot.
+For Btrfs mode, the account subvolume must contain all data counted by its
+quota. Nested subvolumes and mounts are rejected. For dedicated-image mode,
+the cap applies only to the mounted offload volume. Proxy, queue, backups and
+other files outside it are excluded. Verify writer paths before any pilot.
 The command does not enable quotas, transfer data or change services.
 No production offload is enabled by this check.
 

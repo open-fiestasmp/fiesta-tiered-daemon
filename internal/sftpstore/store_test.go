@@ -36,6 +36,37 @@ func TestPutBoundedRejectsBeforeConnecting(t *testing.T) {
 	}
 }
 
+func TestVolumeDirectoriesNeverRecreateMissingRoot(t *testing.T) {
+	remote := &localRemote{root: t.TempDir()}
+	const root = "/volume/mount/regions"
+	if err := os.MkdirAll(remote.local("/volume/mount"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDirsBelowRoot(remote, root, root+"/objects/dimension"); err == nil {
+		t.Fatal("recreated the missing volume root")
+	}
+	if _, err := os.Stat(remote.local(root)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing root was created: %v", err)
+	}
+	if err := os.MkdirAll(remote.local(root), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDirsBelowRoot(remote, root, root+"/objects/dimension"); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{root + "/../escape", "/volume/mount/other", root + "-other"} {
+		if err := ensureDirsBelowRoot(remote, root, target); err == nil {
+			t.Fatalf("accepted path outside the volume: %s", target)
+		}
+	}
+	if err := os.Symlink(remote.local("/volume/mount"), remote.local(root+"/linked")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureDirsBelowRoot(remote, root, root+"/linked/escape"); err == nil {
+		t.Fatal("followed a symlink")
+	}
+}
+
 func TestPutRequiresMatchingRemoteQuotaBeforeCreatingStage(t *testing.T) {
 	source, key, _ := fixture(t)
 	account := "/srv/fiesta"

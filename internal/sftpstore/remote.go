@@ -46,6 +46,36 @@ func ensureRemoteDirs(remote remoteFS, target string) error {
 	return nil
 }
 
+func ensureDirsBelowRoot(remote remoteFS, root, target string) error {
+	if !withinOrEqual(root, target) || path.Clean(target) != target {
+		return errors.New("unsafe remote directory path")
+	}
+	if err := verifyRemoteDirs(remote, root); err != nil {
+		return err
+	}
+	current := root
+	for _, component := range strings.Split(strings.TrimPrefix(target, root+"/"), "/") {
+		if target == root {
+			break
+		}
+		current = path.Join(current, component)
+		info, err := remote.Lstat(current)
+		if errors.Is(err, os.ErrNotExist) {
+			if err = remote.Mkdir(current); err != nil {
+				return err
+			}
+			info, err = remote.Lstat(current)
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("remote path component is not a real directory")
+		}
+	}
+	return nil
+}
+
 func verifyRemoteDirs(remote remoteFS, target string) error {
 	if !path.IsAbs(target) || path.Clean(target) != target || target == "/" {
 		return errors.New("unsafe remote root")

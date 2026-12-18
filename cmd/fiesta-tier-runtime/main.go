@@ -39,13 +39,15 @@ type config struct {
 		IntervalSeconds int64  `json:"interval_seconds"`
 	} `json:"automatic"`
 	Remote struct {
-		Address          string `json:"address"`
-		Username         string `json:"username"`
-		IdentityFile     string `json:"identity_file"`
-		HostKeySHA256    string `json:"host_key_sha256"`
-		HostKeyAlgorithm string `json:"host_key_algorithm"`
-		Root             string `json:"tier_root"`
-		AccountRoot      string `json:"account_root"`
+		Address           string `json:"address"`
+		Username          string `json:"username"`
+		IdentityFile      string `json:"identity_file"`
+		HostKeySHA256     string `json:"host_key_sha256"`
+		HostKeyAlgorithm  string `json:"host_key_algorithm"`
+		QuotaVolumeImage  string `json:"quota_volume_image"`
+		QuotaDriverSHA256 string `json:"quota_driver_sha256"`
+		Root              string `json:"tier_root"`
+		AccountRoot       string `json:"account_root"`
 	} `json:"remote"`
 }
 
@@ -89,7 +91,7 @@ func readConfig(path string) (tierdaemon.Config, error) {
 		AccountRoot: raw.Remote.AccountRoot,
 		Remote: sftptransport.Config{Address: raw.Remote.Address, Username: raw.Remote.Username,
 			IdentityFile: raw.Remote.IdentityFile, HostKeySHA256: raw.Remote.HostKeySHA256,
-			HostKeyAlgorithm: raw.Remote.HostKeyAlgorithm, Root: raw.Remote.Root, ConnectTimeout: 5 * time.Second},
+			HostKeyAlgorithm: raw.Remote.HostKeyAlgorithm, QuotaVolumeImage: raw.Remote.QuotaVolumeImage, QuotaDriverSHA256: raw.Remote.QuotaDriverSHA256, Root: raw.Remote.Root, ConnectTimeout: 5 * time.Second},
 	}
 	if raw.Automatic != nil {
 		cfg.Automatic = &tierdaemon.AutomaticConfig{

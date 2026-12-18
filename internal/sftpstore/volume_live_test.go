@@ -1,0 +1,100 @@
+package sftpstore
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
+)
+
+func TestDedicatedVolumeRoundTrip(t *testing.T) {
+	filename := os.Getenv("FIESTA_TEST_VOLUME_CONFIG")
+	if filename == "" {
+		t.Skip("requires an explicitly selected private volume config")
+	}
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw struct {
+		Address, Username string
+		IdentityFile      string `json:"identity_file"`
+		HostKeySHA256     string `json:"host_key_sha256"`
+		HostKeyAlgorithm  string `json:"host_key_algorithm"`
+		VolumeImage       string `json:"quota_volume_image"`
+		DriverSHA256      string `json:"quota_driver_sha256"`
+		AccountRoot       string `json:"account_root"`
+		TierRoot          string `json:"tier_root"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw.VolumeImage == "" || raw.AccountRoot != raw.TierRoot {
+		t.Fatal("test requires a dedicated volume")
+	}
+	cfg := sftptransport.Config{Address: raw.Address, Username: raw.Username, IdentityFile: raw.IdentityFile,
+		HostKeySHA256: raw.HostKeySHA256, HostKeyAlgorithm: raw.HostKeyAlgorithm, Root: raw.TierRoot,
+		QuotaVolumeImage: raw.VolumeImage, QuotaDriverSHA256: raw.DriverSHA256, ConnectTimeout: 5 * time.Second}
+	store, err := NewWithLimit(cfg, raw.AccountRoot, 30_000_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	defer cancel()
+	key := index.Key{Dimension: "overworld", RegionX: 100000000 + time.Now().UnixNano()%100000000, RegionZ: 100000000}
+	if _, err := store.Verify(ctx, key, string(bytes.Repeat([]byte("a"), 64))); !errors.Is(err, objectstore.ErrObjectAbsent) {
+		t.Fatalf("test object is not confirmed absent: %v", err)
+	}
+	source := t.TempDir()
+	for _, component := range []string{"region", "entities", "poi"} {
+		if err := os.Mkdir(filepath.Join(source, component), 0700); err != nil {
+			t.Fatal(err)
+		}
+		name := filepath.Join(source, component, fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ))
+		if err := os.WriteFile(name, make([]byte, 8192), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest, err := store.Put(ctx, source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("synthetic bundle uploaded and verified")
+	t.Cleanup(func() {
+		if err := store.RemoveVerified(context.Background(), key, manifest.BundleSHA256); err != nil {
+			t.Errorf("clean up verified test object: %v", err)
+		}
+	})
+	usage, err := store.MeasureAccountUsage(ctx, raw.AccountRoot)
+	if err != nil || usage.Tier2LogicalBytes < manifest.RawBytes || usage.FreeBytes == 0 || usage.MeasuredAt.IsZero() {
+		t.Fatalf("measure dedicated volume: %+v, %v", usage, err)
+	}
+	lease, err := store.HoldVerified(ctx, localspace.Reference{Source: "tier2", Dimension: key.Dimension,
+		RegionX: key.RegionX, RegionZ: key.RegionZ, BundleSHA256: manifest.BundleSHA256})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Log("synthetic bundle synced and held")
+	blocked, stop := context.WithTimeout(ctx, 100*time.Millisecond)
+	err = store.RemoveVerified(blocked, key, manifest.BundleSHA256)
+	stop()
+	if err == nil {
+		t.Fatal("removed a held object")
+	}
+	if err := lease.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Verify(ctx, key, manifest.BundleSHA256); err != nil {
+		t.Fatal(err)
+	}
+}

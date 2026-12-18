@@ -316,7 +316,7 @@ func TestOfflineRecoveryAfterProcessExit(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m := Mover{Index: db, Tier2: store, Source: exitAfterRemoval{}, Offline: testOfflineGuard{}}
+		m := Mover{Index: db, Tier2: &fixtureStore{Store: store}, Source: exitAfterRemoval{}, Offline: testOfflineGuard{}}
 		if err := m.RecoverOffline(context.Background(), os.Getenv("FIESTA_TEST_RECOVERY_ROOT"), key); err != nil {
 			t.Fatal(err)
 		}

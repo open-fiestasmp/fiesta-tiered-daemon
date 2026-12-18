@@ -15,6 +15,7 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/eviction"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
@@ -67,6 +68,52 @@ func TestMovePublishesVerifiedMarkerBeforeRemovingSource(t *testing.T) {
 	}
 	if _, err := fixture.store.Verify(context.Background(), fixture.key, result.BundleHash); err != nil {
 		t.Fatalf("committed Tier 2 bundle failed verification: %v", err)
+	}
+}
+
+type deniedLeaseStore struct{ Tier2Store }
+
+func (deniedLeaseStore) HoldVerified(context.Context, localspace.Reference) (localspace.SourceLease, error) {
+	return nil, errors.New("authoritative copy unavailable")
+}
+
+func TestMoveKeepsLocalSourceWhenRemoteLeaseFails(t *testing.T) {
+	f := newMoveFixture(t)
+	f.mover.Tier2 = deniedLeaseStore{f.mover.Tier2}
+	f.mover.Source = FilesystemSourceRemover{}
+	if _, err := f.mover.Move(context.Background(), f.root, f.key); err == nil {
+		t.Fatal("move accepted a missing remote lease")
+	}
+	if _, err := os.Stat(filepath.Join(f.root, "region", "r.0.0.mca")); err != nil {
+		t.Fatalf("local source was removed: %v", err)
+	}
+}
+
+type checkingSource struct {
+	store Tier2Store
+	t     *testing.T
+}
+
+func (s checkingSource) RemoveIfUnchanged(ctx context.Context, root string, key index.Key, files []index.BundleFile, missing bool) error {
+	hash := index.BundleManifestHash(files)
+	blocked, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	err := s.store.RemoveVerified(blocked, key, hash)
+	cancel()
+	if err == nil {
+		s.t.Fatal("remote copy was removed during local cleanup")
+	}
+	return (FilesystemSourceRemover{}).RemoveIfUnchanged(ctx, root, key, files, missing)
+}
+
+func TestMoveHoldsRemoteCopyDuringLocalRemoval(t *testing.T) {
+	f := newMoveFixture(t)
+	f.mover.Source = checkingSource{store: f.mover.Tier2, t: t}
+	result, err := f.mover.Move(context.Background(), f.root, f.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.mover.Tier2.Verify(context.Background(), f.key, result.BundleHash); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -490,6 +537,11 @@ func (r *testSourceRemover) RemoveIfUnchanged(_ context.Context, root string, ke
 type fixtureStore struct {
 	*objectstore.Store
 	config sftptransport.Config
+}
+
+func (s *fixtureStore) HoldVerified(ctx context.Context, ref localspace.Reference) (localspace.SourceLease, error) {
+	ref.Source = "local"
+	return s.Store.HoldVerified(ctx, ref)
 }
 
 func (s *fixtureStore) RemoteLocation() (string, string, string) {

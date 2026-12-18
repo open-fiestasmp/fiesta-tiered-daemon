@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -21,13 +22,15 @@ import (
 )
 
 type Config struct {
-	Address          string
-	Username         string
-	IdentityFile     string
-	HostKeySHA256    string
-	HostKeyAlgorithm string
-	Root             string
-	ConnectTimeout   time.Duration
+	Address           string
+	Username          string
+	IdentityFile      string
+	HostKeySHA256     string
+	HostKeyAlgorithm  string
+	QuotaVolumeImage  string
+	QuotaDriverSHA256 string
+	Root              string
+	ConnectTimeout    time.Duration
 }
 
 // Authority identifies the authenticated account on the pinned host.
@@ -86,6 +89,13 @@ func (c Config) Validate() error {
 	for _, component := range strings.Split(strings.TrimPrefix(c.Root, "/"), "/") {
 		if component == "" || component == "." || component == ".." {
 			return errors.New("SFTP root contains an unsafe path component")
+		}
+	}
+	if c.QuotaVolumeImage != "" || c.QuotaDriverSHA256 != "" {
+		hash, err := hex.DecodeString(c.QuotaDriverSHA256)
+		if !path.IsAbs(c.QuotaVolumeImage) || path.Clean(c.QuotaVolumeImage) != c.QuotaVolumeImage ||
+			path.Base(c.QuotaVolumeImage) != "volume.ext4" || err != nil || len(hash) != 32 {
+			return errors.New("a clean volume image path and driver SHA-256 are required")
 		}
 	}
 	if c.ConnectTimeout <= 0 {

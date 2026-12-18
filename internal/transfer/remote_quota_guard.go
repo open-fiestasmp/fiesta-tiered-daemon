@@ -32,7 +32,7 @@ func (g *RemoteQuotaGuard) Acquire(ctx context.Context, key index.Key, paths []s
 	if err != nil {
 		return nil, err
 	}
-	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(ctx, g.Transport, g.AccountRoot, limits.Hard)
+	proof, err := osquota.CollectRemoteQuota(ctx, g.Transport, g.AccountRoot, limits.Hard)
 	if err != nil {
 		return nil, fmt.Errorf("collect remote Tier 2 quota: %w", err)
 	}
