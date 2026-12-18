@@ -3,12 +3,70 @@ package bundle
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 )
+
+func TestScanRegionBounded(t *testing.T) {
+	root := t.TempDir()
+	key := index.Key{Dimension: "overworld", RegionX: 1, RegionZ: 2}
+	for _, component := range []string{"region", "entities"} {
+		dir := filepath.Join(root, component)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "r.1.2.mca"), make([]byte, 8192), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, limit := range []int64{1, 8192, 16383} {
+		if _, err := ScanRegionBounded(context.Background(), root, key, limit); !errors.Is(err, ErrRegionTooLarge) {
+			t.Fatalf("limit %d: %v", limit, err)
+		}
+	}
+	files, err := ScanRegionBounded(context.Background(), root, key, 16384)
+	if err != nil || len(files) != 2 {
+		t.Fatalf("exact limit: %d files, %v", len(files), err)
+	}
+	if _, err := ScanRegionBounded(context.Background(), root, key, 0); err == nil {
+		t.Fatal("accepted a nonpositive limit")
+	}
+	// An oversized, invalid header must be rejected before the header is read.
+	if err := os.Truncate(filepath.Join(root, "region", "r.1.2.mca"), 1<<30); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.OpenFile(filepath.Join(root, "region", "r.1.2.mca"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, writeErr := file.WriteAt([]byte{255, 255, 255, 1}, 0)
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		t.Fatalf("write invalid header: %v, %v", writeErr, closeErr)
+	}
+	if _, err := ScanRegionBounded(context.Background(), root, key, 1024); !errors.Is(err, ErrRegionTooLarge) {
+		t.Fatalf("oversized sparse file: %v", err)
+	}
+}
+
+func TestScanRegionRejectsNamedPipe(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "region")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "r.1.2.mca"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ScanRegionBounded(context.Background(), root, index.Key{Dimension: "overworld", RegionX: 1, RegionZ: 2}, 8192); err == nil {
+		t.Fatal("accepted a named pipe")
+	}
+}
 
 func TestScanRegionCollectsTerrainEntitiesPOIAndOversizedFiles(t *testing.T) {
 	root := t.TempDir()

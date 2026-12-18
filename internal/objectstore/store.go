@@ -18,7 +18,12 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 )
+
+// ErrObjectAbsent means the object directory itself is absent. A missing
+// member or manifest in an existing object is corruption, not absence.
+var ErrObjectAbsent = errors.New("region object directory is absent")
 
 type File struct {
 	Component string    `json:"component"`
@@ -39,17 +44,75 @@ type Manifest struct {
 	Files        []File `json:"files"`
 }
 
+// UploadStage identifies an unpublished transfer without trusting its contents.
+type UploadStage struct {
+	Name         string
+	Key          index.Key
+	BundleSHA256 string
+	Empty        bool
+}
+
 type Prepared struct {
 	Path     string
 	Manifest Manifest
+	stage    *localspace.Stage
+}
+
+func NewPrepared(stage *localspace.Stage, manifest Manifest) Prepared {
+	return Prepared{Path: stage.Path(), Manifest: manifest, stage: stage}
 }
 
 func (p Prepared) Cleanup() error {
-	return os.RemoveAll(p.Path)
+	if p.stage == nil {
+		return errors.New("prepared recall has no staging reservation")
+	}
+	if err := p.stage.Cleanup(); err != nil {
+		return errors.Join(err, p.stage.Abandon())
+	}
+	return nil
 }
 
 type Store struct {
 	root string
+}
+
+// CheckStaging refuses to ignore files left by an interrupted publication.
+// Call it while all store writers are stopped.
+func (s *Store) CheckStaging(ctx context.Context) error {
+	if s == nil || s.root == "" {
+		return errors.New("object store is not initialized")
+	}
+	root, err := filepath.EvalSymlinks(s.root)
+	if err != nil || root != s.root {
+		return errors.New("object store root is unavailable or unsafe")
+	}
+	objects, err := os.Lstat(filepath.Join(root, "objects"))
+	if err != nil || !objects.IsDir() || objects.Mode()&os.ModeSymlink != 0 {
+		return errors.New("object store directory is unavailable or unsafe")
+	}
+	for _, dimension := range []string{"overworld", "nether", "end"} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		dir := filepath.Join(root, "objects", dimension)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("object store staging directory is unavailable or unsafe")
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), ".region-stage-") {
+				return errors.New("interrupted object stage requires review")
+			}
+		}
+	}
+	return nil
 }
 
 type objectLockID struct {
@@ -103,6 +166,9 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (M
 	}
 	manifest, err := newManifest(key, files)
 	if err != nil {
+		return Manifest{}, err
+	}
+	if _, err := s.checkedObjectPath(key); err != nil && !errors.Is(err, ErrObjectAbsent) {
 		return Manifest{}, err
 	}
 	parent := filepath.Join(s.root, "objects", key.Dimension)
@@ -182,7 +248,11 @@ func (s *Store) Verify(ctx context.Context, key index.Key, expectedBundleSHA256 
 	if !validHash(expectedBundleSHA256) {
 		return Manifest{}, errors.New("trusted bundle SHA-256 is required")
 	}
-	manifest, err := verifyObject(ctx, objectPath(s.root, key), key)
+	path, err := s.checkedObjectPath(key)
+	if err != nil {
+		return Manifest{}, err
+	}
+	manifest, err := verifyObject(ctx, path, key)
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -207,7 +277,11 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expectedBundl
 	if !validHash(expectedBundleSHA256) {
 		return errors.New("trusted bundle SHA-256 is required")
 	}
-	manifest, err := verifyObject(ctx, objectPath(s.root, key), key)
+	path, err := s.checkedObjectPath(key)
+	if err != nil {
+		return err
+	}
+	manifest, err := verifyObject(ctx, path, key)
 	if err != nil {
 		return err
 	}
@@ -225,9 +299,36 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expectedBundl
 	return syncDirectory(parent)
 }
 
+func (s *Store) checkedObjectPath(key index.Key) (string, error) {
+	resolved, err := filepath.EvalSymlinks(s.root)
+	if err != nil || resolved != s.root {
+		return "", errors.New("region object store root is unavailable or unsafe")
+	}
+	info, err := os.Lstat(s.root)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return "", errors.New("region object store root is not a real directory")
+	}
+	for _, parent := range []string{filepath.Join(s.root, "objects"), filepath.Join(s.root, "objects", key.Dimension)} {
+		info, err := os.Lstat(parent)
+		if errors.Is(err, os.ErrNotExist) && filepath.Base(parent) == key.Dimension {
+			break
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("region object store parent is unavailable or unsafe")
+		}
+	}
+	path := objectPath(s.root, key)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return "", errors.Join(ErrObjectAbsent, err)
+	} else if err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 // Fetch verifies every stored member and returns a complete temporary bundle.
 // The caller must keep it staged until it can install the whole bundle safely.
-func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedBundleSHA256 string) (Prepared, error) {
+func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedBundleSHA256 string, ledger *localspace.Ledger) (result Prepared, err error) {
 	if err := validateKey(key); err != nil {
 		return Prepared{}, err
 	}
@@ -242,10 +343,10 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedB
 		return Prepared{}, err
 	}
 	defer unlock()
-	if err := ensureDirectory(stagingRoot); err != nil {
+	object, err := s.checkedObjectPath(key)
+	if err != nil {
 		return Prepared{}, err
 	}
-	object := objectPath(s.root, key)
 	manifest, err := verifyObject(ctx, object, key)
 	if err != nil {
 		return Prepared{}, err
@@ -253,22 +354,29 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedB
 	if manifest.BundleSHA256 != strings.ToLower(expectedBundleSHA256) {
 		return Prepared{}, errors.New("bundle SHA-256 does not match the trusted index")
 	}
-	stage, err := os.MkdirTemp(stagingRoot, ".fiesta-restore-")
+	size, err := localspace.StageSize(manifest.RawBytes, len(manifest.Files))
 	if err != nil {
 		return Prepared{}, err
 	}
-	prepared := Prepared{Path: stage, Manifest: manifest}
+	stage, err := ledger.NewStage(ctx, stagingRoot, size, localspace.Reference{
+		Source: "local", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ,
+		BundleSHA256: manifest.BundleSHA256,
+	})
+	if err != nil {
+		return Prepared{}, err
+	}
+	prepared := NewPrepared(stage, manifest)
 	complete := false
 	defer func() {
-		if !complete {
-			_ = prepared.Cleanup()
+		if !complete && prepared.Path != "" {
+			err = errors.Join(err, prepared.Cleanup())
 		}
 	}()
 	for _, file := range manifest.Files {
 		if err := ctx.Err(); err != nil {
 			return Prepared{}, err
 		}
-		componentDir := filepath.Join(stage, file.Component)
+		componentDir := filepath.Join(prepared.Path, file.Component)
 		if err := ensureDirectory(componentDir); err != nil {
 			return Prepared{}, err
 		}
@@ -276,10 +384,10 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expectedB
 			return Prepared{}, fmt.Errorf("fetch %s/%s: %w", file.Component, file.Filename, err)
 		}
 	}
-	if err := writeManifest(stage, manifest); err != nil {
+	if err := writeManifest(prepared.Path, manifest); err != nil {
 		return Prepared{}, err
 	}
-	if err := syncDirectory(stage); err != nil {
+	if err := syncDirectory(prepared.Path); err != nil {
 		return Prepared{}, err
 	}
 	complete = true

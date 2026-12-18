@@ -45,10 +45,49 @@ var (
 	ErrExternalUsageStale = errors.New("Tier 2 external usage measurement is missing or stale")
 )
 
-const Tier2HardLimit int64 = 80_000_000_000
-const Tier2HighWater int64 = 75_000_000_000
+const Tier2HardLimit int64 = 30_000_000_000
+const Tier2HighWater int64 = 28_000_000_000
 const Tier3HardLimit int64 = 3_000_000_000_000
 const ExternalUsageFreshness = 60 * time.Second
+
+type Tier2Limits struct {
+	Hard int64
+	High int64
+}
+
+// Tier2LimitsFor defaults to the temporary 30 GB allocation. Larger
+// allocations require an explicit setting and a matching OS quota proof.
+func Tier2LimitsFor(hard int64) (Tier2Limits, error) {
+	switch {
+	case hard == 0 || hard == Tier2HardLimit:
+		return Tier2Limits{Tier2HardLimit, Tier2HighWater}, nil
+	case hard >= 80_000_000_000 && hard <= 100_000_000_000:
+		return Tier2Limits{hard, hard - 5_000_000_000}, nil
+	default:
+		return Tier2Limits{}, errors.New("Tier 2 limit must be 30 GB or explicitly approved between 80 and 100 GB")
+	}
+}
+
+func validateTier2Limits(tier Tier, hard, high int64, limits Tier2Limits) error {
+	if tier == USA && (hard != limits.Hard || high != limits.High) {
+		return errors.New("Tier 2 quota must use the configured hard limit and high-water mark")
+	}
+	return nil
+}
+
+func (s *Store) checkTier2Limits(tx *sql.Tx, tier Tier) error {
+	if tier != USA {
+		return nil
+	}
+	var hard, high int64
+	if err := tx.QueryRow(`SELECT hard_limit,high_water FROM tier_quota WHERE tier=?`, int(tier)).Scan(&hard, &high); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	return validateTier2Limits(tier, hard, high, s.tier2Limits)
+}
 
 type Key struct {
 	Dimension string
@@ -89,9 +128,20 @@ type RemoteFile struct {
 	File   BundleFile
 }
 
+// Retirement retains the identity and quota charge of a recalled remote copy
+// until a separate, guarded cleanup verifies and removes it.
+type Retirement struct {
+	Key
+	Tier         Tier
+	StoredBytes  int64
+	StoredSHA256 string
+	CreatedAt    time.Time
+}
+
 type Store struct {
 	db           *sql.DB
 	tier3Enabled bool
+	tier2Limits  Tier2Limits
 }
 
 func Open(path string) (*Store, error) {
@@ -99,10 +149,15 @@ func Open(path string) (*Store, error) {
 }
 
 type Options struct {
-	Tier3Enabled bool
+	Tier3Enabled    bool
+	Tier2LimitBytes int64
 }
 
 func OpenWithOptions(path string, options Options) (*Store, error) {
+	limits, err := Tier2LimitsFor(options.Tier2LimitBytes)
+	if err != nil {
+		return nil, err
+	}
 	if !filepath.IsAbs(path) {
 		return nil, errors.New("index path must be absolute")
 	}
@@ -117,15 +172,25 @@ func OpenWithOptions(path string, options Options) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxLifetime(0)
-	store := &Store{db: db, tier3Enabled: options.Tier3Enabled}
+	store := &Store{db: db, tier3Enabled: options.Tier3Enabled, tier2Limits: limits}
 	if err := store.init(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if quota, err := store.GetQuota(USA); err == nil {
+		if err := validateTier2Limits(USA, quota.HardLimit, quota.HighWater, limits); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	} else if !errors.Is(err, ErrNotFound) {
 		_ = db.Close()
 		return nil, err
 	}
 	return store, nil
 }
 
-func (s *Store) Close() error { return s.db.Close() }
+func (s *Store) Close() error             { return s.db.Close() }
+func (s *Store) Tier2Limits() Tier2Limits { return s.tier2Limits }
 
 func (s *Store) init() error {
 	for _, statement := range []string{
@@ -187,6 +252,16 @@ func (s *Store) init() error {
 			critical INTEGER NOT NULL CHECK (critical IN (0,1)),
 			created_at INTEGER NOT NULL
 		)`,
+		`CREATE TABLE IF NOT EXISTS remote_retirements (
+			dimension TEXT NOT NULL,
+			region_x INTEGER NOT NULL,
+			region_z INTEGER NOT NULL,
+			tier INTEGER NOT NULL CHECK (tier IN (2,3)),
+			stored_bytes INTEGER NOT NULL CHECK (stored_bytes > 0),
+			stored_sha256 TEXT NOT NULL,
+			created_at INTEGER NOT NULL,
+			PRIMARY KEY (dimension,region_x,region_z)
+		)`,
 	} {
 		if _, err := s.db.Exec(statement); err != nil {
 			return err
@@ -230,7 +305,13 @@ func (s *Store) init() error {
 		}
 		version = 2
 	}
-	if version != 2 {
+	if version == 2 {
+		if _, err := s.db.Exec(`UPDATE schema_meta SET version=3`); err != nil {
+			return err
+		}
+		version = 3
+	}
+	if version != 3 {
 		return fmt.Errorf("unsupported index schema version %d", version)
 	}
 	return nil
@@ -271,27 +352,27 @@ func (s *Store) Get(key Key) (Region, error) {
 	return region, err
 }
 
-func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
+func validateManifest(key Key, files []BundleFile) (int64, time.Time, string, error) {
 	if err := validateKey(key); err != nil {
-		return err
+		return 0, time.Time{}, "", err
 	}
 	if len(files) == 0 || len(files) > 4096 {
-		return errors.New("bundle manifest must contain between 1 and 4096 files")
+		return 0, time.Time{}, "", errors.New("bundle manifest must contain between 1 and 4096 files")
 	}
 	seen := make(map[string]struct{}, len(files))
 	var total int64
 	var newest time.Time
 	for _, file := range files {
 		if !validBundleFile(key, file) {
-			return errors.New("invalid bundle file metadata")
+			return 0, time.Time{}, "", errors.New("invalid bundle file metadata")
 		}
 		identity := file.Component + "\x00" + file.Filename
 		if _, ok := seen[identity]; ok {
-			return errors.New("duplicate bundle file")
+			return 0, time.Time{}, "", errors.New("duplicate bundle file")
 		}
 		seen[identity] = struct{}{}
 		if total > int64(^uint64(0)>>1)-file.RawBytes {
-			return errors.New("bundle size overflows int64")
+			return 0, time.Time{}, "", errors.New("bundle size overflows int64")
 		}
 		total += file.RawBytes
 		if file.ModTime.After(newest) {
@@ -300,9 +381,49 @@ func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
 	}
 	mainName := fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ)
 	if _, ok := seen["region\x00"+mainName]; !ok {
-		return errors.New("bundle manifest is missing its terrain region file")
+		return 0, time.Time{}, "", errors.New("bundle manifest is missing its terrain region file")
 	}
-	bundleHash := BundleManifestHash(files)
+	return total, newest, BundleManifestHash(files), nil
+
+}
+
+// InsertLocalBundle atomically creates an active region and its complete manifest.
+// Unknown access history starts at observation time, never at the file's mtime.
+// Existing rows are never changed.
+func (s *Store) InsertLocalBundle(key Key, files []BundleFile, observed time.Time) error {
+	total, newest, hash, err := validateManifest(key, files)
+	if err != nil {
+		return err
+	}
+	if observed.IsZero() || newest.IsZero() {
+		return errors.New("observation time and file modification times are required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`INSERT INTO regions(dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at)
+		VALUES(?,?,?,?,1,'ACTIVE',0,0,0,?,?,?,?,0,'',?,?,?) ON CONFLICT(dimension,region_x,region_z) DO NOTHING`,
+		key.Dimension, key.RegionX, key.RegionZ, fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ),
+		total, total, hash, hash, unix(observed), unix(newest), unix(observed))
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	for _, file := range files {
+		if _, err := tx.Exec(`INSERT INTO bundle_files(dimension,region_x,region_z,component,filename,raw_bytes,sha256,mode,modified_at) VALUES(?,?,?,?,?,?,?,?,?)`,
+			key.Dimension, key.RegionX, key.RegionZ, file.Component, file.Filename, file.RawBytes, strings.ToLower(file.SHA256), file.Mode&0777, unix(file.ModTime)); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
+	total, newest, bundleHash, err := validateManifest(key, files)
+	if err != nil {
+		return err
+	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -320,6 +441,14 @@ func (s *Store) ReplaceManifest(key Key, files []BundleFile) error {
 		return err
 	}
 	if tier != int(India) || state != string(Active) || remoteReady != 0 || pendingReady != 0 {
+		return ErrConflict
+	}
+	var retiring int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM remote_retirements WHERE dimension=? AND region_x=? AND region_z=?`,
+		key.Dimension, key.RegionX, key.RegionZ).Scan(&retiring); err != nil {
+		return err
+	}
+	if retiring != 0 {
 		return ErrConflict
 	}
 	if _, err := tx.Exec(`DELETE FROM bundle_files WHERE dimension=? AND region_x=? AND region_z=?`, key.Dimension, key.RegionX, key.RegionZ); err != nil {
@@ -383,6 +512,37 @@ func (s *Store) FindBundleFile(key Key, component, filename string) (Region, Bun
 	return region, file, true, nil
 }
 
+// RemoteRegions includes markers even when their member manifest is missing.
+func (s *Store) RemoteRegions(dimension string) ([]Region, error) {
+	if err := validateKey(Key{Dimension: dimension}); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at
+		FROM regions WHERE dimension=? AND (tier<>1 OR remote_ready<>0 OR pending_ready<>0) ORDER BY region_x,region_z`, dimension)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var regions []Region
+	for rows.Next() {
+		var region Region
+		var tier, pinned, remoteReady, pendingReady int
+		var state string
+		var accessed, modified, changed int64
+		if err := rows.Scan(&region.Dimension, &region.RegionX, &region.RegionZ, &region.Filename,
+			&tier, &state, &pinned, &remoteReady, &pendingReady, &region.RawBytes, &region.StoredBytes,
+			&region.SHA256, &region.StoredSHA256, &region.PendingBytes, &region.PendingStoredSHA256,
+			&accessed, &modified, &changed); err != nil {
+			return nil, err
+		}
+		region.Tier, region.State = Tier(tier), State(state)
+		region.Pinned, region.RemoteReady, region.PendingReady = pinned != 0, remoteReady != 0, pendingReady != 0
+		region.LastAccessed, region.LastModified, region.TierChanged = fromUnix(accessed), fromUnix(modified), fromUnix(changed)
+		regions = append(regions, region)
+	}
+	return regions, rows.Err()
+}
+
 func (s *Store) RemoteFiles(dimension, component string) ([]RemoteFile, error) {
 	if err := validateKey(Key{Dimension: dimension}); err != nil {
 		return nil, err
@@ -424,8 +584,20 @@ func (s *Store) SetLastAccessed(key Key, at time.Time) error {
 	if err := validateKey(key); err != nil {
 		return err
 	}
-	result, err := s.db.Exec(`UPDATE regions SET last_accessed=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state IN ('ACTIVE','MIGRATING_T2') AND pending_ready=0`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
+	result, err := s.db.Exec(`UPDATE regions SET last_accessed=MAX(last_accessed,?) WHERE dimension=? AND region_x=? AND region_z=? AND tier=1 AND state IN ('ACTIVE','MIGRATING_T2') AND pending_ready=0`, unix(at), key.Dimension, key.RegionX, key.RegionZ)
 	return requireOne(result, err)
+}
+
+// MarkLocalObserved resets idle evidence after an offline inventory. A world
+// may have been used without the tier mounts before this startup.
+func (s *Store) MarkLocalObserved(dimension string, at time.Time) error {
+	if err := validateKey(Key{Dimension: dimension}); err != nil || at.IsZero() {
+		return errors.New("valid dimension and observation time are required")
+	}
+	_, err := s.db.Exec(`UPDATE regions SET last_accessed=MAX(last_accessed,?)
+		WHERE dimension=? AND tier=1 AND state='ACTIVE' AND remote_ready=0 AND pending_ready=0`,
+		unix(at), dimension)
+	return err
 }
 
 func (s *Store) SetPinned(key Key, pinned bool) error {
@@ -443,12 +615,22 @@ func (s *Store) SetPinned(key Key, pinned bool) error {
 }
 
 func (s *Store) EvictionCandidates(cutoff time.Time, limit int) ([]Region, error) {
-	if limit < 1 {
-		return nil, errors.New("candidate limit must be positive")
+	return s.BoundedEvictionCandidates(cutoff, limit, 1<<63-1)
+}
+
+// BoundedEvictionCandidates excludes pending and retiring copies and limits
+// candidates by their indexed bundle size. The mover must still recheck them.
+func (s *Store) BoundedEvictionCandidates(cutoff time.Time, limit int, maxBytes int64) ([]Region, error) {
+	if limit < 1 || maxBytes < 8192 {
+		return nil, errors.New("positive candidate limit and at least 8192 bytes are required")
 	}
 	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at
-		FROM regions WHERE tier=1 AND state='ACTIVE' AND pinned=0 AND remote_ready=0 AND last_accessed>0 AND last_accessed<=? AND raw_bytes>=8192 AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-fA-F]*'
-		ORDER BY raw_bytes DESC, last_accessed ASC LIMIT ?`, unix(cutoff), limit)
+		FROM regions WHERE tier=1 AND state='ACTIVE' AND pinned=0 AND remote_ready=0 AND pending_ready=0
+		AND last_accessed>0 AND last_accessed<=? AND raw_bytes BETWEEN 8192 AND ?
+		AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-fA-F]*'
+		AND NOT EXISTS (SELECT 1 FROM remote_retirements x WHERE x.dimension=regions.dimension
+			AND x.region_x=regions.region_x AND x.region_z=regions.region_z)
+		ORDER BY last_accessed ASC, raw_bytes DESC, dimension, region_x, region_z LIMIT ?`, unix(cutoff), maxBytes, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -462,6 +644,28 @@ func (s *Store) EvictionCandidates(cutoff time.Time, limit int) ([]Region, error
 		result = append(result, region)
 	}
 	return result, rows.Err()
+}
+
+// LocalRegions lists active local markers for offline inventory reconciliation.
+func (s *Store) LocalRegions(dimension string) ([]Region, error) {
+	if err := validateKey(Key{Dimension: dimension}); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,filename,tier,state,pinned,remote_ready,pending_ready,raw_bytes,stored_bytes,sha256,stored_sha256,pending_bytes,pending_stored_sha256,last_accessed,last_modified,tier_changed_at
+		FROM regions WHERE dimension=? AND tier=1 AND state='ACTIVE' ORDER BY region_x,region_z`, dimension)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var regions []Region
+	for rows.Next() {
+		region, err := scanRegion(rows)
+		if err != nil {
+			return nil, err
+		}
+		regions = append(regions, region)
+	}
+	return regions, rows.Err()
 }
 
 // InFlightMoves returns every row that must be reconciled before the world
@@ -512,7 +716,8 @@ func (s *Store) BeginMove(key Key, destination Tier, at time.Time) error {
 	if destination == Drive {
 		sourceReady = 1
 	}
-	result, err := s.db.Exec(`UPDATE regions SET state=?,tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND remote_ready=? AND pending_ready=0 AND pending_bytes=0 AND raw_bytes>=8192 AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-fA-F]*'`,
+	result, err := s.db.Exec(`UPDATE regions SET state=?,tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND tier=? AND state=? AND pinned=0 AND remote_ready=? AND pending_ready=0 AND pending_bytes=0 AND raw_bytes>=8192 AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-fA-F]*'
+		AND NOT EXISTS (SELECT 1 FROM remote_retirements x WHERE x.dimension=regions.dimension AND x.region_x=regions.region_x AND x.region_z=regions.region_z)`,
 		next, unix(at), key.Dimension, key.RegionX, key.RegionZ, int(from), state, sourceReady)
 	return requireOne(result, err)
 }
@@ -562,6 +767,9 @@ func (s *Store) readyMove(key Key, destination Tier, storedBytes int64, sha256, 
 		return err
 	}
 	defer tx.Rollback()
+	if err := s.checkTier2Limits(tx, destination); err != nil {
+		return err
+	}
 	var reservedTier int
 	var reservedBytes int64
 	if err := tx.QueryRow(`SELECT tier,bytes FROM quota_reservations WHERE reservation_id=?`, reservationID).Scan(&reservedTier, &reservedBytes); err != nil {
@@ -692,9 +900,90 @@ func (s *Store) CommitRecall(key Key, rawBytes int64, sha256 string, at time.Tim
 	if rawBytes < 8192 || !validHash(sha256) {
 		return errors.New("raw size and SHA-256 are required")
 	}
-	result, err := s.db.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,pending_bytes=0,pending_stored_sha256='',tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
-		rawBytes, rawBytes, strings.ToLower(sha256), strings.ToLower(sha256), unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
-	return requireOne(result, err)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// The old copy remains on disk after recall. Keep its identity and charge
+	// until a separate cleanup confirms removal.
+	result, err := tx.Exec(`INSERT INTO remote_retirements(dimension,region_x,region_z,tier,stored_bytes,stored_sha256,created_at)
+		SELECT dimension,region_x,region_z,tier,stored_bytes,stored_sha256,? FROM regions
+		WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1'
+		AND tier IN (2,3) AND remote_ready=1 AND pending_ready=0 AND lower(sha256)=lower(?)
+		AND stored_bytes>0 AND length(stored_sha256)=64`, unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	result, err = tx.Exec(`UPDATE regions SET tier=1,state='ACTIVE',remote_ready=0,pending_ready=0,raw_bytes=?,stored_bytes=?,sha256=?,stored_sha256=?,pending_bytes=0,pending_stored_sha256='',last_accessed=MAX(last_accessed,?),tier_changed_at=? WHERE dimension=? AND region_x=? AND region_z=? AND state='RECALLING_T1' AND lower(sha256)=lower(?)`,
+		rawBytes, rawBytes, strings.ToLower(sha256), strings.ToLower(sha256), unix(at), unix(at), key.Dimension, key.RegionX, key.RegionZ, sha256)
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) Retirements() ([]Retirement, error) {
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z,tier,stored_bytes,stored_sha256,created_at
+		FROM remote_retirements ORDER BY created_at,dimension,region_x,region_z`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []Retirement
+	for rows.Next() {
+		var retirement Retirement
+		var tier int
+		var created int64
+		if err := rows.Scan(&retirement.Dimension, &retirement.RegionX, &retirement.RegionZ, &tier,
+			&retirement.StoredBytes, &retirement.StoredSHA256, &created); err != nil {
+			return nil, err
+		}
+		retirement.Tier, retirement.CreatedAt = Tier(tier), fromUnix(created)
+		result = append(result, retirement)
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) HasRetirement(key Key) (bool, error) {
+	if err := validateKey(key); err != nil {
+		return false, err
+	}
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM remote_retirements WHERE dimension=? AND region_x=? AND region_z=?)`,
+		key.Dimension, key.RegionX, key.RegionZ).Scan(&exists)
+	return exists, err
+}
+
+// CompleteRetirement is called only after the matching remote object has
+// been durably removed. Invalidate the quota sample until it is refreshed.
+func (s *Store) CompleteRetirement(retirement Retirement) error {
+	if err := validateKey(retirement.Key); err != nil {
+		return err
+	}
+	if (retirement.Tier != USA && retirement.Tier != Drive) ||
+		retirement.StoredBytes <= 0 || !validHash(retirement.StoredSHA256) {
+		return errors.New("invalid remote retirement")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`DELETE FROM remote_retirements WHERE dimension=? AND region_x=? AND region_z=?
+		AND tier=? AND stored_bytes=? AND stored_sha256=?
+		AND EXISTS (SELECT 1 FROM regions r WHERE r.dimension=remote_retirements.dimension
+		AND r.region_x=remote_retirements.region_x AND r.region_z=remote_retirements.region_z
+		AND r.tier=1 AND r.state='ACTIVE' AND r.remote_ready=0 AND r.pending_ready=0)`,
+		retirement.Dimension, retirement.RegionX, retirement.RegionZ, int(retirement.Tier),
+		retirement.StoredBytes, strings.ToLower(retirement.StoredSHA256))
+	if err := requireOne(result, err); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE tier_quota SET external_measured_at=0 WHERE tier=?`, int(retirement.Tier)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) AbortRecall(key Key, at time.Time) error {
@@ -711,7 +1000,8 @@ func (s *Store) TierUsage(tier Tier) (int64, error) {
 		return 0, errors.New("invalid tier")
 	}
 	var bytes int64
-	err := s.db.QueryRow(`SELECT COALESCE(SUM(stored_bytes),0) FROM regions WHERE tier=?`, int(tier)).Scan(&bytes)
+	err := s.db.QueryRow(`SELECT (SELECT COALESCE(SUM(stored_bytes),0) FROM regions WHERE tier=?)
+		+ (SELECT COALESCE(SUM(stored_bytes),0) FROM remote_retirements WHERE tier=?)`, int(tier), int(tier)).Scan(&bytes)
 	return bytes, err
 }
 
@@ -730,6 +1020,51 @@ type Reservation struct {
 	Tier      Tier
 	Bytes     int64
 	CreatedAt time.Time
+}
+
+func (s *Store) Reservations(tier Tier) ([]Reservation, error) {
+	if tier < India || tier > Drive {
+		return nil, errors.New("invalid reservation tier")
+	}
+	rows, err := s.db.Query(`SELECT reservation_id,bytes,created_at FROM quota_reservations WHERE tier=? ORDER BY reservation_id`, int(tier))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var reservations []Reservation
+	for rows.Next() {
+		r := Reservation{Tier: tier}
+		var created int64
+		if err := rows.Scan(&r.ID, &r.Bytes, &created); err != nil {
+			return nil, err
+		}
+		r.CreatedAt = fromUnix(created)
+		reservations = append(reservations, r)
+	}
+	return reservations, rows.Err()
+}
+
+// MatchRegionKeys scans keys without loading the entire region index into memory.
+func (s *Store) MatchRegionKeys(match func(Key) bool) ([]Key, error) {
+	if match == nil {
+		return nil, errors.New("region matcher is required")
+	}
+	rows, err := s.db.Query(`SELECT dimension,region_x,region_z FROM regions ORDER BY dimension,region_x,region_z`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var keys []Key
+	for rows.Next() {
+		var key Key
+		if err := rows.Scan(&key.Dimension, &key.RegionX, &key.RegionZ); err != nil {
+			return nil, err
+		}
+		if match(key) {
+			keys = append(keys, key)
+		}
+	}
+	return keys, rows.Err()
 }
 
 func (s *Store) GetReservation(id string) (Reservation, error) {
@@ -756,8 +1091,8 @@ func (s *Store) ConfigureQuota(tier Tier, hardLimit, highWater, observedBytes in
 	if tier < India || tier > Drive || hardLimit <= 0 || highWater < 0 || highWater > hardLimit || observedBytes < 0 {
 		return errors.New("invalid quota configuration or observed usage")
 	}
-	if tier == USA && (hardLimit != Tier2HardLimit || highWater != Tier2HighWater) {
-		return errors.New("Tier 2 quota must use the configured hard limit and high-water mark")
+	if err := validateTier2Limits(tier, hardLimit, highWater, s.tier2Limits); err != nil {
+		return err
 	}
 	if tier == Drive && (hardLimit != Tier3HardLimit || highWater != Tier3HardLimit) {
 		return errors.New("Tier 3 quota must use the configured 3 TB hard limit")
@@ -905,6 +1240,9 @@ func (s *Store) TryReserve(tier Tier, id string, bytes int64, critical bool, at 
 		return err
 	}
 	defer tx.Rollback()
+	if err := s.checkTier2Limits(tx, tier); err != nil {
+		return err
+	}
 	if tier == USA || tier == Drive {
 		var measuredAt int64
 		if err := tx.QueryRow(`SELECT external_measured_at FROM tier_quota WHERE tier=?`, int(tier)).Scan(&measuredAt); err != nil {
@@ -966,6 +1304,9 @@ func (s *Store) CommitReservation(id string, actualBytes int64) error {
 	}
 	if actualBytes > reserved {
 		return ErrHardLimit
+	}
+	if err := s.checkTier2Limits(tx, Tier(tier)); err != nil {
+		return err
 	}
 	result, err := tx.Exec(`UPDATE tier_quota SET used_bytes=used_bytes+?,reserved_bytes=reserved_bytes-? WHERE tier=? AND reserved_bytes>=? AND used_bytes+external_bytes+(reserved_bytes-?)+?<=hard_limit`, actualBytes, reserved, tier, reserved, reserved, actualBytes)
 	if err != nil {

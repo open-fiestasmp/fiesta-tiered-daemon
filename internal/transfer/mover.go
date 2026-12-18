@@ -6,7 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"os"
+	"io"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -16,13 +16,16 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/eviction"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 )
 
 var ErrNotIdle = errors.New("region did not pass the held eviction gate")
 
 type Index interface {
+	Tier2Limits() index.Tier2Limits
 	Get(index.Key) (index.Region, error)
+	HasRetirement(index.Key) (bool, error)
 	Manifest(index.Key) ([]index.BundleFile, error)
 	ReplaceManifest(index.Key, []index.BundleFile) error
 	GetQuota(index.Tier) (index.Quota, error)
@@ -39,6 +42,20 @@ type Tier2Store interface {
 	Put(context.Context, string, index.Key) (objectstore.Manifest, error)
 	Verify(context.Context, index.Key, string) (objectstore.Manifest, error)
 	RemoveVerified(context.Context, index.Key, string) error
+	HoldVerified(context.Context, localspace.Reference) (localspace.SourceLease, error)
+}
+
+func holdTier2(ctx context.Context, store Tier2Store, key index.Key, hash string) (io.Closer, error) {
+	lease, err := store.HoldVerified(ctx, localspace.Reference{
+		Source: "tier2", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ, BundleSHA256: hash,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("hold verified Tier 2 source: %w", err)
+	}
+	if lease == nil {
+		return nil, errors.New("Tier 2 store returned no source lease")
+	}
+	return lease, nil
 }
 
 type Guard interface {
@@ -66,11 +83,14 @@ type Mover struct {
 	Index   Index
 	Tier2   Tier2Store
 	Guard   Guard
+	Offline OfflineGuard
 	Source  SourceRemover
 	IdleTTL time.Duration
-	Now     func() time.Time
-	locksMu sync.Mutex
-	locks   map[index.Key]*keyLock
+	// MaxBytes bounds source scans when positive.
+	MaxBytes int64
+	Now      func() time.Time
+	locksMu  sync.Mutex
+	locks    map[index.Key]*keyLock
 }
 
 type keyLock struct {
@@ -93,6 +113,9 @@ type Result struct {
 func (m *Mover) Move(ctx context.Context, dimensionRoot string, key index.Key) (Result, error) {
 	if m.Index == nil || m.Tier2 == nil || m.Guard == nil || m.Source == nil || !filepath.IsAbs(dimensionRoot) {
 		return Result{}, errors.New("index, Tier 2 store, held safety guard, source remover, and absolute dimension root are required")
+	}
+	if m.MaxBytes < 0 {
+		return Result{}, errors.New("region bundle limit cannot be negative")
 	}
 	if key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
 		return Result{}, errors.New("invalid region dimension")
@@ -121,7 +144,14 @@ func (m *Mover) moveActive(ctx context.Context, root string, region index.Region
 		return Result{}, errors.New("region is not an unpinned active Tier 1 source")
 	}
 	key := region.Key
-	files, err := bundle.ScanRegion(ctx, root, key)
+	retiring, err := m.Index.HasRetirement(key)
+	if err != nil {
+		return Result{}, err
+	}
+	if retiring {
+		return Result{}, errors.New("previous Tier 2 copy is awaiting guarded retirement")
+	}
+	files, err := m.scanSource(ctx, root, key)
 	if err != nil {
 		return Result{}, err
 	}
@@ -145,15 +175,9 @@ func (m *Mover) moveActive(ctx context.Context, root string, region index.Region
 		oldObject, verifyErr := m.Tier2.Verify(ctx, key, region.SHA256)
 		if verifyErr == nil {
 			if !sameObjectFiles(oldObject, files) || reservation.Bytes < bytes {
-				if err := m.Tier2.RemoveVerified(ctx, key, region.SHA256); err != nil {
-					return Result{}, fmt.Errorf("remove stale unreferenced Tier 2 copy: %w", err)
-				}
-				if err := m.Index.ReleaseReservation(reservationID); err != nil {
-					return Result{}, err
-				}
-				hasReservation = false
+				return Result{}, errors.New("existing Tier 2 copy or reservation differs from the current source; review before cleanup")
 			}
-		} else if !errors.Is(verifyErr, os.ErrNotExist) {
+		} else if !errors.Is(verifyErr, objectstore.ErrObjectAbsent) {
 			return Result{}, fmt.Errorf("inspect existing Tier 2 copy: %w", verifyErr)
 		} else if reservation.Bytes < bytes {
 			if err := m.Index.ReleaseReservation(reservationID); err != nil {
@@ -194,10 +218,10 @@ func (m *Mover) moveActive(ctx context.Context, root string, region index.Region
 	}
 	verified, err := m.Tier2.Verify(ctx, key, region.SHA256)
 	if err != nil {
-		return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, fmt.Errorf("verify Tier 2 bundle: %w", err))
+		return Result{}, fmt.Errorf("verify Tier 2 bundle; reservation retained: %w", err)
 	}
 	if !sameObjectManifest(stored, verified) || !sameObjectFiles(verified, files) || stored.RawBytes != bytes {
-		return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, errors.New("Tier 2 copy does not match the stable Tier 1 bundle"))
+		return Result{}, errors.New("Tier 2 copy does not match the stable Tier 1 bundle; reservation retained")
 	}
 	return m.finalize(ctx, root, region, files, verified, reservation, true)
 }
@@ -211,10 +235,19 @@ func (m *Mover) resumeMove(ctx context.Context, root string, region index.Region
 	if len(files) == 0 {
 		return Result{}, errors.New("in-progress transfer has no durable bundle manifest")
 	}
+	if m.MaxBytes > 0 {
+		size, err := bundleBytes(files)
+		if err != nil {
+			return Result{}, err
+		}
+		if size > m.MaxBytes {
+			return Result{}, bundle.ErrRegionTooLarge
+		}
+	}
 	if region.PendingReady {
 		return m.resumeReady(ctx, root, region, files)
 	}
-	currentFiles, err := bundle.ScanRegion(ctx, root, key)
+	currentFiles, err := m.scanSource(ctx, root, key)
 	if err != nil {
 		return Result{}, fmt.Errorf("read Tier 1 source while resuming: %w", err)
 	}
@@ -243,7 +276,7 @@ func (m *Mover) resumeMove(ctx context.Context, root string, region index.Region
 		return Result{}, errors.New("in-progress transfer reservation is smaller than its source bundle")
 	}
 	stored, err := m.Tier2.Verify(ctx, key, region.SHA256)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, objectstore.ErrObjectAbsent) {
 		stored, err = m.Tier2.Put(ctx, root, key)
 		if err == nil {
 			stored, err = m.Tier2.Verify(ctx, key, region.SHA256)
@@ -261,7 +294,7 @@ func (m *Mover) resumeMove(ctx context.Context, root string, region index.Region
 	return m.finalize(ctx, root, region, files, stored, reservation, false)
 }
 
-func (m *Mover) resumeReady(ctx context.Context, root string, region index.Region, files []index.BundleFile) (Result, error) {
+func (m *Mover) resumeReady(ctx context.Context, root string, region index.Region, files []index.BundleFile) (result Result, err error) {
 	key := region.Key
 	verified, err := m.Tier2.Verify(ctx, key, region.PendingStoredSHA256)
 	if err != nil {
@@ -270,6 +303,11 @@ func (m *Mover) resumeReady(ctx context.Context, root string, region index.Regio
 	if !sameObjectFiles(verified, files) || verified.RawBytes != region.PendingBytes {
 		return Result{}, errors.New("pending Tier 2 bundle differs from the durable index manifest")
 	}
+	lease, err := holdTier2(ctx, m.Tier2, key, region.PendingStoredSHA256)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { err = errors.Join(err, lease.Close()) }()
 	paths, err := absolutePaths(root, files)
 	if err != nil {
 		return Result{}, err
@@ -281,13 +319,21 @@ func (m *Mover) resumeReady(ctx context.Context, root string, region index.Regio
 	if permit == nil {
 		return Result{}, errors.New("recovery gate returned no permit")
 	}
-	defer permit.Close()
+	defer func() { err = errors.Join(err, permit.Close()) }()
 	evidence, err := permit.Snapshot(ctx)
 	if err != nil {
 		return Result{}, fmt.Errorf("collect recovery evidence: %w", err)
 	}
+	if err := verifyRemoteQuota(m.Tier2, evidence, m.now(), m.Index.Tier2Limits()); err != nil {
+		return Result{}, err
+	}
+	current, err := m.Index.Get(key)
+	if err != nil {
+		return Result{}, err
+	}
 	evidence.Now = m.now()
-	decision := eviction.EvaluateReadyRemoval(key, paths, evidence)
+	evidence.IdleTTL = m.idleTTL()
+	decision := eviction.EvaluateReadyRemoval(key, paths, current.LastAccessed, evidence)
 	if !decision.Eligible {
 		return Result{}, fmt.Errorf("%w: %s", ErrNotIdle, strings.Join(decision.Reasons, "; "))
 	}
@@ -300,46 +346,80 @@ func (m *Mover) resumeReady(ctx context.Context, root string, region index.Regio
 	return Result{State: index.Warm, StoredBytes: verified.RawBytes, BundleHash: verified.BundleSHA256, Recovered: true}, nil
 }
 
-func (m *Mover) finalize(ctx context.Context, root string, region index.Region, expectedFiles []index.BundleFile, stored objectstore.Manifest, reservation index.Reservation, begin bool) (Result, error) {
+func (m *Mover) finalize(ctx context.Context, root string, region index.Region, expectedFiles []index.BundleFile, stored objectstore.Manifest, reservation index.Reservation, begin bool) (result Result, err error) {
 	key := region.Key
+	lease, err := holdTier2(ctx, m.Tier2, key, stored.BundleSHA256)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { err = errors.Join(err, lease.Close()) }()
 	paths, err := absolutePaths(root, expectedFiles)
 	if err != nil {
-		return Result{}, m.abandonIfActive(ctx, key, region.SHA256, reservation.ID, nil, err)
+		return Result{}, fmt.Errorf("prepare eviction paths; reservation retained: %w", err)
 	}
 	permit, err := m.Guard.Acquire(ctx, key, paths)
 	if err != nil {
-		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, fmt.Errorf("acquire final eviction gate: %w", err))
-		}
-		return Result{}, fmt.Errorf("acquire final eviction gate: %w", err)
+		return Result{}, fmt.Errorf("acquire final eviction gate; reservation retained: %w", err)
 	}
 	if permit == nil {
-		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, errors.New("eviction gate returned no permit"))
-		}
-		return Result{}, errors.New("eviction gate returned no permit")
+		return Result{}, errors.New("eviction gate returned no permit; reservation retained")
 	}
-	defer permit.Close()
+	closed := false
+	release := func() error {
+		if closed {
+			return nil
+		}
+		closed = true
+		return permit.Close()
+	}
+	defer func() { err = errors.Join(err, release()) }()
+	// Leave unpublished copies for offline recovery. Remote cleanup may block
+	// while the player, Paper, FUSE and Chunky barriers are held.
+	abandon := func(cause error) error {
+		if closeErr := release(); closeErr != nil {
+			return errors.Join(cause, fmt.Errorf("release eviction gate; reservation retained: %w", closeErr))
+		}
+		return fmt.Errorf("unpublished copy and reservation retained for offline recovery: %w", cause)
+	}
 	evidence, err := permit.Snapshot(ctx)
 	if err != nil {
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, fmt.Errorf("collect final eviction evidence: %w", err))
+			return Result{}, abandon(fmt.Errorf("collect final eviction evidence: %w", err))
 		}
 		return Result{}, fmt.Errorf("collect final eviction evidence: %w", err)
 	}
-	currentFiles, err := bundle.ScanRegion(ctx, root, key)
+	currentFiles, err := m.scanSource(ctx, root, key)
 	if err != nil {
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, fmt.Errorf("rescan source under eviction gate: %w", err))
+			return Result{}, abandon(fmt.Errorf("rescan source under eviction gate: %w", err))
 		}
 		return Result{}, fmt.Errorf("rescan source under eviction gate: %w", err)
 	}
 	if !sameBundleFiles(currentFiles, expectedFiles) || !sameObjectFiles(stored, currentFiles) {
 		cause := errors.New("Tier 1 bundle changed while Tier 2 was being staged")
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, currentFiles, cause)
+			return Result{}, abandon(cause)
 		}
 		return Result{}, cause
+	}
+	latest, err := permit.Snapshot(ctx)
+	if err != nil {
+		if begin {
+			return Result{}, abandon(fmt.Errorf("refresh Paper access history: %w", err))
+		}
+		return Result{}, fmt.Errorf("refresh Paper access history: %w", err)
+	}
+	// Keep the descriptor observation that preceded the source scan. The second
+	// snapshot refreshes access history and can only add open handles.
+	latest.FDScanAt = evidence.FDScanAt
+	latest.FDScanVerified = latest.FDScanVerified && evidence.FDScanVerified
+	latest.OpenFDPaths = append(latest.OpenFDPaths, evidence.OpenFDPaths...)
+	evidence = latest
+	if err := verifyRemoteQuota(m.Tier2, evidence, m.now(), m.Index.Tier2Limits()); err != nil {
+		if begin {
+			return Result{}, abandon(err)
+		}
+		return Result{}, err
 	}
 	current, err := m.Index.Get(key)
 	if err != nil {
@@ -356,7 +436,7 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 	quota, err := m.Index.GetQuota(index.USA)
 	if err != nil {
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, err)
+			return Result{}, abandon(err)
 		}
 		return Result{}, err
 	}
@@ -364,40 +444,47 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 		return Result{}, errors.New("Tier 2 reservation is absent from the shared quota index")
 	}
 	evidence.Now = now
-	evidence.QuotaMeasuredAt = quota.ExternalMeasuredAt
-	evidence.QuotaVerified = fresh(now, quota.ExternalMeasuredAt)
+	// The held OS proof covers the entire account and was collected after
+	// staging. A pre-transfer index sample may have expired during a slow
+	// upload. Keep the larger usage figure and all other reservations.
+	evidence.QuotaMeasuredAt = evidence.OSQuota.MeasuredAt()
+	evidence.QuotaVerified = fresh(now, evidence.QuotaMeasuredAt)
 	evidence.Tier2UsedBytes = quota.UsedBytes
+	if used := evidence.OSQuota.UsedBytes(); used > evidence.Tier2UsedBytes {
+		evidence.Tier2UsedBytes = used
+	}
 	evidence.Tier2ReservedBytes = quota.ReservedBytes - reservation.Bytes
-	evidence.GitStagingBytes = quota.ExternalBytes
+	evidence.ExternalBytes = quota.ExternalBytes
+	if external := evidence.OSQuota.ExternalBytes(); external > evidence.ExternalBytes {
+		evidence.ExternalBytes = external
+	}
 	evidence.Tier2HardLimit = quota.HardLimit
 	evidence.Tier2HighWater = quota.HighWater
+	evidence.ConfiguredTier2Limit = m.Index.Tier2Limits().Hard
 	candidate := makeCandidate(key, current.LastAccessed, current.Pinned, currentFiles, paths, now)
-	idleTTL := m.IdleTTL
-	if idleTTL <= 0 {
-		idleTTL = 4 * time.Hour
-	}
+	idleTTL := m.idleTTL()
 	evidence.IdleTTL = idleTTL
 	decision := eviction.Evaluate(candidate, evidence)
 	if !decision.Eligible {
 		cause := fmt.Errorf("%w: %s", ErrNotIdle, strings.Join(decision.Reasons, "; "))
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, cause)
+			return Result{}, abandon(cause)
 		}
 		return Result{}, cause
 	}
 	if stored.RawBytes > reservation.Bytes || stored.BundleSHA256 != current.SHA256 {
 		cause := errors.New("verified Tier 2 object does not match the reserved source manifest")
 		if begin {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, cause)
+			return Result{}, abandon(cause)
 		}
 		return Result{}, cause
 	}
 	if begin {
 		if err := m.Index.ReplaceManifest(key, currentFiles); err != nil {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, err)
+			return Result{}, abandon(err)
 		}
 		if err := m.Index.BeginMove(key, index.USA, now); err != nil {
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, err)
+			return Result{}, abandon(err)
 		}
 	}
 	if err := m.Index.ReadyMoveIdle(key, index.USA, stored.RawBytes, stored.BundleSHA256, stored.BundleSHA256, reservation.ID, current.LastAccessed, now.Add(-idleTTL)); err != nil {
@@ -408,7 +495,7 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 					return Result{}, errors.Join(err, fmt.Errorf("roll back unready move: %w", abortErr))
 				}
 			}
-			return Result{}, m.abandonIfActive(ctx, key, stored.BundleSHA256, reservation.ID, nil, err)
+			return Result{}, abandon(err)
 		}
 		return Result{}, err
 	}
@@ -421,30 +508,18 @@ func (m *Mover) finalize(ctx context.Context, root string, region index.Region, 
 	return Result{State: index.Warm, StoredBytes: stored.RawBytes, BundleHash: stored.BundleSHA256, Recovered: !begin}, nil
 }
 
-func (m *Mover) abandonIfActive(ctx context.Context, key index.Key, hash, reservationID string, refreshedManifest []index.BundleFile, cause error) error {
-	region, err := m.Index.Get(key)
-	if err != nil {
-		return errors.Join(cause, fmt.Errorf("check source state before cleanup: %w", err))
+func (m *Mover) idleTTL() time.Duration {
+	if m.IdleTTL > 0 {
+		return m.IdleTTL
 	}
-	if region.Tier != index.India || region.State != index.Active || region.RemoteReady || region.PendingReady {
-		return cause
+	return 4 * time.Hour
+}
+
+func (m *Mover) scanSource(ctx context.Context, root string, key index.Key) ([]index.BundleFile, error) {
+	if m.MaxBytes > 0 {
+		return bundle.ScanRegionBounded(ctx, root, key, m.MaxBytes)
 	}
-	if validHash(hash) {
-		if err := m.Tier2.RemoveVerified(ctx, key, hash); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return errors.Join(cause, fmt.Errorf("verified Tier 2 cleanup failed; reservation retained: %w", err))
-		}
-	}
-	if reservationID != "" {
-		if err := m.Index.ReleaseReservation(reservationID); err != nil && !errors.Is(err, index.ErrNotFound) {
-			return errors.Join(cause, fmt.Errorf("release Tier 2 reservation: %w", err))
-		}
-	}
-	if len(refreshedManifest) > 0 {
-		if err := m.Index.ReplaceManifest(key, refreshedManifest); err != nil {
-			return errors.Join(cause, fmt.Errorf("refresh Tier 1 manifest after cleanup: %w", err))
-		}
-	}
-	return cause
+	return bundle.ScanRegion(ctx, root, key)
 }
 
 func makeCandidate(key index.Key, accessed time.Time, pinned bool, files []index.BundleFile, paths []string, scannedAt time.Time) eviction.Candidate {

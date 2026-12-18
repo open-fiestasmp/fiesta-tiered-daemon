@@ -21,6 +21,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
 )
 
@@ -130,7 +131,7 @@ func Pack(ctx context.Context, dimensionRoot, tempRoot, zstdBinary string, key i
 
 // Unpack validates the compressed-object hash, archive manifest, and every
 // region member before returning a prepared bundle for a caller to install.
-func Unpack(ctx context.Context, archivePath, stagingRoot, zstdBinary string, key index.Key, expectedArchiveHash, expectedBundleHash string, minFreeBytes uint64) (objectstore.Prepared, error) {
+func Unpack(ctx context.Context, archivePath, stagingRoot, zstdBinary string, key index.Key, expectedArchiveHash, expectedBundleHash string, ledger *localspace.Ledger) (result objectstore.Prepared, err error) {
 	if !filepath.IsAbs(archivePath) || !filepath.IsAbs(stagingRoot) || zstdBinary == "" || !validKey(key) || !validHash(expectedArchiveHash) || !validHash(expectedBundleHash) {
 		return objectstore.Prepared{}, errors.New("absolute paths, a valid region key, and trusted archive and bundle hashes are required")
 	}
@@ -158,19 +159,14 @@ func Unpack(ctx context.Context, archivePath, stagingRoot, zstdBinary string, ke
 	if !same {
 		return objectstore.Prepared{}, errors.New("Tier 3 archive and restore staging must share a filesystem for reserve accounting")
 	}
-	free, err := availableBytes(stagingRoot)
-	if err != nil {
-		return objectstore.Prepared{}, err
+	if ledger == nil {
+		return objectstore.Prepared{}, errors.New("local disk reserve ledger is required")
 	}
-	stage, err := os.MkdirTemp(stagingRoot, ".fiesta-tier3-restore-")
-	if err != nil {
-		return objectstore.Prepared{}, err
-	}
-	prepared := objectstore.Prepared{Path: stage}
+	var prepared objectstore.Prepared
 	complete := false
 	defer func() {
-		if !complete {
-			_ = prepared.Cleanup()
+		if !complete && prepared.Path != "" {
+			err = errors.Join(err, prepared.Cleanup())
 		}
 	}()
 	cmd := exec.CommandContext(ctx, zstdBinary, "-d", "-q", "-c", archivePath)
@@ -183,7 +179,7 @@ func Unpack(ctx context.Context, archivePath, stagingRoot, zstdBinary string, ke
 	if err := cmd.Start(); err != nil {
 		return objectstore.Prepared{}, err
 	}
-	readErr := readTar(ctx, stdout, stage, key, expectedBundleHash, free, minFreeBytes, &prepared)
+	readErr := readTar(ctx, stdout, stagingRoot, key, expectedBundleHash, ledger, &prepared)
 	if readErr != nil {
 		_ = stdout.Close()
 	}
@@ -254,7 +250,7 @@ func writeTar(ctx context.Context, output io.Writer, dimensionRoot string, key i
 	return writer.Close()
 }
 
-func readTar(ctx context.Context, input io.Reader, stage string, key index.Key, expectedBundleHash string, free, minFree uint64, prepared *objectstore.Prepared) error {
+func readTar(ctx context.Context, input io.Reader, stagingRoot string, key index.Key, expectedBundleHash string, ledger *localspace.Ledger, prepared *objectstore.Prepared) error {
 	reader := tar.NewReader(input)
 	header, err := reader.Next()
 	if err != nil {
@@ -283,10 +279,19 @@ func readTar(ctx context.Context, input io.Reader, stage string, key index.Key, 
 	if manifest.BundleSHA256 != strings.ToLower(expectedBundleHash) {
 		return errors.New("Tier 3 region manifest does not match the trusted bundle hash")
 	}
-	if uint64(manifest.RawBytes) > ^uint64(0)-minFree || free < uint64(manifest.RawBytes)+minFree {
-		return errors.New("local disk reserve blocks Tier 3 recall")
+	size, err := localspace.StageSize(manifest.RawBytes, len(manifest.Files))
+	if err != nil {
+		return err
 	}
-	prepared.Manifest = manifest
+	stage, err := ledger.NewStage(ctx, stagingRoot, size, localspace.Reference{
+		Source: "tier3", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ,
+		BundleSHA256: manifest.BundleSHA256,
+	})
+	if err != nil {
+		return err
+	}
+	*prepared = objectstore.NewPrepared(stage, manifest)
+
 	for _, item := range manifest.Files {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -298,7 +303,7 @@ func readTar(ctx context.Context, input io.Reader, stage string, key index.Key, 
 		if header.Name != item.Component+"/"+item.Filename || header.Typeflag != tar.TypeReg || header.Size != item.RawBytes || header.Size < 0 {
 			return errors.New("Tier 3 archive member does not match its manifest")
 		}
-		componentDir := filepath.Join(stage, item.Component)
+		componentDir := filepath.Join(prepared.Path, item.Component)
 		if err := os.Mkdir(componentDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
@@ -327,7 +332,7 @@ func readTar(ctx context.Context, input io.Reader, stage string, key index.Key, 
 	if _, err := reader.Next(); !errors.Is(err, io.EOF) {
 		return errors.New("Tier 3 archive contains unexpected trailing entries")
 	}
-	files, err := bundle.ScanRegion(ctx, stage, key)
+	files, err := bundle.ScanRegion(ctx, prepared.Path, key)
 	if err != nil {
 		return err
 	}
@@ -352,7 +357,7 @@ func readTar(ctx context.Context, input io.Reader, stage string, key index.Key, 
 		return errors.New("restored region bundle failed validation")
 	}
 	for _, item := range manifest.Files {
-		target := filepath.Join(stage, item.Component, item.Filename)
+		target := filepath.Join(prepared.Path, item.Component, item.Filename)
 		if err := os.Chmod(target, os.FileMode(item.Mode)&0777); err != nil {
 			return err
 		}

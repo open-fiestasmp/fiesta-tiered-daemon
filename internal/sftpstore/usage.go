@@ -9,6 +9,8 @@ import (
 	"path"
 	"strings"
 	"time"
+
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 )
 
 // Usage contains logical file sizes; FreeBytes is filesystem free space.
@@ -26,12 +28,29 @@ type usageObservation struct {
 }
 
 // MeasureAccountUsage measures the configured Tier 2 root separately from
-// other files under the Fiesta account root. It is a read-only logical-size
-// snapshot, not allocated-block usage or a quota; writers must still coordinate
-// with the index or an OS quota.
+// other files under the Fiesta account root. A dedicated volume instead uses
+// its enforced capacity, including filesystem overhead, and measures the
+// account's other allocated files without walking the mounted region store.
 func (s *Store) MeasureAccountUsage(ctx context.Context, accountRoot string) (Usage, error) {
 	if !path.IsAbs(s.root) || path.Clean(s.root) != s.root || !path.IsAbs(accountRoot) || path.Clean(accountRoot) != accountRoot || accountRoot == "/" || !withinOrEqual(accountRoot, s.root) {
 		return Usage{}, errors.New("clean account root must contain the Tier 2 root")
+	}
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		proof, err := osquota.CollectRemoteQuota(ctx, *s.quotaConfig, accountRoot, s.tier2Limits.Hard)
+		if err != nil {
+			return Usage{}, err
+		}
+		remote, err := s.connect(ctx)
+		if err != nil {
+			return Usage{}, err
+		}
+		defer remote.Close()
+		free, err := remote.FreeBytes(path.Dir(s.quotaConfig.QuotaVolumeImage))
+		if err != nil {
+			return Usage{}, fmt.Errorf("measure shared filesystem free space: %w", err)
+		}
+		return Usage{Tier2LogicalBytes: proof.UsedBytes(), ExternalLogicalBytes: proof.ExternalBytes(),
+			FreeBytes: free, MeasuredAt: proof.MeasuredAt()}, nil
 	}
 	remote, err := s.connect(ctx)
 	if err != nil {

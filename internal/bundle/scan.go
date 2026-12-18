@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -20,7 +21,208 @@ import (
 
 var components = []string{"region", "entities", "poi"}
 
+var ErrRegionTooLarge = errors.New("region bundle exceeds the requested limit")
+
+// Inventory records the canonical members of each region in a dimension.
+// Without a writer barrier it is only a hint. Recheck members under the barrier
+// before relying on the inventory.
+type Inventory struct {
+	root      string
+	dimension string
+	regions   map[index.Key]map[string][]string
+}
+
+func Discover(ctx context.Context, root, dimension string) (*Inventory, error) {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root ||
+		(dimension != "overworld" && dimension != "nether" && dimension != "end") {
+		return nil, errors.New("clean absolute dimension root and valid dimension are required")
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil || resolved != root {
+		return nil, errors.New("dimension root must not traverse symlinks")
+	}
+	inventory := &Inventory{root: root, dimension: dimension, regions: make(map[index.Key]map[string][]string)}
+	for _, component := range components {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		dir := filepath.Join(root, component)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) && component != "region" {
+			continue
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s must be a real directory", component)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			x, z, ok, err := FileRegion(entry.Name())
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				continue
+			}
+			if !entry.Type().IsRegular() {
+				return nil, fmt.Errorf("%s/%s is not a regular file", component, entry.Name())
+			}
+			key := index.Key{Dimension: dimension, RegionX: x, RegionZ: z}
+			if inventory.regions[key] == nil {
+				inventory.regions[key] = make(map[string][]string)
+			}
+			inventory.regions[key][component] = append(inventory.regions[key][component], entry.Name())
+		}
+	}
+	for key, members := range inventory.regions {
+		terrain := fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ)
+		found := false
+		for _, name := range members["region"] {
+			found = found || name == terrain
+		}
+		if !found {
+			return nil, fmt.Errorf("region %d,%d has sidecars without terrain", key.RegionX, key.RegionZ)
+		}
+	}
+	return inventory, nil
+}
+
+func (i *Inventory) Keys() []index.Key {
+	keys := make([]index.Key, 0, len(i.regions))
+	for key := range i.regions {
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(a, b int) bool {
+		if keys[a].RegionX == keys[b].RegionX {
+			return keys[a].RegionZ < keys[b].RegionZ
+		}
+		return keys[a].RegionX < keys[b].RegionX
+	})
+	return keys
+}
+
+// Paths returns the members observed during discovery without reading their
+// contents. The caller must recheck them under its writer barrier before use.
+func (i *Inventory) Paths(key index.Key) ([]string, error) {
+	members, ok := i.regions[key]
+	if !ok || key.Dimension != i.dimension {
+		return nil, errors.New("region is absent from inventory")
+	}
+	var paths []string
+	for _, component := range components {
+		for _, name := range members[component] {
+			paths = append(paths, filepath.Join(i.root, component, name))
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+// RegionPaths lists the current members of one region without reading data.
+// Callers must hold their writer barrier while relying on the result.
+func RegionPaths(root string, key index.Key) ([]string, error) {
+	if !filepath.IsAbs(root) || filepath.Clean(root) != root ||
+		(key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end") {
+		return nil, errors.New("clean absolute root and valid dimension are required")
+	}
+	resolved, err := filepath.EvalSymlinks(root)
+	if err != nil || resolved != root {
+		return nil, errors.New("dimension root must not traverse symlinks")
+	}
+	var paths []string
+	terrain := false
+	for _, component := range components {
+		dir := filepath.Join(root, component)
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) && component != "region" {
+			continue
+		}
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%s must be a real directory", component)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			member, err := IsRegionMember(entry.Name(), key)
+			if err != nil {
+				return nil, err
+			}
+			if !member {
+				continue
+			}
+			if !entry.Type().IsRegular() {
+				return nil, fmt.Errorf("%s/%s is not a regular file", component, entry.Name())
+			}
+			terrain = terrain || component == "region" && entry.Name() == fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ)
+			paths = append(paths, filepath.Join(dir, entry.Name()))
+		}
+	}
+	if !terrain {
+		return nil, errors.New("terrain region file is missing")
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+// Scan hashes the discovered members and checks their external chunk references.
+func (i *Inventory) Scan(ctx context.Context, key index.Key) ([]index.BundleFile, error) {
+	members, ok := i.regions[key]
+	if !ok || key.Dimension != i.dimension {
+		return nil, errors.New("region is absent from inventory")
+	}
+	terrain := fmt.Sprintf("r.%d.%d.mca", key.RegionX, key.RegionZ)
+	found := false
+	for _, name := range members["region"] {
+		found = found || name == terrain
+	}
+	if !found {
+		return nil, errors.New("region has sidecars without terrain")
+	}
+	var files []index.BundleFile
+	for _, component := range components {
+		names := make(map[string]bool, len(members[component]))
+		for _, name := range members[component] {
+			names[name] = true
+		}
+		for _, name := range members[component] {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			file, refs, err := hashStableFile(ctx, filepath.Join(i.root, component), component, name, key, 0)
+			if err != nil {
+				return nil, err
+			}
+			for _, ref := range refs {
+				if !names[ref] {
+					return nil, fmt.Errorf("region file references missing oversized chunk %s/%s", component, ref)
+				}
+			}
+			files = append(files, file)
+		}
+	}
+	return files, nil
+}
+
 func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]index.BundleFile, error) {
+	return scanRegion(ctx, dimensionRoot, key, 0)
+}
+
+// ScanRegionBounded checks the remaining byte budget before reading each member.
+func ScanRegionBounded(ctx context.Context, dimensionRoot string, key index.Key, maxBytes int64) ([]index.BundleFile, error) {
+	if maxBytes <= 0 {
+		return nil, errors.New("positive region bundle limit required")
+	}
+	return scanRegion(ctx, dimensionRoot, key, maxBytes)
+}
+
+func scanRegion(ctx context.Context, dimensionRoot string, key index.Key, maxBytes int64) ([]index.BundleFile, error) {
 	if !filepath.IsAbs(dimensionRoot) || key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
 		return nil, errors.New("absolute dimension root and valid dimension are required")
 	}
@@ -33,6 +235,7 @@ func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]ind
 	}
 
 	var files []index.BundleFile
+	remaining := maxBytes
 	for _, component := range components {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -62,16 +265,22 @@ func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]ind
 		var externalRefs []string
 		terrainFound := false
 		for _, entry := range entries {
-			x, z, matches, err := fileRegion(entry.Name())
+			x, z, matches, err := FileRegion(entry.Name())
 			if err != nil {
 				return nil, err
 			}
 			if !matches || x != key.RegionX || z != key.RegionZ {
 				continue
 			}
-			file, refs, err := hashStableFile(ctx, dir, component, entry.Name(), key)
+			if maxBytes > 0 && remaining == 0 {
+				return nil, ErrRegionTooLarge
+			}
+			file, refs, err := hashStableFile(ctx, dir, component, entry.Name(), key, remaining)
 			if err != nil {
 				return nil, err
+			}
+			if maxBytes > 0 {
+				remaining -= file.RawBytes
 			}
 			files = append(files, file)
 			externalRefs = append(externalRefs, refs...)
@@ -91,7 +300,8 @@ func ScanRegion(ctx context.Context, dimensionRoot string, key index.Key) ([]ind
 	return files, nil
 }
 
-func fileRegion(name string) (int64, int64, bool, error) {
+// FileRegion returns the region containing a canonical region or external chunk file.
+func FileRegion(name string) (int64, int64, bool, error) {
 	if strings.HasPrefix(name, "r.") && strings.HasSuffix(name, ".mca") {
 		parts := strings.Split(name[:len(name)-4], ".")
 		if len(parts) != 3 {
@@ -132,13 +342,13 @@ func IsRegionMember(name string, key index.Key) (bool, error) {
 	if key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
 		return false, errors.New("invalid region dimension")
 	}
-	x, z, matches, err := fileRegion(name)
+	x, z, matches, err := FileRegion(name)
 	return matches && x == key.RegionX && z == key.RegionZ, err
 }
 
-func hashStableFile(ctx context.Context, dir, component, name string, key index.Key) (index.BundleFile, []string, error) {
+func hashStableFile(ctx context.Context, dir, component, name string, key index.Key, maxBytes int64) (index.BundleFile, []string, error) {
 	path := filepath.Join(dir, name)
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW, 0)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return index.BundleFile{}, nil, err
 	}
@@ -150,6 +360,9 @@ func hashStableFile(ctx context.Context, dir, component, name string, key index.
 	}
 	if before.Mode&syscall.S_IFMT != syscall.S_IFREG || before.Size <= 0 {
 		return index.BundleFile{}, nil, errors.New("bundle members must be non-empty regular files")
+	}
+	if maxBytes > 0 && before.Size > maxBytes {
+		return index.BundleFile{}, nil, ErrRegionTooLarge
 	}
 	if strings.HasSuffix(name, ".mca") && before.Size < 8192 {
 		return index.BundleFile{}, nil, errors.New("region files smaller than their 8192-byte header are rejected")
@@ -163,13 +376,16 @@ func hashStableFile(ctx context.Context, dir, component, name string, key index.
 	}
 	hash := sha256.New()
 	buffer := make([]byte, 1<<20)
+	reader := io.LimitReader(file, before.Size)
+	var readBytes int64
 	for {
 		if err := ctx.Err(); err != nil {
 			return index.BundleFile{}, nil, err
 		}
-		count, err := file.Read(buffer)
+		count, err := reader.Read(buffer)
 		if count > 0 {
 			_, _ = hash.Write(buffer[:count])
+			readBytes += int64(count)
 		}
 		if errors.Is(err, io.EOF) {
 			break
@@ -182,7 +398,7 @@ func hashStableFile(ctx context.Context, dir, component, name string, key index.
 	if err := syscall.Fstat(fd, &after); err != nil {
 		return index.BundleFile{}, nil, err
 	}
-	if before.Dev != after.Dev || before.Ino != after.Ino || before.Size != after.Size ||
+	if readBytes != before.Size || before.Dev != after.Dev || before.Ino != after.Ino || before.Size != after.Size ||
 		before.Mtim != after.Mtim || before.Ctim != after.Ctim {
 		return index.BundleFile{}, nil, errors.New("bundle member changed while it was being hashed")
 	}

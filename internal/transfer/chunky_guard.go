@@ -30,7 +30,10 @@ func (g *ChunkyGuard) Acquire(ctx context.Context, key index.Key, paths []string
 	}
 	permit, err := g.Base.Acquire(ctx, key, paths)
 	if err != nil {
-		return nil, errors.Join(err, lease.Close())
+		if closeErr := lease.Close(); closeErr != nil {
+			return nil, fmt.Errorf("release Chunky barrier: %w (base guard: %v)", closeErr, err)
+		}
+		return nil, err
 	}
 	if permit == nil {
 		return nil, errors.Join(errors.New("player/FUSE guard returned no permit"), lease.Close())
