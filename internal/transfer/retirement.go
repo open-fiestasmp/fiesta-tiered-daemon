@@ -15,6 +15,7 @@ import (
 
 type RetirementIndex interface {
 	Get(index.Key) (index.Region, error)
+	Tier2Limits() index.Tier2Limits
 	Retirements() ([]index.Retirement, error)
 	CompleteRetirement(index.Retirement) error
 }
@@ -23,15 +24,17 @@ type RetirementIndex interface {
 // local copy under the same writer barriers used for eviction. All writers
 // and cleanup calls must share those barriers.
 type Retirer struct {
-	Index   RetirementIndex
-	Store   Tier2Store
-	Guard   Guard
-	IdleTTL time.Duration
-	mu      sync.Mutex
+	Index    RetirementIndex
+	Store    Tier2Store
+	Guard    Guard
+	IdleTTL  time.Duration
+	MaxBytes int64
+	mu       sync.Mutex
 }
 
 func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retirement) (err error) {
-	if r == nil || r.Index == nil || r.Store == nil || r.Guard == nil || requested.Tier != index.USA {
+	if r == nil || r.Index == nil || r.Store == nil || r.Guard == nil || requested.Tier != index.USA ||
+		r.MaxBytes < 0 || (r.MaxBytes > 0 && requested.StoredBytes > r.MaxBytes) {
 		return errors.New("Tier 2 retirement requires an index, store and held guard")
 	}
 	r.mu.Lock()
@@ -61,7 +64,13 @@ func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retir
 	if !found {
 		return index.ErrConflict
 	}
-	files, err := bundle.ScanRegion(ctx, root, requested.Key)
+	scan := func() ([]index.BundleFile, error) {
+		if r.MaxBytes > 0 {
+			return bundle.ScanRegionBounded(ctx, root, requested.Key, r.MaxBytes)
+		}
+		return bundle.ScanRegion(ctx, root, requested.Key)
+	}
+	files, err := scan()
 	if err != nil {
 		return err
 	}
@@ -78,7 +87,11 @@ func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retir
 	}
 	defer func() { err = errors.Join(err, permit.Close()) }()
 	// The local copy may have changed while the barriers were being acquired.
-	currentFiles, err := bundle.ScanRegion(ctx, root, requested.Key)
+	current, err = r.Index.Get(requested.Key)
+	if err != nil || current.Tier != index.India || current.State != index.Active || current.RemoteReady || current.PendingReady {
+		return errors.Join(index.ErrConflict, err)
+	}
+	currentFiles, err := scan()
 	if err != nil {
 		return fmt.Errorf("verify local retirement copy: %w", err)
 	}
@@ -90,6 +103,9 @@ func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retir
 		return err
 	}
 	evidence.Now = time.Now()
+	if err := verifyRemoteQuota(r.Store, evidence, evidence.Now, r.Index.Tier2Limits()); err != nil {
+		return err
+	}
 	evidence.IdleTTL = r.IdleTTL
 	if evidence.IdleTTL <= 0 {
 		evidence.IdleTTL = 4 * time.Hour

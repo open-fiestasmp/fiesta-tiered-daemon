@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 	"io"
 	"os"
 	"path/filepath"
@@ -23,9 +22,11 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/recall"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/regionfs"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/startup"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
 )
 
@@ -494,15 +495,19 @@ func TestRecallRetainsRemoteCopyAndBlocksNewMove(t *testing.T) {
 	}
 }
 
-type retirementGuard struct{ deny bool }
+type retirementGuard struct {
+	deny  bool
+	proof osquota.Proof
+}
 
 func (g retirementGuard) Acquire(context.Context, index.Key, []string) (transfer.Permit, error) {
-	return retirementPermit{deny: g.deny, at: time.Now()}, nil
+	return retirementPermit{deny: g.deny, proof: g.proof, at: time.Now()}, nil
 }
 
 type retirementPermit struct {
-	deny bool
-	at   time.Time
+	deny  bool
+	proof osquota.Proof
+	at    time.Time
 }
 
 func (p retirementPermit) Snapshot(context.Context) (eviction.Evidence, error) {
@@ -514,6 +519,7 @@ func (p retirementPermit) Snapshot(context.Context) (eviction.Evidence, error) {
 		PlayerSnapshotAt: now, PlayerSnapshotVerified: true,
 		EvictionGateAt: p.at, EvictionGateHeld: true, FDScanAt: now, FDScanVerified: true,
 		ChunkyBarrierAt: p.at, ChunkyBarrierHeld: true,
+		OSQuota: p.proof, OSQuotaPath: p.proof.Path(),
 	}, nil
 }
 
@@ -521,7 +527,23 @@ func (retirementPermit) Close() error { return nil }
 
 type lostRemovalAck struct {
 	*objectstore.Store
-	fail bool
+	authority string
+	root      string
+	fail      bool
+}
+
+func (s *lostRemovalAck) RemoteLocation() (string, string, string) {
+	return s.authority, s.root, "/srv/fiesta"
+}
+
+func retirementFixture(t *testing.T, f *fixture) (*lostRemovalAck, retirementGuard) {
+	t.Helper()
+	config := testutil.QuotaServer(t, "/srv/fiesta", index.Tier2HardLimit)
+	proof, err := osquota.CollectRemoteBtrfsSimpleQuota(context.Background(), config, "/srv/fiesta", index.Tier2HardLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &lostRemovalAck{Store: f.store, authority: config.Authority(), root: config.Root}, retirementGuard{proof: proof}
 }
 
 func (s *lostRemovalAck) RemoveVerified(ctx context.Context, key index.Key, hash string) error {
@@ -543,15 +565,18 @@ func TestRetirementRequiresGuardAndRecoversLostAcknowledgement(t *testing.T) {
 	if err != nil || len(records) != 1 {
 		t.Fatalf("retirements: %v, %v", records, err)
 	}
-	source := &lostRemovalAck{Store: f.store, fail: true}
-	retirer := &transfer.Retirer{Index: f.db, Store: source, Guard: retirementGuard{deny: true}, IdleTTL: time.Nanosecond}
+	source, guard := retirementFixture(t, f)
+	source.fail = true
+	guard.deny = true
+	retirer := &transfer.Retirer{Index: f.db, Store: source, Guard: guard, IdleTTL: time.Nanosecond}
 	if err := retirer.Retire(ctx, f.root, records[0]); err == nil {
 		t.Fatal("unguarded retirement succeeded")
 	}
 	if _, err := f.store.Verify(ctx, f.key, records[0].StoredSHA256); err != nil {
 		t.Fatalf("guard denial removed source: %v", err)
 	}
-	retirer.Guard = retirementGuard{}
+	guard.deny = false
+	retirer.Guard = guard
 	if err := retirer.Retire(ctx, f.root, records[0]); err == nil {
 		t.Fatal("lost acknowledgement was ignored")
 	}
@@ -585,7 +610,8 @@ func TestRetirementPreservesChangedLocalAndRemoteCopies(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(f.root, "entities", "r.-1.-1.mca"), make([]byte, 9000), 0600); err != nil {
 		t.Fatal(err)
 	}
-	retirer := &transfer.Retirer{Index: f.db, Store: f.store, Guard: retirementGuard{}, IdleTTL: time.Nanosecond}
+	source, guard := retirementFixture(t, f)
+	retirer := &transfer.Retirer{Index: f.db, Store: source, Guard: guard, IdleTTL: time.Nanosecond}
 	if err := retirer.Retire(ctx, f.root, records[0]); err == nil {
 		t.Fatal("changed local copy allowed retirement")
 	}
