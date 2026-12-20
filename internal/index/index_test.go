@@ -322,6 +322,29 @@ func TestBoundedCandidatesExcludePendingAndRetiringCopies(t *testing.T) {
 	}
 }
 
+func TestGetRetirementReturnsOnlyTheRequestedRegion(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now().UTC()
+	for x := int64(1); x <= 2; x++ {
+		_, err := store.db.Exec(`INSERT INTO remote_retirements VALUES('overworld',?,0,2,8192,?,?)`, x, testHash, unix(now))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := Key{Dimension: "overworld", RegionX: 2}
+	record, err := store.GetRetirement(key)
+	if err != nil || record.Key != key || record.Tier != USA || record.StoredBytes != 8192 ||
+		record.StoredSHA256 != testHash || !record.CreatedAt.Equal(now) {
+		t.Fatalf("retirement = %+v, %v", record, err)
+	}
+	if _, err := store.GetRetirement(Key{Dimension: "overworld", RegionX: 3}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing retirement = %v", err)
+	}
+	if _, err := store.GetRetirement(Key{Dimension: "invalid"}); err == nil {
+		t.Fatal("accepted invalid dimension")
+	}
+}
+
 func TestTierTransitionsAreConditionalAndPreserveHash(t *testing.T) {
 	store := openTestStore(t)
 	region := testRegion(4, -2, 16384)

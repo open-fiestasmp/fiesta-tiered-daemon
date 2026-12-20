@@ -16,7 +16,7 @@ import (
 type RetirementIndex interface {
 	Get(index.Key) (index.Region, error)
 	Tier2Limits() index.Tier2Limits
-	Retirements() ([]index.Retirement, error)
+	GetRetirement(index.Key) (index.Retirement, error)
 	CompleteRetirement(index.Retirement) error
 }
 
@@ -49,19 +49,12 @@ func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retir
 	if current.Tier != index.India || current.State != index.Active || current.RemoteReady || current.PendingReady {
 		return errors.New("retirement requires an active local region")
 	}
-	records, err := r.Index.Retirements()
+	record, err := r.Index.GetRetirement(requested.Key)
 	if err != nil {
 		return err
 	}
-	found := false
-	for _, record := range records {
-		if record.Key == requested.Key && record.Tier == requested.Tier &&
-			record.StoredBytes == requested.StoredBytes && record.StoredSHA256 == requested.StoredSHA256 {
-			found = true
-			break
-		}
-	}
-	if !found {
+	if record.Key != requested.Key || record.Tier != requested.Tier ||
+		record.StoredBytes != requested.StoredBytes || record.StoredSHA256 != requested.StoredSHA256 {
 		return index.ErrConflict
 	}
 	scan := func() ([]index.BundleFile, error) {

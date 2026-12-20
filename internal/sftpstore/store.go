@@ -424,7 +424,7 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 	return prepared, nil
 }
 
-func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected string) error {
+func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected string) (err error) {
 	if err := validKey(key); err != nil {
 		return err
 	}
@@ -441,6 +441,11 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected stri
 		return err
 	}
 	defer remote.Close()
+	defer func() {
+		if err == nil && s.quotaConfig != nil {
+			err = osquota.SyncRemoteRemoval(ctx, *s.quotaConfig, s.root, s.objectPath(key), s.tier2Limits.Hard)
+		}
+	}()
 	root, err := s.checkedObjectPath(remote, key)
 	if errors.Is(err, objectstore.ErrObjectAbsent) {
 		return nil

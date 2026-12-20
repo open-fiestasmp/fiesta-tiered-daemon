@@ -34,6 +34,7 @@ type config struct {
 	MinFreeBytes     uint64            `json:"min_free_bytes"`
 	Tier2LimitBytes  int64             `json:"tier2_limit_bytes"`
 	AllowPilot       bool              `json:"allow_pilot"`
+	AllowRetirement  bool              `json:"allow_retirement"`
 	Automatic        *struct {
 		TargetFreeBytes uint64 `json:"target_free_bytes"`
 		IntervalSeconds int64  `json:"interval_seconds"`
@@ -88,7 +89,8 @@ func readConfig(path string) (tierdaemon.Config, error) {
 		ControlDirectory: raw.ControlDirectory, ChunkyLock: raw.ChunkyLock,
 		PaperService: raw.PaperService, Backing: raw.Backing, Visible: raw.Visible,
 		MinFreeBytes: raw.MinFreeBytes, Tier2LimitBytes: raw.Tier2LimitBytes, AllowPilot: raw.AllowPilot,
-		AccountRoot: raw.Remote.AccountRoot,
+		AllowRetirement: raw.AllowRetirement,
+		AccountRoot:     raw.Remote.AccountRoot,
 		Remote: sftptransport.Config{Address: raw.Remote.Address, Username: raw.Remote.Username,
 			IdentityFile: raw.Remote.IdentityFile, HostKeySHA256: raw.Remote.HostKeySHA256,
 			HostKeyAlgorithm: raw.Remote.HostKeyAlgorithm, QuotaVolumeImage: raw.Remote.QuotaVolumeImage, QuotaDriverSHA256: raw.Remote.QuotaDriverSHA256, Root: raw.Remote.Root, ConnectTimeout: 5 * time.Second},
@@ -117,6 +119,11 @@ type pilotRequest struct {
 	Dimension string `json:"Dimension"`
 	RegionX   *int64 `json:"RegionX"`
 	RegionZ   *int64 `json:"RegionZ"`
+}
+
+type retirementRequest struct {
+	Retire bool         `json:"retire"`
+	Key    pilotRequest `json:"key"`
 }
 
 func privateState(path string) error {
@@ -173,7 +180,18 @@ func handle(ctx context.Context, conn *net.UnixConn, runtime *tierdaemon.Runtime
 	var reply response
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
-	if _, ok := fields["target_free_bytes"]; ok {
+	if _, ok := fields["retire"]; ok {
+		var request retirementRequest
+		if err := decoder.Decode(&request); err != nil || !request.Retire || request.Key.Dimension == "" ||
+			request.Key.RegionX == nil || request.Key.RegionZ == nil {
+			reply.Error = "invalid retirement request"
+		} else if size, err := runtime.Retire(ctx, index.Key{Dimension: request.Key.Dimension,
+			RegionX: *request.Key.RegionX, RegionZ: *request.Key.RegionZ}); err != nil {
+			reply.Error = err.Error()
+		} else {
+			reply.StoredBytes = size
+		}
+	} else if _, ok := fields["target_free_bytes"]; ok {
 		var request planRequest
 		if err := decoder.Decode(&request); err != nil || request.TargetFreeBytes == 0 {
 			reply.Error = "invalid plan request"
@@ -305,7 +323,7 @@ func pilot(ctx context.Context, state string, key index.Key, output io.Writer) e
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: fiesta-tier-runtime serve|pilot|plan [flags]")
+		fmt.Fprintln(os.Stderr, "usage: fiesta-tier-runtime serve|pilot|retire|plan [flags]")
 		os.Exit(2)
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -322,7 +340,7 @@ func main() {
 			os.Exit(2)
 		}
 		err = serve(ctx, *path)
-	case "pilot":
+	case "pilot", "retire":
 		state := flags.String("state", "", "absolute private state directory")
 		dimension := flags.String("dimension", "", "overworld, nether or end")
 		x := flags.Int64("x", 0, "region X coordinate")
@@ -334,7 +352,13 @@ func main() {
 			flags.Usage()
 			os.Exit(2)
 		}
-		err = pilot(ctx, *state, index.Key{Dimension: *dimension, RegionX: *x, RegionZ: *z}, os.Stdout)
+		key := index.Key{Dimension: *dimension, RegionX: *x, RegionZ: *z}
+		if os.Args[1] == "retire" {
+			err = controlRequest(ctx, *state, retirementRequest{Retire: true, Key: pilotRequest{
+				Dimension: key.Dimension, RegionX: &key.RegionX, RegionZ: &key.RegionZ}}, os.Stdout)
+		} else {
+			err = pilot(ctx, *state, key, os.Stdout)
+		}
 	case "plan":
 		state := flags.String("state", "", "absolute private state directory")
 		target := flags.Uint64("target-free-bytes", 0, "desired local free space in bytes")
@@ -345,7 +369,7 @@ func main() {
 		}
 		err = controlRequest(ctx, *state, planRequest{TargetFreeBytes: *target}, os.Stdout)
 	default:
-		fmt.Fprintln(os.Stderr, "expected serve, pilot or plan")
+		fmt.Fprintln(os.Stderr, "expected serve, pilot, retire or plan")
 		os.Exit(2)
 	}
 	if err != nil {

@@ -180,6 +180,9 @@ func TestRuntimeLifecycleAndInventory(t *testing.T) {
 	if _, err := r.Pilot(context.Background(), index.Key{Dimension: "overworld"}); err == nil {
 		t.Fatal("disabled pilot accepted")
 	}
+	if _, err := r.Retire(context.Background(), index.Key{Dimension: "overworld"}); err == nil {
+		t.Fatal("disabled retirement accepted")
+	}
 	f.denyOffline = true
 	if err := r.Close(); err == nil || f.mount.closed {
 		t.Fatal("unmounted while Paper running")
@@ -206,6 +209,26 @@ func TestRuntimeLifecycleAndInventory(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = owner.Close()
+}
+
+func TestRetirementRequiresExplicitAuthorization(t *testing.T) {
+	f := newFixture(t)
+	f.cfg.AllowRetirement = true
+	if _, err := start(context.Background(), f.cfg, f.deps); err == nil {
+		t.Fatal("retirement accepted without pilot authorization")
+	}
+	f.cfg.AllowPilot = true
+	r, err := start(context.Background(), f.cfg, f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err := r.Retire(context.Background(), index.Key{Dimension: "invalid"}); err == nil {
+		t.Fatal("invalid dimension accepted")
+	}
+	if _, err := r.Retire(context.Background(), index.Key{Dimension: "overworld"}); !errors.Is(err, index.ErrNotFound) {
+		t.Fatalf("missing retirement: %v", err)
+	}
 }
 
 func TestRuntimeFailsClosedBeforeMount(t *testing.T) {

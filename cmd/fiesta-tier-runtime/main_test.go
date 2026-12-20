@@ -41,8 +41,13 @@ func TestPrivateConfig(t *testing.T) {
 	if err != nil || !cfg.AllowPilot || cfg.MinFreeBytes != 15<<30 {
 		t.Fatalf("config: %+v %v", cfg, err)
 	}
-	if cfg.Automatic != nil {
-		t.Fatal("automatic transfers enabled by default")
+	if cfg.Automatic != nil || cfg.AllowRetirement {
+		t.Fatal("automatic transfers or retirement enabled by default")
+	}
+	write(`{"allow_pilot":true,"allow_retirement":true}`, 0600)
+	cfg, err = readConfig(path)
+	if err != nil || !cfg.AllowRetirement {
+		t.Fatalf("retirement config: %v", err)
 	}
 	write(`{"tier2_limit_bytes":80000000000}`, 0600)
 	cfg, err = readConfig(path)

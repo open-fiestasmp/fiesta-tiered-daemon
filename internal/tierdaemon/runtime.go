@@ -45,6 +45,7 @@ type Config struct {
 	Tier2LimitBytes                                                         int64
 	MinFreeBytes                                                            uint64
 	AllowPilot                                                              bool
+	AllowRetirement                                                         bool
 	Automatic                                                               *AutomaticConfig
 }
 
@@ -374,6 +375,9 @@ func validate(c Config) error {
 		c.PaperService == "" || c.MinFreeBytes < 15<<30 ||
 		!filepath.IsAbs(c.ChunkyLock) || filepath.Clean(c.ChunkyLock) != c.ChunkyLock {
 		return errors.New("all dimensions, Paper service, Chunky lock and a 15 GiB minimum reserve are required")
+	}
+	if c.AllowRetirement && !c.AllowPilot {
+		return errors.New("retirement requires explicit pilot authorization")
 	}
 	if c.Automatic != nil {
 		if !c.AllowPilot {

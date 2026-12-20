@@ -2,11 +2,60 @@ package osquota
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 )
+
+func TestDirectoryRemovalSyncRequiresAbsentObject(t *testing.T) {
+	root := t.TempDir()
+	parent := filepath.Join(root, "objects", "overworld")
+	if err := os.MkdirAll(parent, 0700); err != nil {
+		t.Fatal(err)
+	}
+	object := filepath.Join(parent, "r.1.2")
+	run := func(path string) error {
+		return exec.Command("python3", "-c", directoryRemovalSync, root, path).Run()
+	}
+	if err := run(object); err != nil {
+		t.Fatalf("sync absent object: %v", err)
+	}
+	if err := os.Mkdir(object, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(object); err == nil {
+		t.Fatal("accepted existing object")
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(parent, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(filepath.Join(link, "missing")); err == nil {
+		t.Fatal("accepted path outside the object tree")
+	}
+}
+
+func TestSyncRemoteRemovalChecksBoundPathAndAcknowledgement(t *testing.T) {
+	const root = "/srv/fiesta/regions"
+	for _, acknowledged := range []bool{false, true} {
+		cfg := testutil.SSHServer(t, root, func(command string) (string, uint32) {
+			if acknowledged && strings.Contains(command, "removal-synced") {
+				return "removal-synced\n", 0
+			}
+			return "", 1
+		})
+		if err := SyncRemoteRemoval(context.Background(), cfg, root, root+"/objects/overworld/r.1.2", 30_000_000_000); (err == nil) != acknowledged {
+			t.Fatalf("acknowledgement %v: %v", acknowledged, err)
+		}
+		if err := SyncRemoteRemoval(context.Background(), cfg, root, root+"/objects/../other", 30_000_000_000); err == nil {
+			t.Fatal("accepted an unclean path")
+		}
+	}
+}
 
 func TestVolumeUsage(t *testing.T) {
 	const limit = int64(30_000_000_000)

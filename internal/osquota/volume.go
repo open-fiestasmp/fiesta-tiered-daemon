@@ -127,6 +127,40 @@ func SyncRemoteVolume(ctx context.Context, config sftptransport.Config, root, ob
 	return nil
 }
 
+// SyncRemoteRemoval makes a completed or retried deletion durable before the
+// local retirement journal is cleared.
+func SyncRemoteRemoval(ctx context.Context, config sftptransport.Config, root, object string, limit int64) error {
+	if err := config.Validate(); err != nil {
+		return err
+	}
+	if config.Root != root || !strings.HasPrefix(object, root+"/objects/") || path.Clean(object) != object {
+		return errors.New("invalid volume removal path")
+	}
+	if config.QuotaVolumeImage != "" && root != path.Join(path.Dir(config.QuotaVolumeImage), "mount", "regions") {
+		return errors.New("invalid volume removal root")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	client, err := sftptransport.DialSSH(ctx, config)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	stop := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stop()
+	probe := directoryRemovalSync
+	args := []string{root, object}
+	if config.QuotaVolumeImage != "" {
+		probe = strings.Replace(volumeProbe, "sys.argv[1:]", "sys.argv[1:5]", 1) + volumeRemovalSync
+		args = []string{config.QuotaVolumeImage, root, config.QuotaDriverSHA256, fmtLimit(limit), object}
+	}
+	output, err := (remoteRunner{client: client}).Run(ctx, "/usr/bin/python3", append([]string{"-c", probe}, args...)...)
+	if err != nil || !bytes.HasSuffix(output, []byte("removal-synced\n")) {
+		return errors.New("remote volume removal durability could not be verified")
+	}
+	return nil
+}
+
 func parseVolumeUsage(output []byte, limit int64) (int64, error) {
 	var result struct {
 		Capacity int64 `json:"capacity"`
@@ -333,4 +367,49 @@ finally:
     os.close(fd)
 require(mounts() == mount_id)
 print("volume-synced")
+`
+
+const volumeRemovalSync = `
+obj = sys.argv[5]
+parent = os.path.dirname(obj)
+require(obj.startswith(root + "/objects/") and os.path.realpath(parent, strict=True) == parent)
+require(not os.path.lexists(obj))
+current = parent
+while True:
+    fd = os.open(current, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if current == mount:
+        break
+    current = os.path.dirname(current)
+fd = os.open(image, os.O_RDWR | os.O_NOFOLLOW)
+try:
+    s = os.fstat(fd)
+    require((s.st_dev, s.st_ino, s.st_size) == (before.st_dev, before.st_ino, limit))
+    os.fsync(fd)
+finally:
+    os.close(fd)
+require(mounts() == mount_id)
+print("removal-synced")
+`
+
+const directoryRemovalSync = `
+import os, sys
+root, obj = sys.argv[1:]
+parent = os.path.dirname(obj)
+if not obj.startswith(root + "/objects/") or os.path.realpath(parent, strict=True) != parent or os.path.lexists(obj):
+    raise RuntimeError("unsafe removal path")
+current = parent
+while True:
+    fd = os.open(current, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    if current == root:
+        break
+    current = os.path.dirname(current)
+print("removal-synced")
 `

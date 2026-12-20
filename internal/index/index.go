@@ -945,6 +945,26 @@ func (s *Store) Retirements() ([]Retirement, error) {
 	return result, rows.Err()
 }
 
+func (s *Store) GetRetirement(key Key) (Retirement, error) {
+	if err := validateKey(key); err != nil {
+		return Retirement{}, err
+	}
+	var record Retirement
+	var tier int
+	var created int64
+	err := s.db.QueryRow(`SELECT tier,stored_bytes,stored_sha256,created_at FROM remote_retirements
+		WHERE dimension=? AND region_x=? AND region_z=?`, key.Dimension, key.RegionX, key.RegionZ).
+		Scan(&tier, &record.StoredBytes, &record.StoredSHA256, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Retirement{}, ErrNotFound
+	}
+	if err != nil {
+		return Retirement{}, err
+	}
+	record.Key, record.Tier, record.CreatedAt = key, Tier(tier), fromUnix(created)
+	return record, nil
+}
+
 func (s *Store) HasRetirement(key Key) (bool, error) {
 	if err := validateKey(key); err != nil {
 		return false, err
