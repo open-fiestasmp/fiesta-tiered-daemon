@@ -337,6 +337,13 @@ three copied world files passed hash verification after a 4.9-second download,
 compared with 10.5 seconds for the earlier SFTP path. These are single
 host-side samples and do not measure production player latency.
 
+The isolated Paper/FUSE test also passed with a loopback Java client.
+The client received the target chunk 22.5 seconds after login and Paper
+verified the seeded block after 4.6 seconds of the restore request. The
+client measurement includes login and other server processing. The SFTP
+transport now closes the underlying SSH connection first and bounds session
+lifetime. A stalled-server regression passed ten race-tested runs.
+
 Production offload and eviction remain disabled. Independent review, a
 stopped-writer layout migration, recovery validation and a monitored pilot
 are still required before enabling them.
