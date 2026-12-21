@@ -81,6 +81,17 @@ func verifyRemoteDirs(remote remoteFS, target string) error {
 	if !path.IsAbs(target) || path.Clean(target) != target || target == "/" {
 		return errors.New("unsafe remote root")
 	}
+	if canonical, ok := remote.(interface{ RealPath(string) (string, error) }); ok {
+		resolved, err := canonical.RealPath(target)
+		if err != nil || resolved != target {
+			return errors.New("remote root is missing or traverses a symlink")
+		}
+		info, err := remote.Lstat(target)
+		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("remote root is not a real directory")
+		}
+		return nil
+	}
 	parts := strings.Split(strings.TrimPrefix(target, "/"), "/")
 	paths := make([]string, len(parts))
 	for i := range parts {
@@ -206,6 +217,10 @@ func readStageManifest(remote remoteFS, root string) (objectstore.Manifest, erro
 	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 		return objectstore.Manifest{}, errors.New("Tier 2 region object is not a real directory")
 	}
+	return readManifestFile(remote, root)
+}
+
+func readManifestFile(remote remoteFS, root string) (objectstore.Manifest, error) {
 	manifestInfo, err := remote.Lstat(path.Join(root, "manifest.json"))
 	if err != nil {
 		return objectstore.Manifest{}, err
@@ -257,14 +272,31 @@ func inspectRemote(ctx context.Context, remote remoteFS, root string, key index.
 	if err := ctx.Err(); err != nil {
 		return objectstore.Manifest{}, err
 	}
-	manifest, err := readRemoteManifest(remote, root, key)
-	if err != nil {
+	info, err := remote.Lstat(root)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return objectstore.Manifest{}, errors.New("Tier 2 region object is not a real directory")
+	}
+	type listing struct {
+		entries []os.FileInfo
+		err     error
+	}
+	listed := make(chan listing, 1)
+	go func() {
+		entries, err := remote.ReadDir(root)
+		listed <- listing{entries, err}
+	}()
+	manifest, manifestErr := readManifestFile(remote, root)
+	result := <-listed
+	if manifestErr != nil {
+		return objectstore.Manifest{}, manifestErr
+	}
+	if err := validateManifest(manifest, key); err != nil {
 		return objectstore.Manifest{}, err
 	}
-	entries, err := remote.ReadDir(root)
-	if err != nil {
-		return objectstore.Manifest{}, err
+	if result.err != nil {
+		return objectstore.Manifest{}, result.err
 	}
+	entries := result.entries
 	expectedComponents := make(map[string]map[string]bool)
 	for _, file := range manifest.Files {
 		if expectedComponents[file.Component] == nil {

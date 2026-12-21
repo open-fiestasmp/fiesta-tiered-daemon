@@ -304,3 +304,20 @@ absent before starting and uses an initialized SFTP store to verify retirement
 on both loopback and dedicated-volume runs. The loopback Paper/FUSE/SFTP run
 passed with retirement enabled at 18:29 IST. The full Go race suite and vet
 passed afterward. This test change does not enable production retirement.
+
+## Remote recall checks — 2026-12-21
+
+The SFTP read path now checks the store root once and reads the manifest and
+directory listing concurrently. It still checks the object paths and verifies
+the complete bundle hashes. The Go race suite and vet passed.
+
+An isolated Paper/FUSE test moved and recalled a synthetic bundle through the
+dedicated remote volume, retired the verified retained copy and restarted
+successfully. The latest cold read took about 9.4 seconds. This single
+host-side sample does not establish player latency or production readiness.
+Production offload and eviction remain disabled.
+
+A separate test copied three stable world files into an isolated sample,
+uploaded and recalled them, and matched their hashes. The download took about
+10.5 seconds. The source world was read only and the synthetic remote copy
+was removed after verification.

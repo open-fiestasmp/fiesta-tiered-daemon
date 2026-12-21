@@ -26,6 +26,7 @@ func (s *sftpFS) FreeBytes(name string) (uint64, error) {
 }
 
 func (s *sftpFS) Lstat(name string) (os.FileInfo, error) { return s.session.SFTP.Lstat(name) }
+func (s *sftpFS) RealPath(name string) (string, error)   { return s.session.SFTP.RealPath(name) }
 func (s *sftpFS) ReadDir(name string) ([]os.FileInfo, error) {
 	return s.session.SFTP.ReadDir(name)
 }

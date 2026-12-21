@@ -380,7 +380,7 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 		return objectstore.Prepared{}, err
 	}
 	defer remote.Close()
-	remoteDir, err := s.checkedObjectPath(remote, key)
+	remoteDir, err := s.checkedObjectDescendants(remote, key)
 	if err != nil {
 		return objectstore.Prepared{}, err
 	}
@@ -571,6 +571,11 @@ func (s *Store) checkedObjectPath(remote remoteFS, key index.Key) (string, error
 			return "", errors.New("dedicated Tier 2 volume is unavailable")
 		}
 	}
+	return s.checkedObjectDescendants(remote, key)
+}
+
+// The caller must have verified every component of the store root.
+func (s *Store) checkedObjectDescendants(remote remoteFS, key index.Key) (string, error) {
 	root := s.objectPath(key)
 	for _, name := range []string{path.Join(s.root, "objects"), path.Dir(root), root} {
 		info, err := remote.Lstat(name)
