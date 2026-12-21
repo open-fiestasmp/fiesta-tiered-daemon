@@ -298,3 +298,9 @@ remote headroom prevents a move. It uses the same guarded retirement as the
 manual command, requires separate authorization, and retains changed or pinned
 copies. Production eviction and automatic retirement remain disabled pending
 review and rollout checks.
+
+The disposable runtime fixture now checks that its synthetic remote object is
+absent before starting and uses an initialized SFTP store to verify retirement
+on both loopback and dedicated-volume runs. The loopback Paper/FUSE/SFTP run
+passed with retirement enabled at 18:29 IST. The full Go race suite and vet
+passed afterward. This test change does not enable production retirement.

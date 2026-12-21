@@ -170,17 +170,16 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 	write(cfg.ChunkyLock, nil)
 	write(filepath.Join(cfg.ControlDirectory, "control.lock"), nil)
 	key := index.Key{Dimension: "overworld", RegionX: 303, RegionZ: 303}
-	var remoteStore *sftpstore.Store
 	if volumeConfig != "" {
 		coordinate := 100_000_000 + time.Now().UnixNano()%100_000_000
 		key.RegionX, key.RegionZ = coordinate, -coordinate
-		remoteStore, err = sftpstore.NewWithLimit(remote, account, limit)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := remoteStore.Verify(context.Background(), key, strings.Repeat("a", 64)); !errors.Is(err, objectstore.ErrObjectAbsent) {
-			t.Fatalf("synthetic remote region is not confirmed absent: %v", err)
-		}
+	}
+	remoteStore, err := sftpstore.NewWithLimit(remote, account, cfg.Tier2LimitBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := remoteStore.Verify(context.Background(), key, strings.Repeat("a", 64)); !errors.Is(err, objectstore.ErrObjectAbsent) {
+		t.Fatalf("synthetic remote region is not confirmed absent: %v", err)
 	}
 	terrain := make([]byte, 3*4096)
 	terrain[2], terrain[3] = 2, 1
@@ -330,7 +329,7 @@ sys.stdin.read()
 		t.Fatal(err)
 	}
 	cleanRemote := false
-	if remoteStore != nil {
+	if volumeConfig != "" {
 		t.Cleanup(func() {
 			if !cleanRemote {
 				t.Error("synthetic remote object retained for recovery review")
