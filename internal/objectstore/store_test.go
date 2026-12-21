@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/testutil"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 )
 
 func fixture(t *testing.T) (string, index.Key, map[string][]byte) {
@@ -71,7 +73,7 @@ func TestPutFetchAndVerifyWholeRegionBundle(t *testing.T) {
 	if err != nil || second.BundleSHA256 != manifest.BundleSHA256 {
 		t.Fatalf("idempotent put = %#v, err=%v", second, err)
 	}
-	prepared, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256)
+	prepared, err := store.Fetch(context.Background(), key, t.TempDir(), manifest.BundleSHA256, testLedger(t, 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -120,6 +122,52 @@ func TestConcurrentPutsPublishOneVerifiedObject(t *testing.T) {
 	}
 }
 
+func TestObjectOperationsRejectSymlinkedParents(t *testing.T) {
+	source, key, _ := fixture(t)
+	store, err := New(filepath.Join(t.TempDir(), "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := filepath.Join(store.root, "objects", key.Dimension)
+	if err := os.Rename(parent, parent+".real"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(parent+".real", parent); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := store.Verify(ctx, key, manifest.BundleSHA256); err == nil {
+		t.Fatal("verified through a symlink")
+	}
+	if _, err := store.Fetch(ctx, key, t.TempDir(), manifest.BundleSHA256, testLedger(t, 1)); err == nil {
+		t.Fatal("fetched through a symlink")
+	}
+	if _, err := store.Put(ctx, source, key); err == nil {
+		t.Fatal("published through a symlink")
+	}
+	if err := store.RemoveVerified(ctx, key, manifest.BundleSHA256); err == nil {
+		t.Fatal("removed through a symlink")
+	}
+	ref := localspace.Reference{Source: "local", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ, BundleSHA256: manifest.BundleSHA256}
+	if lease, err := store.HoldVerified(ctx, ref); err == nil {
+		lease.Close()
+		t.Fatal("leased through a symlink")
+	}
+	if err := os.Remove(parent); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(parent+".real", parent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Verify(ctx, key, manifest.BundleSHA256); err != nil {
+		t.Fatalf("original object changed: %v", err)
+	}
+}
+
 func TestFetchAndDeleteSerializeForRemoteOnlyObject(t *testing.T) {
 	source, key, want := fixture(t)
 	store, err := New(filepath.Join(t.TempDir(), "tier2"))
@@ -143,13 +191,14 @@ func TestFetchAndDeleteSerializeForRemoteOnlyObject(t *testing.T) {
 	}
 	defer release()
 	stagingRoot := t.TempDir()
+	ledger := testLedger(t, 1)
 	type fetchResult struct {
 		prepared Prepared
 		err      error
 	}
 	fetched := make(chan fetchResult, 1)
 	go func() {
-		prepared, err := store.Fetch(context.Background(), key, stagingRoot, manifest.BundleSHA256)
+		prepared, err := store.Fetch(context.Background(), key, stagingRoot, manifest.BundleSHA256, ledger)
 		fetched <- fetchResult{prepared: prepared, err: err}
 	}()
 	deleted := make(chan error, 1)
@@ -213,6 +262,29 @@ func TestVerifyRejectsTamperedAndUnexpectedObjectFiles(t *testing.T) {
 	}
 }
 
+func TestMissingManifestIsNotAnAbsentObject(t *testing.T) {
+	source, key, _ := fixture(t)
+	store, err := New(filepath.Join(t.TempDir(), "tier2"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, err := store.Put(context.Background(), source, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(objectPath(store.root, key), "manifest.json")); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{
+		func() error { _, err := store.Verify(context.Background(), key, manifest.BundleSHA256); return err }(),
+		store.RemoveVerified(context.Background(), key, manifest.BundleSHA256),
+	} {
+		if !errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrObjectAbsent) {
+			t.Fatalf("missing manifest error = %v", err)
+		}
+	}
+}
+
 func TestRemoveVerifiedRequiresMatchingTrustedManifest(t *testing.T) {
 	source, key, _ := fixture(t)
 	store, err := New(filepath.Join(t.TempDir(), "tier2"))
@@ -246,7 +318,17 @@ func TestInvalidDimensionCannotEscapeObjectRoot(t *testing.T) {
 	if _, err := store.Verify(context.Background(), key, ""); err == nil || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("invalid dimension verification error = %v", err)
 	}
-	if _, err := store.Fetch(context.Background(), key, t.TempDir(), ""); err == nil || errors.Is(err, os.ErrNotExist) {
+	if _, err := store.Fetch(context.Background(), key, t.TempDir(), "", testLedger(t, 1)); err == nil || errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("invalid dimension fetch error = %v", err)
 	}
+}
+
+func testLedger(t *testing.T, reserve uint64) *localspace.Ledger {
+	t.Helper()
+	ledger, err := localspace.Open(filepath.Join(testutil.PrivateDir(t), "ledger.db"), reserve)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ledger.Close() })
+	return ledger
 }

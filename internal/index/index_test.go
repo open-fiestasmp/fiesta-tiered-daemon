@@ -31,6 +31,58 @@ func openTestStoreWithOptions(t *testing.T, options Options) *Store {
 	return store
 }
 
+func TestTier2LimitRequiresExplicitPolicyAndMatchingIndex(t *testing.T) {
+	for _, limit := range []int64{-1, 1, Tier2HardLimit + 1, 79_999_999_999, 100_000_000_001} {
+		if _, err := Tier2LimitsFor(limit); err == nil {
+			t.Fatalf("accepted limit %d", limit)
+		}
+	}
+	for _, limit := range []int64{0, Tier2HardLimit, 80_000_000_000, 100_000_000_000} {
+		limits, err := Tier2LimitsFor(limit)
+		if err != nil || (limit >= 80_000_000_000 && (limits.Hard != limit || limits.High != limit-5_000_000_000)) ||
+			(limit < 80_000_000_000 && (limits.Hard != Tier2HardLimit || limits.High != Tier2HighWater)) {
+			t.Fatalf("limit %d: %+v, %v", limit, limits, err)
+		}
+	}
+	path := filepath.Join(t.TempDir(), "index.db")
+	limits, _ := Tier2LimitsFor(80_000_000_000)
+	store, err := OpenWithOptions(path, Options{Tier2LimitBytes: limits.Hard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err == nil {
+		t.Fatal("accepted a different policy")
+	}
+	if err := store.ConfigureQuota(USA, limits.Hard, limits.High, 0); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "within", limits.High, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "over", 1, false, now); !errors.Is(err, ErrHighWater) {
+		t.Fatalf("over high-water: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if wrong, err := Open(path); err == nil {
+		wrong.Close()
+		t.Fatal("opened an index under the wrong policy")
+	}
+	store, err = OpenWithOptions(path, Options{Tier2LimitBytes: limits.Hard})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if quota, err := store.GetQuota(USA); err != nil || quota.ReservedBytes != limits.High {
+		t.Fatalf("quota after reopen: %+v, %v", quota, err)
+	}
+}
+
 func testRegion(x, z int64, bytes int64) Region {
 	now := time.Unix(1_800_000_000, 0)
 	return Region{
@@ -242,6 +294,95 @@ func TestEvictionCandidatesExcludePinnedSmallAndRecentRegions(t *testing.T) {
 		if candidate.RegionX == 5 {
 			t.Fatal("region with unknown access time was selected for eviction")
 		}
+	}
+}
+
+func TestBoundedCandidatesExcludePendingAndRetiringCopies(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now()
+	for i := int64(0); i < 5; i++ {
+		region := testRegion(i, 0, 8192+i*1000)
+		region.LastAccessed = now.Add(-time.Hour)
+		if err := store.InsertLocal(region); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.Exec(`UPDATE regions SET pending_ready=1 WHERE region_x=1`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`INSERT INTO remote_retirements VALUES('overworld',2,0,2,8192,?,?)`, testHash, unix(now)); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := store.BoundedEvictionCandidates(now, 10, 11000)
+	if err != nil || len(rows) != 1 || rows[0].RegionX != 0 {
+		t.Fatalf("bounded candidates: %#v %v", rows, err)
+	}
+	if _, err := store.BoundedEvictionCandidates(now, 1, 8191); err == nil {
+		t.Fatal("accepted invalid byte bound")
+	}
+}
+
+func TestGetRetirementReturnsOnlyTheRequestedRegion(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now().UTC()
+	for x := int64(1); x <= 2; x++ {
+		_, err := store.db.Exec(`INSERT INTO remote_retirements VALUES('overworld',?,0,2,8192,?,?)`, x, testHash, unix(now))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := Key{Dimension: "overworld", RegionX: 2}
+	record, err := store.GetRetirement(key)
+	if err != nil || record.Key != key || record.Tier != USA || record.StoredBytes != 8192 ||
+		record.StoredSHA256 != testHash || !record.CreatedAt.Equal(now) {
+		t.Fatalf("retirement = %+v, %v", record, err)
+	}
+	if _, err := store.GetRetirement(Key{Dimension: "overworld", RegionX: 3}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing retirement = %v", err)
+	}
+	if _, err := store.GetRetirement(Key{Dimension: "invalid"}); err == nil {
+		t.Fatal("accepted invalid dimension")
+	}
+}
+
+func TestNextRetirementCandidateFiltersAndRotates(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now().UTC()
+	for x := int64(0); x < 7; x++ {
+		region := testRegion(x, 0, 8192)
+		region.LastAccessed = now.Add(-2 * time.Hour)
+		if err := store.InsertLocal(region); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`INSERT INTO remote_retirements VALUES('overworld',?,0,2,8192,?,?)`, x, testHash, unix(now)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, statement := range []string{
+		`UPDATE regions SET pinned=1 WHERE region_x=1`,
+		`UPDATE regions SET pending_ready=1 WHERE region_x=2`,
+		`UPDATE regions SET last_accessed=9000000000000000000 WHERE region_x=3`,
+		`UPDATE remote_retirements SET stored_bytes=16384 WHERE region_x=4`,
+		`UPDATE remote_retirements SET stored_sha256=printf('%064d',1) WHERE region_x=5`,
+	} {
+		if _, err := store.db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cutoff := now.Add(-time.Hour)
+	first, err := store.NextRetirementCandidate(cutoff, 8192, Key{})
+	if err != nil || first.RegionX != 0 {
+		t.Fatalf("first: %+v, %v", first, err)
+	}
+	last, err := store.NextRetirementCandidate(cutoff, 8192, first.Key)
+	if err != nil || last.RegionX != 6 {
+		t.Fatalf("last: %+v, %v", last, err)
+	}
+	if _, err := store.NextRetirementCandidate(cutoff, 8192, last.Key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("end of candidates: %v", err)
+	}
+	if _, err := store.NextRetirementCandidate(time.Time{}, 8192, Key{}); err == nil {
+		t.Fatal("accepted missing cutoff")
 	}
 }
 
@@ -571,16 +712,42 @@ func TestTier2QuotaCannotBeRaisedAboveConfiguredCeiling(t *testing.T) {
 	}
 }
 
+func TestTier2RejectsLegacyQuotaBeforeReservingOrCommitting(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now()
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ReconcileExternalUsage(USA, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "existing", 1024, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.Exec(`UPDATE tier_quota SET hard_limit=80000000000,high_water=75000000000 WHERE tier=?`, int(USA)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.TryReserve(USA, "legacy", 1, false, now); err == nil {
+		t.Fatal("legacy quota accepted a new reservation")
+	}
+	if err := store.CommitReservation("existing", 1024); err == nil {
+		t.Fatal("legacy quota accepted a reservation commit")
+	}
+	if _, err := store.GetReservation("existing"); err != nil {
+		t.Fatalf("failed commit lost reservation: %v", err)
+	}
+}
+
 func TestTier2ReservationsIncludeFreshGitStagingUsage(t *testing.T) {
 	store := openTestStore(t)
 	now := time.Now()
-	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 64_000_000_000); err != nil {
+	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 24_000_000_000); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.TryReserve(USA, "without-staging-sample", 1, false, now); !errors.Is(err, ErrExternalUsageStale) {
 		t.Fatalf("reservation without staging sample = %v, want ErrExternalUsageStale", err)
 	}
-	if err := store.ReconcileExternalUsage(USA, 10_000_000_000, now); err != nil {
+	if err := store.ReconcileExternalUsage(USA, 3_000_000_000, now); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.TryReserve(USA, "at-high-water", 1_000_000_000, false, now); err != nil {
@@ -589,14 +756,14 @@ func TestTier2ReservationsIncludeFreshGitStagingUsage(t *testing.T) {
 	if err := store.TryReserve(USA, "over-high-water", 1, false, now); !errors.Is(err, ErrHighWater) {
 		t.Fatalf("reservation above high water = %v, want ErrHighWater", err)
 	}
-	if err := store.TryReserve(USA, "over-hard-limit", 15_000_000_001, true, now); !errors.Is(err, ErrHardLimit) {
+	if err := store.TryReserve(USA, "over-hard-limit", 2_000_000_001, true, now); !errors.Is(err, ErrHardLimit) {
 		t.Fatalf("critical reservation above hard limit = %v, want ErrHardLimit", err)
 	}
 	quota, err := store.GetQuota(USA)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if quota.ExternalBytes != 10_000_000_000 || !quota.ExternalMeasuredAt.Equal(now) {
+	if quota.ExternalBytes != 3_000_000_000 || !quota.ExternalMeasuredAt.Equal(now) {
 		t.Fatalf("external usage snapshot = %#v", quota)
 	}
 }
@@ -744,8 +911,8 @@ func TestVersionOneQuotaSchemaMigratesExternalUsageColumns(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT version FROM schema_meta`).Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 2 {
-		t.Fatalf("schema version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("schema version = %d, want 3", version)
 	}
 	if err := store.ConfigureQuota(USA, Tier2HardLimit, Tier2HighWater, 0); err != nil {
 		t.Fatal(err)

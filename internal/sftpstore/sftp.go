@@ -26,6 +26,7 @@ func (s *sftpFS) FreeBytes(name string) (uint64, error) {
 }
 
 func (s *sftpFS) Lstat(name string) (os.FileInfo, error) { return s.session.SFTP.Lstat(name) }
+func (s *sftpFS) RealPath(name string) (string, error)   { return s.session.SFTP.RealPath(name) }
 func (s *sftpFS) ReadDir(name string) ([]os.FileInfo, error) {
 	return s.session.SFTP.ReadDir(name)
 }
@@ -39,7 +40,6 @@ func (s *sftpFS) Remove(name string) error { return s.session.SFTP.Remove(name) 
 func (s *sftpFS) RemoveDirectory(name string) error {
 	return s.session.SFTP.RemoveDirectory(name)
 }
-func (s *sftpFS) RemoveAll(name string) error { return s.session.SFTP.RemoveAll(name) }
 func (s *sftpFS) Chmod(name string, mode os.FileMode) error {
 	return s.session.SFTP.Chmod(name, mode)
 }

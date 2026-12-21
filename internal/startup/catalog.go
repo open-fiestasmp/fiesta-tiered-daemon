@@ -54,3 +54,24 @@ func (c *Catalog) List(ctx context.Context) ([]regionfs.FileMeta, error) {
 func (c *Catalog) Restore(ctx context.Context, region string) error {
 	return c.base.Restore(ctx, region)
 }
+
+func (c *Catalog) PrepareWrite(ctx context.Context, name string) error {
+	if base, ok := c.base.(regionfs.WritePreparer); ok {
+		return base.PrepareWrite(ctx, name)
+	}
+	return nil
+}
+
+func (c *Catalog) RecordAccess(ctx context.Context, name string) error {
+	if base, ok := c.base.(regionfs.AccessRecorder); ok {
+		return base.RecordAccess(ctx, name)
+	}
+	return nil
+}
+
+func (c *Catalog) RegionFiles(ctx context.Context, region string) ([]regionfs.FileMeta, error) {
+	if base, ok := c.base.(regionfs.RegionLister); ok {
+		return base.RegionFiles(ctx, region)
+	}
+	return c.base.List(ctx)
+}

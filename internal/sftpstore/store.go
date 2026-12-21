@@ -14,11 +14,11 @@ import (
 	"sync"
 	"time"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/bundle"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/localspace"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/objectstore"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/sftptransport"
 )
 
@@ -40,7 +40,6 @@ type remoteFS interface {
 	Rename(string, string) error
 	Remove(string) error
 	RemoveDirectory(string) error
-	RemoveAll(string) error
 	Chmod(string, os.FileMode) error
 	Chtimes(string, time.Time, time.Time) error
 	Close() error
@@ -48,21 +47,53 @@ type remoteFS interface {
 
 type openRemote func(context.Context) (remoteFS, error)
 
-const uploadHeadroomBytes uint64 = 1 << 20
+// UploadHeadroomBytes is retained for manifests and staging metadata.
+const UploadHeadroomBytes uint64 = 1 << 20
+
+type regionLock struct {
+	gate chan struct{}
+	refs int
+}
+
+type regionLockID struct {
+	authority string
+	root      string
+	key       index.Key
+}
+
+var regionLocks = struct {
+	sync.Mutex
+	locks map[regionLockID]*regionLock
+}{locks: make(map[regionLockID]*regionLock)}
+
+var uploadGate = make(chan struct{}, 1)
 
 type Store struct {
 	root         string
+	authority    string
+	quotaConfig  *sftptransport.Config
+	accountRoot  string
 	open         openRemote
+	stream       func(context.Context, index.Key) (readBundle, error)
 	minFreeBytes int64
-	freeBytes    func(string) (uint64, error)
-	putMu        sync.Mutex
-	mu           sync.Mutex
-	locks        map[index.Key]chan struct{}
+	tier2Limits  index.Tier2Limits
 }
 
-func New(config sftptransport.Config) (*Store, error) {
+func New(config sftptransport.Config, accountRoot string) (*Store, error) {
+	return NewWithLimit(config, accountRoot, 0)
+}
+
+func NewWithLimit(config sftptransport.Config, accountRoot string, hardLimit int64) (*Store, error) {
+	limits, err := index.Tier2LimitsFor(hardLimit)
+	if err != nil {
+		return nil, err
+	}
 	if err := config.Validate(); err != nil {
 		return nil, err
+	}
+	if !path.IsAbs(accountRoot) || path.Clean(accountRoot) != accountRoot || accountRoot == "/" ||
+		(config.Root != accountRoot && !strings.HasPrefix(config.Root, accountRoot+"/")) {
+		return nil, errors.New("account subvolume must contain the Tier 2 root")
 	}
 	store := newStore(config.Root, func(ctx context.Context) (remoteFS, error) {
 		session, err := sftptransport.Dial(ctx, config)
@@ -72,14 +103,62 @@ func New(config sftptransport.Config) (*Store, error) {
 		return &sftpFS{session: session}, nil
 	})
 	store.minFreeBytes = 15 << 30
+	store.tier2Limits = limits
+	store.authority = config.Authority()
+	store.quotaConfig, store.accountRoot = &config, accountRoot
+	if config.QuotaVolumeImage != "" {
+		store.stream = func(ctx context.Context, key index.Key) (readBundle, error) {
+			return openBundleStream(ctx, config, accountRoot, limits.Hard, key)
+		}
+	}
 	return store, nil
 }
 
-func newStore(root string, open openRemote) *Store {
-	return &Store{root: root, open: open, locks: make(map[index.Key]chan struct{}), freeBytes: availableBytes}
+// RemoteLocation binds a quota proof to the same host and root as this store.
+func (s *Store) RemoteLocation() (string, string, string) {
+	return s.authority, s.root, s.accountRoot
 }
 
-func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (objectstore.Manifest, error) {
+// CheckStaging checks for abandoned uploads before any writers start.
+func (s *Store) CheckStaging(ctx context.Context) error {
+	remote, err := s.connect(ctx)
+	if err != nil {
+		return err
+	}
+	defer remote.Close()
+	stage := path.Join(s.root, ".staging")
+	info, err := remote.Lstat(stage)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("Tier 2 staging directory is unavailable or unsafe")
+	}
+	entries, err := remote.ReadDir(stage)
+	if err != nil {
+		return err
+	}
+	if len(entries) != 0 {
+		return errors.New("Tier 2 staging is not empty; review interrupted uploads before continuing")
+	}
+	return nil
+}
+
+func newStore(root string, open openRemote) *Store {
+	limits, _ := index.Tier2LimitsFor(0)
+	return &Store{root: root, open: open, tier2Limits: limits}
+}
+
+func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (result objectstore.Manifest, err error) {
+	return s.PutBounded(ctx, dimensionRoot, key, 0)
+}
+
+// PutBounded rejects a bundle over maxBytes before creating remote staging.
+// A zero limit leaves the ordinary quota checks in charge.
+func (s *Store) PutBounded(ctx context.Context, dimensionRoot string, key index.Key, maxBytes int64) (result objectstore.Manifest, err error) {
+	if maxBytes < 0 {
+		return objectstore.Manifest{}, errors.New("negative bundle limit")
+	}
 	if err := validKey(key); err != nil {
 		return objectstore.Manifest{}, err
 	}
@@ -88,7 +167,12 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 		return objectstore.Manifest{}, err
 	}
 	defer unlock()
-	files, err := bundle.ScanRegion(ctx, dimensionRoot, key)
+	var files []index.BundleFile
+	if maxBytes > 0 {
+		files, err = bundle.ScanRegionBounded(ctx, dimensionRoot, key, maxBytes)
+	} else {
+		files, err = bundle.ScanRegion(ctx, dimensionRoot, key)
+	}
 	if err != nil {
 		return objectstore.Manifest{}, err
 	}
@@ -96,15 +180,25 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 	if err != nil {
 		return objectstore.Manifest{}, err
 	}
+	if maxBytes > 0 && manifest.RawBytes > maxBytes {
+		return objectstore.Manifest{}, errors.New("region bundle exceeds the requested limit")
+	}
 	remote, err := s.connect(ctx)
 	if err != nil {
 		return objectstore.Manifest{}, err
 	}
 	defer remote.Close()
-	s.putMu.Lock()
-	defer s.putMu.Unlock()
+	select {
+	case uploadGate <- struct{}{}:
+		defer func() { <-uploadGate }()
+	case <-ctx.Done():
+		return objectstore.Manifest{}, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return objectstore.Manifest{}, err
+	}
 	final := s.objectPath(key)
-	if _, err := remote.Lstat(final); err == nil {
+	if _, err := s.checkedObjectPath(remote, key); err == nil {
 		existing, verifyErr := verifyRemote(ctx, remote, final, key)
 		if verifyErr != nil {
 			return objectstore.Manifest{}, verifyErr
@@ -113,10 +207,22 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 			return objectstore.Manifest{}, errors.New("a different Tier 2 object already exists")
 		}
 		return existing, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if !errors.Is(err, objectstore.ErrObjectAbsent) {
 		return objectstore.Manifest{}, err
 	}
-	if err := ensureRemoteDirs(remote, path.Dir(final)); err != nil {
+	if s.quotaConfig != nil {
+		proof, err := osquota.CollectRemoteQuota(ctx, *s.quotaConfig, s.accountRoot, s.tier2Limits.Hard)
+		if err != nil {
+			return objectstore.Manifest{}, fmt.Errorf("verify remote quota before upload: %w", err)
+		}
+		budget := s.tier2Limits.High - int64(UploadHeadroomBytes)
+		if proof.Authority() != s.authority || proof.TierRoot() != s.root || proof.Path() != s.accountRoot ||
+			proof.UsedBytes() > budget || proof.ExternalBytes() > budget-proof.UsedBytes() ||
+			manifest.RawBytes > budget-proof.UsedBytes()-proof.ExternalBytes() {
+			return objectstore.Manifest{}, errors.New("remote quota does not cover this upload")
+		}
+	}
+	if err := s.ensureDirs(remote, path.Dir(final)); err != nil {
 		return objectstore.Manifest{}, err
 	}
 	stageName, err := randomStageName()
@@ -124,10 +230,23 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 		return objectstore.Manifest{}, err
 	}
 	stage := path.Join(s.root, ".staging", stageName)
-	if err := ensureRemoteDirs(remote, path.Dir(stage)); err != nil {
+	if err := s.ensureDirs(remote, path.Dir(stage)); err != nil {
 		return objectstore.Manifest{}, err
 	}
-	freeBytes, err := remote.FreeBytes(s.root)
+	// A previous process may have stopped during upload. Do not discard its
+	// data or start another upload until the staging directory is reviewed.
+	entries, err := remote.ReadDir(path.Dir(stage))
+	if err != nil {
+		return objectstore.Manifest{}, fmt.Errorf("inspect Tier 2 staging: %w", err)
+	}
+	if len(entries) != 0 {
+		return objectstore.Manifest{}, errors.New("Tier 2 staging is not empty; review interrupted uploads before continuing")
+	}
+	freePath := s.root
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		freePath = path.Dir(s.quotaConfig.QuotaVolumeImage)
+	}
+	freeBytes, err := remote.FreeBytes(freePath)
 	if err != nil {
 		return objectstore.Manifest{}, fmt.Errorf("measure Tier 2 free space: %w", err)
 	}
@@ -136,35 +255,46 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 	}
 	required := uint64(manifest.RawBytes)
 	reserve := uint64(s.minFreeBytes)
-	if required > ^uint64(0)-reserve-uploadHeadroomBytes {
+	if required > ^uint64(0)-reserve-UploadHeadroomBytes {
 		return objectstore.Manifest{}, errors.New("Tier 2 upload size overflows free-space accounting")
 	}
-	required += reserve + uploadHeadroomBytes
+	required += reserve + UploadHeadroomBytes
 	if freeBytes < required {
 		return objectstore.Manifest{}, errors.New("Tier 2 disk reserve blocks upload")
+	}
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		volumeFree, err := remote.FreeBytes(s.root)
+		if err != nil || volumeFree < uint64(manifest.RawBytes)+UploadHeadroomBytes {
+			return objectstore.Manifest{}, errors.New("Tier 2 volume space blocks upload")
+		}
 	}
 	if err := remote.Mkdir(stage); err != nil {
 		return objectstore.Manifest{}, err
 	}
-	keepStage := false
-	defer func() {
-		if !keepStage {
-			_ = remote.RemoveAll(stage)
-		}
-	}()
+	// Keep interrupted uploads for guarded startup recovery. The manifest must
+	// exist before any member is written so recovery can identify the source.
+	if err := writeRemoteManifest(remote, path.Join(stage, "manifest.json"), manifest); err != nil {
+		return objectstore.Manifest{}, fmt.Errorf("write Tier 2 stage manifest; review incomplete stage: %w", err)
+	}
+	components := make(map[string]bool)
 	for _, file := range manifest.Files {
-		if err := ctx.Err(); err != nil {
-			return objectstore.Manifest{}, err
+		if components[file.Component] {
+			continue
 		}
 		componentDir := path.Join(stage, file.Component)
-		if err := ensureRemoteDirs(remote, componentDir); err != nil {
+		if err := s.ensureDirs(remote, componentDir); err != nil {
 			return objectstore.Manifest{}, err
 		}
-		if err := uploadFile(ctx, remote, pathJoinLocal(dimensionRoot, file.Component, file.Filename), path.Join(componentDir, file.Filename), file); err != nil {
-			return objectstore.Manifest{}, fmt.Errorf("upload %s/%s: %w", file.Component, file.Filename, err)
-		}
+		components[file.Component] = true
 	}
-	if err := writeRemoteManifest(remote, path.Join(stage, "manifest.json"), manifest); err != nil {
+	if err := forEachFile(ctx, manifest.Files, func(ctx context.Context, file objectstore.File) error {
+		err := uploadFile(ctx, remote, pathJoinLocal(dimensionRoot, file.Component, file.Filename),
+			path.Join(stage, file.Component, file.Filename), file)
+		if err != nil {
+			return fmt.Errorf("upload %s/%s: %w", file.Component, file.Filename, err)
+		}
+		return nil
+	}); err != nil {
 		return objectstore.Manifest{}, err
 	}
 	checked, err := verifyRemote(ctx, remote, stage, key)
@@ -174,7 +304,12 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 	if checked.BundleSHA256 != manifest.BundleSHA256 {
 		return objectstore.Manifest{}, errors.New("Tier 2 stage hash differs from source bundle")
 	}
-	current, err := bundle.ScanRegion(ctx, dimensionRoot, key)
+	var current []index.BundleFile
+	if maxBytes > 0 {
+		current, err = bundle.ScanRegionBounded(ctx, dimensionRoot, key, maxBytes)
+	} else {
+		current, err = bundle.ScanRegion(ctx, dimensionRoot, key)
+	}
 	if err != nil {
 		return objectstore.Manifest{}, err
 	}
@@ -184,13 +319,16 @@ func (s *Store) Put(ctx context.Context, dimensionRoot string, key index.Key) (o
 	}
 	if err := remote.Rename(stage, final); err != nil {
 		if _, statErr := remote.Lstat(final); statErr == nil {
+			// A lost rename acknowledgement is safe to retry through recovery.
+			// Leave any surviving stage intact for the guarded cleanup path.
 			if existing, verifyErr := verifyRemote(ctx, remote, final, key); verifyErr == nil && existing.BundleSHA256 == manifest.BundleSHA256 {
-				return existing, nil
+				if _, stageErr := remote.Lstat(stage); errors.Is(stageErr, os.ErrNotExist) {
+					return existing, nil
+				}
 			}
 		}
 		return objectstore.Manifest{}, err
 	}
-	keepStage = true
 	committed, err := verifyRemote(ctx, remote, final, key)
 	if err != nil {
 		return objectstore.Manifest{}, err
@@ -215,7 +353,11 @@ func (s *Store) Verify(ctx context.Context, key index.Key, expected string) (obj
 		return objectstore.Manifest{}, err
 	}
 	defer remote.Close()
-	manifest, err := verifyRemote(ctx, remote, s.objectPath(key), key)
+	root, err := s.checkedObjectPath(remote, key)
+	if err != nil {
+		return objectstore.Manifest{}, err
+	}
+	manifest, err := verifyRemote(ctx, remote, root, key)
 	if err != nil {
 		return objectstore.Manifest{}, err
 	}
@@ -225,7 +367,7 @@ func (s *Store) Verify(ctx context.Context, key index.Key, expected string) (obj
 	return manifest, nil
 }
 
-func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected string) (objectstore.Prepared, error) {
+func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected string, ledger *localspace.Ledger) (result objectstore.Prepared, err error) {
 	if err := validKey(key); err != nil {
 		return objectstore.Prepared{}, err
 	}
@@ -237,68 +379,79 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 		return objectstore.Prepared{}, err
 	}
 	defer unlock()
-	remote, err := s.connect(ctx)
-	if err != nil {
-		return objectstore.Prepared{}, err
-	}
-	defer remote.Close()
-	remoteDir := s.objectPath(key)
-	manifest, err := verifyRemote(ctx, remote, remoteDir, key)
-	if err != nil {
-		return objectstore.Prepared{}, err
+	// Recall only reads remote files. The trusted index and per-file hashes
+	// authenticate the downloaded bytes without a second quota probe.
+	var manifest objectstore.Manifest
+	var download func(string) error
+	if s.stream != nil {
+		stream, err := s.stream(ctx, key)
+		if err != nil {
+			return objectstore.Prepared{}, err
+		}
+		defer stream.Close()
+		manifest, err = readStreamManifest(stream, key)
+		if err != nil {
+			return objectstore.Prepared{}, err
+		}
+		download = func(destination string) error {
+			if err := downloadStream(ctx, stream, destination, manifest.Files); err != nil {
+				return err
+			}
+			return stream.Wait()
+		}
+	} else {
+		remote, err := s.openChecked(ctx)
+		if err != nil {
+			return objectstore.Prepared{}, err
+		}
+		defer remote.Close()
+		remoteDir, err := s.checkedObjectDescendants(remote, key)
+		if err != nil {
+			return objectstore.Prepared{}, err
+		}
+		manifest, err = inspectRemote(ctx, remote, remoteDir, key)
+		if err != nil {
+			return objectstore.Prepared{}, err
+		}
+		download = func(destination string) error {
+			return downloadMembers(ctx, remote, remoteDir, destination, manifest.Files)
+		}
 	}
 	if manifest.BundleSHA256 != strings.ToLower(expected) {
 		return objectstore.Prepared{}, errors.New("Tier 2 bundle hash does not match the trusted index")
 	}
-	if err := ensureLocalDir(stagingRoot); err != nil {
-		return objectstore.Prepared{}, err
+	if ledger == nil || ledger.MinFree() < uint64(s.minFreeBytes) || s.minFreeBytes < 0 {
+		return objectstore.Prepared{}, errors.New("local disk reserve ledger is missing or too small")
 	}
-	free, err := s.freeBytes(stagingRoot)
-	if err != nil {
-		return objectstore.Prepared{}, fmt.Errorf("check local recall space: %w", err)
-	}
-	if manifest.RawBytes > int64(^uint64(0)>>1)-s.minFreeBytes || free < uint64(manifest.RawBytes+s.minFreeBytes) {
-		return objectstore.Prepared{}, errors.New("local disk reserve blocks Tier 2 recall")
-	}
-	stage, err := os.MkdirTemp(stagingRoot, ".fiesta-tier2-fetch-")
+	size, err := localspace.StageSize(manifest.RawBytes, len(manifest.Files))
 	if err != nil {
 		return objectstore.Prepared{}, err
 	}
-	prepared := objectstore.Prepared{Path: stage, Manifest: manifest}
+	stage, err := ledger.NewStage(ctx, stagingRoot, size, localspace.Reference{
+		Source: "tier2", Dimension: key.Dimension, RegionX: key.RegionX, RegionZ: key.RegionZ,
+		BundleSHA256: manifest.BundleSHA256,
+	})
+	if err != nil {
+		return objectstore.Prepared{}, err
+	}
+	prepared := objectstore.NewPrepared(stage, manifest)
 	failed := true
 	defer func() {
 		if failed {
-			_ = prepared.Cleanup()
+			err = errors.Join(err, prepared.Cleanup())
 		}
 	}()
-	for _, file := range manifest.Files {
-		if err := ctx.Err(); err != nil {
-			return objectstore.Prepared{}, err
-		}
-		componentDir := pathJoinLocal(stage, file.Component)
-		if err := os.Mkdir(componentDir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
-			return objectstore.Prepared{}, err
-		}
-		remoteFile, err := remote.Open(path.Join(remoteDir, file.Component, file.Filename))
-		if err != nil {
-			return objectstore.Prepared{}, err
-		}
-		if err := downloadFile(ctx, remoteFile, pathJoinLocal(componentDir, file.Filename), file); err != nil {
-			_ = remoteFile.Close()
-			return objectstore.Prepared{}, err
-		}
-		if err := remoteFile.Close(); err != nil {
-			return objectstore.Prepared{}, err
-		}
+	if err := download(prepared.Path); err != nil {
+		return objectstore.Prepared{}, err
 	}
-	if err := writeLocalManifest(stage, manifest); err != nil {
+	if err := writeLocalManifest(prepared.Path, manifest); err != nil {
 		return objectstore.Prepared{}, err
 	}
 	failed = false
 	return prepared, nil
 }
 
-func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected string) error {
+func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected string) (err error) {
 	if err := validKey(key); err != nil {
 		return err
 	}
@@ -315,16 +468,40 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected stri
 		return err
 	}
 	defer remote.Close()
-	root := s.objectPath(key)
-	manifest, err := verifyRemote(ctx, remote, root, key)
+	defer func() {
+		if err == nil && s.quotaConfig != nil {
+			err = osquota.SyncRemoteRemoval(ctx, *s.quotaConfig, s.root, s.objectPath(key), s.tier2Limits.Hard)
+		}
+	}()
+	root, err := s.checkedObjectPath(remote, key)
+	if errors.Is(err, objectstore.ErrObjectAbsent) {
+		return nil
+	}
 	if err != nil {
 		return err
+	}
+	manifest, err := verifyRemote(ctx, remote, root, key)
+	if err != nil {
+		inspection, inspectErr := inspectRemoteForRemoval(ctx, remote, root, key, expected)
+		if inspectErr != nil {
+			return errors.Join(err, inspectErr)
+		}
+		if !inspection.exists {
+			return nil
+		}
+		if inspection.empty {
+			return removeRemoteIfPresent(remote, root, true)
+		}
+		if !inspection.missing {
+			return err
+		}
+		manifest = inspection.manifest
 	}
 	if manifest.BundleSHA256 != strings.ToLower(expected) {
 		return errors.New("Tier 2 bundle hash does not match the trusted index")
 	}
 	for _, file := range manifest.Files {
-		if err := remote.Remove(path.Join(root, file.Component, file.Filename)); err != nil {
+		if err := removeRemoteIfPresent(remote, path.Join(root, file.Component, file.Filename), false); err != nil {
 			return err
 		}
 	}
@@ -333,17 +510,68 @@ func (s *Store) RemoveVerified(ctx context.Context, key index.Key, expected stri
 		components[file.Component] = true
 	}
 	for component := range components {
-		if err := remote.RemoveDirectory(path.Join(root, component)); err != nil {
+		if err := removeRemoteIfPresent(remote, path.Join(root, component), true); err != nil {
 			return err
 		}
 	}
-	if err := remote.Remove(path.Join(root, "manifest.json")); err != nil {
+	if err := removeRemoteIfPresent(remote, path.Join(root, "manifest.json"), false); err != nil {
 		return err
 	}
-	return remote.RemoveDirectory(root)
+	return removeRemoteIfPresent(remote, root, true)
+}
+
+func removeRemoteIfPresent(remote remoteFS, name string, directory bool) error {
+	info, err := remote.Lstat(name)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if directory {
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("refusing to remove a non-directory or symlink")
+		}
+		err = remote.RemoveDirectory(name)
+	} else {
+		if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("refusing to remove a non-regular file or symlink")
+		}
+		err = remote.Remove(name)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 func (s *Store) connect(ctx context.Context) (remoteFS, error) {
+	if s.open == nil || !path.IsAbs(s.root) || path.Clean(s.root) != s.root || s.root == "/" {
+		return nil, errors.New("SFTP store is not configured")
+	}
+	var remote remoteFS
+	var err error
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		var session *sftptransport.Session
+		session, err = osquota.DialVerifiedVolume(ctx, *s.quotaConfig, s.accountRoot, s.tier2Limits.Hard)
+		if err != nil {
+			return nil, fmt.Errorf("verify dedicated Tier 2 volume: %w", err)
+		}
+		remote = &sftpFS{session: session}
+	} else {
+		return s.openChecked(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyRemoteDirs(remote, s.root); err != nil {
+		_ = remote.Close()
+		return nil, fmt.Errorf("Tier 2 root is unavailable or unsafe: %w", err)
+	}
+	return remote, nil
+}
+
+func (s *Store) openChecked(ctx context.Context) (remoteFS, error) {
 	if s.open == nil || !path.IsAbs(s.root) || path.Clean(s.root) != s.root || s.root == "/" {
 		return nil, errors.New("SFTP store is not configured")
 	}
@@ -362,19 +590,79 @@ func (s *Store) objectPath(key index.Key) string {
 	return path.Join(s.root, "objects", key.Dimension, fmt.Sprintf("r.%d.%d", key.RegionX, key.RegionZ))
 }
 
-func (s *Store) lock(ctx context.Context, key index.Key) (func(), error) {
-	s.mu.Lock()
-	gate := s.locks[key]
-	if gate == nil {
-		gate = make(chan struct{}, 1)
-		gate <- struct{}{}
-		s.locks[key] = gate
+// The connected store root has already been verified. Missing descendants
+// mean absence, while symlinks and errors never authorize cleanup.
+func (s *Store) checkedObjectPath(remote remoteFS, key index.Key) (string, error) {
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		if err := verifyRemoteDirs(remote, s.root); err != nil {
+			return "", errors.New("dedicated Tier 2 volume is unavailable")
+		}
 	}
-	s.mu.Unlock()
+	return s.checkedObjectDescendants(remote, key)
+}
+
+// The caller must have verified every component of the store root.
+func (s *Store) checkedObjectDescendants(remote remoteFS, key index.Key) (string, error) {
+	root := s.objectPath(key)
+	for _, name := range []string{path.Join(s.root, "objects"), path.Dir(root), root} {
+		info, err := remote.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			return "", errors.Join(objectstore.ErrObjectAbsent, err)
+		}
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return "", errors.New("unsafe Tier 2 object directory")
+		}
+	}
+	return root, nil
+}
+
+func (s *Store) ensureDirs(remote remoteFS, target string) error {
+	if s.quotaConfig != nil && s.quotaConfig.QuotaVolumeImage != "" {
+		return ensureDirsBelowRoot(remote, s.root, target)
+	}
+	return ensureRemoteDirs(remote, target)
+}
+
+func (s *Store) lock(ctx context.Context, key index.Key) (func(), error) {
+	if s == nil || s.root == "" {
+		return nil, errors.New("SFTP store is not initialized")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	id := regionLockID{authority: s.authority, root: s.root, key: key}
+	regionLocks.Lock()
+	lock := regionLocks.locks[id]
+	if lock == nil {
+		lock = &regionLock{gate: make(chan struct{}, 1)}
+		regionLocks.locks[id] = lock
+	}
+	lock.refs++
+	regionLocks.Unlock()
+	releaseRef := func() {
+		regionLocks.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(regionLocks.locks, id)
+		}
+		regionLocks.Unlock()
+	}
 	select {
-	case <-gate:
-		return func() { gate <- struct{}{} }, nil
+	case lock.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-lock.gate
+			releaseRef()
+			return nil, err
+		}
+		return func() {
+			<-lock.gate
+			releaseRef()
+		}, nil
 	case <-ctx.Done():
+		releaseRef()
 		return nil, ctx.Err()
 	}
 }
@@ -474,11 +762,3 @@ func randomStageName() (string, error) {
 }
 
 func pathJoinLocal(parts ...string) string { return path.Join(parts...) }
-
-func availableBytes(root string) (uint64, error) {
-	var stat unix.Statfs_t
-	if err := unix.Statfs(root, &stat); err != nil {
-		return 0, err
-	}
-	return stat.Bavail * uint64(stat.Bsize), nil
-}

@@ -3,7 +3,9 @@ package sftptransport
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/x509"
 	"encoding/pem"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/pkg/sftp"
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/sys/unix"
 )
 
 func TestVerifyHostKeyPinsExactKey(t *testing.T) {
@@ -42,6 +45,38 @@ func TestVerifyHostKeyPinsExactKey(t *testing.T) {
 	}
 	if err := VerifyHostKey(expected, other.PublicKey()); err == nil {
 		t.Fatal("accepted an unpinned host key")
+	}
+}
+
+func TestSmallSegmentControl(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	dialer := net.Dialer{Control: smallSegmentControl, Timeout: 3 * time.Second}
+	conn, err := dialer.DialContext(context.Background(), "tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	raw, err := conn.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mss int
+	var userTimeout int
+	var socketErr error
+	if err := raw.Control(func(fd uintptr) {
+		mss, socketErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_MAXSEG)
+		if socketErr == nil {
+			userTimeout, socketErr = unix.GetsockoptInt(int(fd), unix.IPPROTO_TCP, unix.TCP_USER_TIMEOUT)
+		}
+	}); err != nil || socketErr != nil || mss <= 0 || mss > 1200 {
+		t.Fatalf("negotiated MSS %d, control error %v, socket error %v", mss, err, socketErr)
+	}
+	if userTimeout != 60000 {
+		t.Fatalf("TCP user timeout = %d, want 60000 ms", userTimeout)
 	}
 }
 
@@ -89,10 +124,28 @@ func TestReadSignerRejectsSymlinkAndLoosePermissions(t *testing.T) {
 	}
 }
 
+func TestReadSignerRejectsHardlinksAndNonRegularFiles(t *testing.T) {
+	key, _ := writeTestKey(t, "identity")
+	link := key + ".link"
+	if err := os.Link(key, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSigner(key); err == nil {
+		t.Fatal("accepted a multiply linked identity")
+	}
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := unix.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSigner(fifo); err == nil {
+		t.Fatal("accepted a FIFO identity")
+	}
+}
+
 func TestDialPinsHostAndRejectsServerWithoutFsync(t *testing.T) {
 	clientKey, clientSigner := writeTestKey(t, "client")
 	_, hostSigner := writeTestKey(t, "host")
-	address, stop := testSSHServer(t, hostSigner, clientSigner.PublicKey())
+	address, stop := testSSHServer(t, clientSigner.PublicKey(), hostSigner)
 	defer stop()
 	cfg := Config{
 		Address:        address,
@@ -110,6 +163,47 @@ func TestDialPinsHostAndRejectsServerWithoutFsync(t *testing.T) {
 	cfg.HostKeySHA256 = ssh.FingerprintSHA256(clientSigner.PublicKey())
 	if _, err := Dial(ctx, cfg); err == nil || !strings.Contains(err.Error(), "pinned fingerprint") {
 		t.Fatalf("Dial error = %v, want host-key pin rejection", err)
+	}
+}
+
+func TestDialSelectsPinnedHostKeyOnMultiKeyServer(t *testing.T) {
+	clientKey, clientSigner := writeTestKey(t, "client")
+	_, ed25519Signer := writeTestKey(t, "ed25519")
+	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecdsaSigner, err := ssh.NewSignerFromKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	address, stop := testSSHServer(t, clientSigner.PublicKey(), ecdsaSigner, ed25519Signer)
+	defer stop()
+	cfg := Config{Address: address, Username: "test", IdentityFile: clientKey, Root: "/tier2",
+		HostKeySHA256: ssh.FingerprintSHA256(ed25519Signer.PublicKey()), ConnectTimeout: 3 * time.Second}
+	for _, tc := range []struct{ algorithm, fingerprint string }{
+		{"", ssh.FingerprintSHA256(ed25519Signer.PublicKey())},
+		{ssh.KeyAlgoED25519, ssh.FingerprintSHA256(ed25519Signer.PublicKey())},
+		{ssh.KeyAlgoECDSA256, ssh.FingerprintSHA256(ecdsaSigner.PublicKey())},
+	} {
+		cfg.HostKeyAlgorithm, cfg.HostKeySHA256 = tc.algorithm, tc.fingerprint
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		client, err := DialSSH(ctx, cfg)
+		cancel()
+		if err != nil {
+			t.Fatalf("algorithm %q: %v", tc.algorithm, err)
+		}
+		_ = client.Close()
+	}
+	cfg.HostKeyAlgorithm = ssh.KeyAlgoED25519
+	cfg.HostKeySHA256 = ssh.FingerprintSHA256(ecdsaSigner.PublicKey())
+	if client, err := DialSSH(context.Background(), cfg); err == nil {
+		_ = client.Close()
+		t.Fatal("accepted a fingerprint for a different host key")
+	}
+	cfg.HostKeyAlgorithm = "ssh-dss"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("accepted an unsupported host-key algorithm")
 	}
 }
 
@@ -138,7 +232,7 @@ func writeTestKey(t *testing.T, name string) (string, ssh.Signer) {
 	return filename, signer
 }
 
-func testSSHServer(t *testing.T, hostKey ssh.Signer, clientKey ssh.PublicKey) (string, func()) {
+func testSSHServer(t *testing.T, clientKey ssh.PublicKey, hostKeys ...ssh.Signer) (string, func()) {
 	t.Helper()
 	root := t.TempDir()
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -151,7 +245,9 @@ func testSSHServer(t *testing.T, hostKey ssh.Signer, clientKey ssh.PublicKey) (s
 		}
 		return nil, errors.New("untrusted client key")
 	}}
-	serverConfig.AddHostKey(hostKey)
+	for _, hostKey := range hostKeys {
+		serverConfig.AddHostKey(hostKey)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

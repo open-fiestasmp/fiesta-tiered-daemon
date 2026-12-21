@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/osquota"
 )
 
 const (
@@ -35,6 +36,10 @@ type Position struct {
 type Evidence struct {
 	Now                    time.Time
 	IdleTTL                time.Duration
+	AccessSnapshotAt       time.Time
+	AccessVerified         bool
+	TrackingStartedAt      time.Time
+	RegionAccessAt         time.Time
 	ProximityBarrierAt     time.Time
 	PlayerSnapshotAt       time.Time
 	PlayerSnapshotVerified bool
@@ -49,9 +54,12 @@ type Evidence struct {
 	QuotaVerified          bool
 	Tier2UsedBytes         int64
 	Tier2ReservedBytes     int64
-	GitStagingBytes        int64
+	ExternalBytes          int64
 	Tier2HardLimit         int64
 	Tier2HighWater         int64
+	ConfiguredTier2Limit   int64
+	OSQuota                osquota.Proof
+	OSQuotaPath            string
 	ChunkyBarrierAt        time.Time
 	ChunkyBarrierHeld      bool
 }
@@ -65,7 +73,8 @@ type Decision struct {
 // passes the dry-run gates. It does not collect evidence or mutate any state.
 func Evaluate(candidate Candidate, evidence Evidence) Decision {
 	var reasons []string
-	if evidence.Now.IsZero() || evidence.IdleTTL <= 0 || candidate.LastAccessed.IsZero() || candidate.LastAccessed.After(evidence.Now) || evidence.Now.Sub(candidate.LastAccessed) < evidence.IdleTTL {
+	limits, limitsErr := index.Tier2LimitsFor(evidence.ConfiguredTier2Limit)
+	if !accessCold(candidate.LastAccessed, evidence) {
 		reasons = append(reasons, "region is not verified idle beyond the configured TTL")
 	}
 	if candidate.Pinned {
@@ -116,16 +125,27 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 	}
 	if !fresh(evidence.Now, evidence.QuotaMeasuredAt) || !evidence.QuotaVerified {
 		reasons = append(reasons, "Tier 2 quota measurement is missing, stale, or unverified")
-	} else if evidence.Tier2HardLimit != index.Tier2HardLimit || evidence.Tier2HighWater != index.Tier2HighWater || evidence.Tier2UsedBytes < 0 || evidence.Tier2ReservedBytes < 0 || evidence.GitStagingBytes < 0 {
+	} else if limitsErr != nil || evidence.Tier2HardLimit != limits.Hard || evidence.Tier2HighWater != limits.High || evidence.Tier2UsedBytes < 0 || evidence.Tier2ReservedBytes < 0 || evidence.ExternalBytes < 0 {
 		reasons = append(reasons, "shared Tier 2 quota does not match the enforced limits or has invalid usage")
 	} else {
-		usage := []int64{evidence.Tier2UsedBytes, evidence.Tier2ReservedBytes, evidence.GitStagingBytes, candidate.BundleBytes}
+		usage := []int64{evidence.Tier2UsedBytes, evidence.Tier2ReservedBytes, evidence.ExternalBytes, candidate.BundleBytes}
 		if exceeds(evidence.Tier2HardLimit, usage...) {
-			reasons = append(reasons, "Tier 2 hard limit would be exceeded, including Git staging")
+			reasons = append(reasons, "Tier 2 hard limit would be exceeded, including external files")
 		}
 		if exceeds(evidence.Tier2HighWater, usage...) {
-			reasons = append(reasons, "Tier 2 high-water mark would be exceeded, including Git staging")
+			reasons = append(reasons, "Tier 2 high-water mark would be exceeded, including external files")
 		}
+	}
+	if !fresh(evidence.Now, evidence.OSQuota.MeasuredAt()) {
+		reasons = append(reasons, "OS-enforced Tier 2 quota measurement is missing, stale, or unverified")
+	} else if evidence.OSQuota.Path() != evidence.OSQuotaPath {
+		reasons = append(reasons, "OS-enforced Tier 2 quota does not match the configured subvolume path")
+	} else if limitsErr != nil || evidence.OSQuota.LimitBytes() != limits.Hard || evidence.OSQuota.UsedBytes() < 0 {
+		reasons = append(reasons, "OS-enforced Tier 2 quota does not match the hard limit or has invalid usage")
+	} else if exceeds(evidence.OSQuota.LimitBytes(), evidence.OSQuota.UsedBytes(), candidate.BundleBytes) {
+		reasons = append(reasons, "OS-enforced Tier 2 quota would be exceeded")
+	} else if exceeds(evidence.OSQuota.LimitBytes(), evidence.OSQuota.UsedBytes(), evidence.OSQuota.ExternalBytes(), candidate.BundleBytes) {
+		reasons = append(reasons, "combined Tier 2 storage budget would be exceeded")
 	}
 	sort.Strings(reasons)
 	return Decision{Eligible: len(reasons) == 0, Reasons: reasons}
@@ -136,8 +156,11 @@ func Evaluate(candidate Candidate, evidence Evidence) Decision {
 // quota growth and source-bundle scanning; the caller must independently
 // verify the remote object and have the source remover validate every file it
 // finds before unlinking it.
-func EvaluateReadyRemoval(key index.Key, paths []string, evidence Evidence) Decision {
+func EvaluateReadyRemoval(key index.Key, paths []string, lastAccessed time.Time, evidence Evidence) Decision {
 	var reasons []string
+	if !accessCold(lastAccessed, evidence) {
+		reasons = append(reasons, "region is not verified idle beyond the configured TTL")
+	}
 	if key.Dimension != "overworld" && key.Dimension != "nether" && key.Dimension != "end" {
 		reasons = append(reasons, "region dimension is invalid")
 	}
@@ -173,6 +196,20 @@ func EvaluateReadyRemoval(key index.Key, paths []string, evidence Evidence) Deci
 	}
 	sort.Strings(reasons)
 	return Decision{Eligible: len(reasons) == 0, Reasons: reasons}
+}
+
+func accessCold(indexAccess time.Time, evidence Evidence) bool {
+	if !fresh(evidence.Now, evidence.AccessSnapshotAt) || !evidence.AccessVerified ||
+		evidence.IdleTTL <= 0 || indexAccess.IsZero() || evidence.TrackingStartedAt.IsZero() {
+		return false
+	}
+	latest := indexAccess
+	for _, observed := range []time.Time{evidence.TrackingStartedAt, evidence.RegionAccessAt} {
+		if observed.After(latest) {
+			latest = observed
+		}
+	}
+	return !latest.After(evidence.Now) && evidence.Now.Sub(latest) >= evidence.IdleTTL
 }
 
 func fresh(now, observed time.Time) bool {
