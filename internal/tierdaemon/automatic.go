@@ -62,8 +62,7 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 	var cursor discoveryCursor
 	plan := func(ctx context.Context, target uint64) (Plan, error) {
 		p, err := r.Plan(ctx, target)
-		if err != nil || p.LocalFreeBytes >= target || !p.RemoteMeasured ||
-			(p.RemoteHeadroomBytes < 8192 && !config.RetireRetained) {
+		if err != nil || !shouldDiscover(p, target, config.RetireRetained) {
 			return p, err
 		}
 		// Newly indexed regions start their idle timer now and cannot appear
@@ -81,6 +80,14 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 		retire = r.retireNext
 	}
 	return runAutomatic(ctx, config, plan, r.Pilot, retire, report)
+}
+
+func shouldDiscover(p Plan, target uint64, retireRetained bool) bool {
+	// Retire blocked copies before taking additional writer barriers.
+	if p.LocalFreeBytes >= target || !p.RemoteMeasured || (p.MoveBlockedByHeadroom && retireRetained) {
+		return false
+	}
+	return p.RemoteHeadroomBytes >= 8192 || retireRetained
 }
 
 func runAutomatic(ctx context.Context, config AutomaticConfig,

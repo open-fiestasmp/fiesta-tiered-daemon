@@ -77,6 +77,30 @@ func TestAutomaticDoesNotAcquireWriterBarriersWhenSpaceIsSufficient(t *testing.T
 	}
 }
 
+func TestShouldDiscover(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		plan   Plan
+		retire bool
+		want   bool
+	}{
+		{name: "local space sufficient", plan: Plan{LocalFreeBytes: 100, RemoteMeasured: true}},
+		{name: "remote unmeasured"},
+		{name: "blocked move without retirement", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 10000, MoveBlockedByHeadroom: true}, want: true},
+		{name: "blocked move with retirement", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 10000, MoveBlockedByHeadroom: true}, retire: true},
+		{name: "retire before discovery", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retire: true},
+		{name: "no headroom or retirement", plan: Plan{RemoteMeasured: true}},
+		{name: "discovery with retirement", plan: Plan{RemoteMeasured: true}, retire: true, want: true},
+		{name: "headroom available", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 8192}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldDiscover(tc.plan, 100, tc.retire); got != tc.want {
+				t.Fatalf("shouldDiscover = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAutomaticStep(t *testing.T) {
 	key := index.Key{Dimension: "overworld", RegionX: 2, RegionZ: 3}
 	candidate := Candidate{Key: key, Bytes: 8192}
