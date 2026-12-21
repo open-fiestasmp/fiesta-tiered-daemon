@@ -13,6 +13,19 @@ import (
 
 var errNoRetirementCandidate = errors.New("no eligible retained copy")
 
+func (r *Runtime) hasRetirementCandidate() (bool, error) {
+	r.lifetime.RLock()
+	defer r.lifetime.RUnlock()
+	if r.closing || r.index == nil {
+		return false, errors.New("runtime is not ready")
+	}
+	_, err := r.index.NextRetirementCandidate(time.Now().Add(-pilotIdleTime), PilotMaxBytes, index.Key{})
+	if errors.Is(err, index.ErrNotFound) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // Retire removes one retained remote duplicate after verifying the complete
 // local copy under the same writer barriers used for a pilot. It is opt-in.
 func (r *Runtime) Retire(ctx context.Context, key index.Key) (int64, error) {

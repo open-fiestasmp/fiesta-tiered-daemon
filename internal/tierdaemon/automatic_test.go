@@ -87,8 +87,8 @@ func TestShouldDiscover(t *testing.T) {
 		{name: "local space sufficient", plan: Plan{LocalFreeBytes: 100, RemoteMeasured: true}},
 		{name: "remote unmeasured"},
 		{name: "blocked move without retirement", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 10000, MoveBlockedByHeadroom: true}, want: true},
-		{name: "blocked move with retirement", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 10000, MoveBlockedByHeadroom: true}, retire: true},
-		{name: "retire before discovery", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retire: true},
+		{name: "small headroom can discover smaller regions", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 10000, MoveBlockedByHeadroom: true}, retire: true, want: true},
+		{name: "no headroom for discovery", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retire: true},
 		{name: "no headroom or retirement", plan: Plan{RemoteMeasured: true}},
 		{name: "discovery with retirement", plan: Plan{RemoteMeasured: true}, retire: true, want: true},
 		{name: "headroom available", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 8192}, want: true},
@@ -98,6 +98,60 @@ func TestShouldDiscover(t *testing.T) {
 				t.Fatalf("shouldDiscover = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestHasRetirementCandidate(t *testing.T) {
+	f := newFixture(t)
+	r, err := start(context.Background(), f.cfg, f.deps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if found, err := r.hasRetirementCandidate(); err != nil || found {
+		t.Fatalf("empty index: found %v, error %v", found, err)
+	}
+	now := time.Now()
+	old := now.Add(-8 * time.Hour)
+	hash := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	key := index.Key{Dimension: "overworld", RegionX: 42}
+	region := index.Region{Key: key, Filename: "r.42.0.mca", Tier: index.India, State: index.Active,
+		RawBytes: 8192, StoredBytes: 8192, SHA256: hash, LastAccessed: old, LastModified: old}
+	if err := r.index.InsertLocal(region); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.index.ConfigureQuota(index.USA, index.Tier2HardLimit, index.Tier2HighWater, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.index.ReconcileExternalUsage(index.USA, 0, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.index.TryReserve(index.USA, "fixture", 8192, false, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.index.BeginMove(key, index.USA, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.index.ReadyMove(key, index.USA, 8192, hash, hash, "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.index.CommitMove(key, index.USA, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.index.BeginRecall(key, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.index.CommitRecall(key, 8192, hash, old); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := r.hasRetirementCandidate(); err != nil || !found {
+		t.Fatalf("retained copy: found %v, error %v", found, err)
+	}
+	if err := r.index.SetPinned(key, true); err != nil {
+		t.Fatal(err)
+	}
+	if found, err := r.hasRetirementCandidate(); err != nil || found {
+		t.Fatalf("pinned copy: found %v, error %v", found, err)
 	}
 }
 

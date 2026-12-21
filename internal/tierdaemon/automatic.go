@@ -62,8 +62,17 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 	var cursor discoveryCursor
 	plan := func(ctx context.Context, target uint64) (Plan, error) {
 		p, err := r.Plan(ctx, target)
-		if err != nil || !shouldDiscover(p, target, config.RetireRetained) {
+		if err != nil || p.LocalFreeBytes >= target || !p.RemoteMeasured {
 			return p, err
+		}
+		if p.MoveBlockedByHeadroom && config.RetireRetained && r.cfg.AllowRetirement {
+			available, err := r.hasRetirementCandidate()
+			if err != nil || available {
+				return p, err
+			}
+		}
+		if !shouldDiscover(p, target, config.RetireRetained) {
+			return p, nil
 		}
 		// Newly indexed regions start their idle timer now and cannot appear
 		// in this pass's candidates. Avoid taking writer barriers while idle.
@@ -83,11 +92,10 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 }
 
 func shouldDiscover(p Plan, target uint64, retireRetained bool) bool {
-	// Retire blocked copies before taking additional writer barriers.
-	if p.LocalFreeBytes >= target || !p.RemoteMeasured || (p.MoveBlockedByHeadroom && retireRetained) {
+	if p.LocalFreeBytes >= target || !p.RemoteMeasured {
 		return false
 	}
-	return p.RemoteHeadroomBytes >= 8192 || retireRetained
+	return p.RemoteHeadroomBytes >= 8192 || (retireRetained && !p.MoveBlockedByHeadroom)
 }
 
 func runAutomatic(ctx context.Context, config AutomaticConfig,
