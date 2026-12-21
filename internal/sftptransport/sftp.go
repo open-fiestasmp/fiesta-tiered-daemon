@@ -42,6 +42,7 @@ type Session struct {
 	SFTP      *sftp.Client
 	Root      string
 	closed    chan struct{}
+	cancel    context.CancelFunc
 	closeOnce sync.Once
 	closeErr  error
 }
@@ -54,11 +55,16 @@ func (s *Session) Close() error {
 		if s.closed != nil {
 			close(s.closed)
 		}
-		if s.SFTP != nil {
-			s.closeErr = s.SFTP.Close()
+		if s.cancel != nil {
+			s.cancel()
 		}
+		// Closing the transport first releases pending SFTP requests even if
+		// the remote subsystem has stopped responding.
 		if s.SSH != nil {
-			if err := s.SSH.Close(); s.closeErr == nil {
+			s.closeErr = s.SSH.Close()
+		}
+		if s.SFTP != nil {
+			if err := s.SFTP.Close(); s.closeErr == nil && s.SSH == nil {
 				s.closeErr = err
 			}
 		}
@@ -118,6 +124,13 @@ func OpenSFTP(ctx context.Context, sshClient *ssh.Client, root string) (*Session
 	if sshClient == nil {
 		return nil, errors.New("authenticated SSH client is required")
 	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	opened := false
+	defer func() {
+		if !opened {
+			cancel()
+		}
+	}()
 	stop := context.AfterFunc(ctx, func() { _ = sshClient.Close() })
 	sftpClient, err := sftp.NewClient(sshClient, sftp.MaxPacket(32<<10),
 		sftp.MaxConcurrentRequestsPerFile(32), sftp.UseConcurrentWrites(true))
@@ -127,21 +140,22 @@ func OpenSFTP(ctx context.Context, sshClient *ssh.Client, root string) (*Session
 		return nil, fmt.Errorf("start Tier 2 SFTP: %w", err)
 	}
 	if _, ok := sftpClient.HasExtension("fsync@openssh.com"); !ok {
-		_ = sftpClient.Close()
 		_ = sshClient.Close()
+		_ = sftpClient.Close()
 		return nil, errors.New("Tier 2 SFTP server lacks fsync@openssh.com")
 	}
 	if _, ok := sftpClient.HasExtension("posix-rename@openssh.com"); !ok {
-		_ = sftpClient.Close()
 		_ = sshClient.Close()
+		_ = sftpClient.Close()
 		return nil, errors.New("Tier 2 SFTP server lacks posix-rename@openssh.com")
 	}
 	if err := ctx.Err(); err != nil {
-		_ = sftpClient.Close()
 		_ = sshClient.Close()
+		_ = sftpClient.Close()
 		return nil, err
 	}
-	session := &Session{SSH: sshClient, SFTP: sftpClient, Root: root, closed: make(chan struct{})}
+	session := &Session{SSH: sshClient, SFTP: sftpClient, Root: root, closed: make(chan struct{}), cancel: cancel}
+	opened = true
 	if ctx.Done() != nil {
 		go func() {
 			select {

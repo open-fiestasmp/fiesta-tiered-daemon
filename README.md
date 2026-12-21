@@ -374,6 +374,8 @@ to run the read-only bundle reader over the pinned SSH connection. The reader
 streams the manifest and members in one channel. The daemon checks the trusted
 index hash, each file hash and the remote exit status before installing data.
 The stream has a two-minute deadline. Other quota modes retain SFTP reads.
+SFTP sessions have a five-minute lifetime and close the SSH transport first
+to release requests if the remote subsystem stops responding.
 
 The disposable Btrfs integration script also tests the remote collector over
 an ephemeral loopback SSH connection. It does not modify Luna.
