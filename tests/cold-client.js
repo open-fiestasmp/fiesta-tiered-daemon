@@ -17,6 +17,10 @@ const client = mc.createClient({
 })
 const started = performance.now()
 let loginAt
+let targetPositionAt
+let targetPositionWallMs
+let firstChunkAfterPositionAt
+let chunksBeforeTarget = 0
 let receivedTarget = false
 let stopping = false
 const poll = setInterval(() => {
@@ -32,12 +36,31 @@ const timeout = setTimeout(() => {
   client.end()
 }, Number(process.env.FIESTA_TEST_CLIENT_TIMEOUT_MS ?? 90000))
 client.on('packet', (packet, meta) => {
-  if (meta.name === 'position') client.write('teleport_confirm', { teleportId: packet.teleportId })
-  if (meta.name === 'map_chunk' && packet.x === targetX && packet.z === targetZ && !receivedTarget) {
+  if (meta.name === 'chunk_batch_finished') {
+    client.write('chunk_batch_received', { chunksPerTick: 9 })
+  }
+  if (meta.name === 'position') {
+    if (targetPositionAt === undefined && Math.floor(packet.x / 16) === targetX &&
+        Math.floor(packet.z / 16) === targetZ) {
+      targetPositionAt = performance.now()
+      targetPositionWallMs = Date.now()
+    }
+    client.write('teleport_confirm', { teleportId: packet.teleportId })
+  }
+  if (meta.name === 'map_chunk' && targetPositionAt !== undefined && !receivedTarget) {
+    firstChunkAfterPositionAt ??= performance.now()
+    if (packet.x !== targetX || packet.z !== targetZ) {
+      chunksBeforeTarget++
+      return
+    }
     receivedTarget = true
     const timing = JSON.stringify({
       clientElapsedMs: Math.round(performance.now() - started),
       loginToChunkMs: loginAt === undefined ? null : Math.round(performance.now() - loginAt),
+      positionToChunkMs: targetPositionAt === undefined ? null : Math.round(performance.now() - targetPositionAt),
+      positionToFirstChunkMs: Math.round(firstChunkAfterPositionAt - targetPositionAt),
+      chunksBeforeTarget,
+      targetPositionWallMs: targetPositionWallMs ?? null,
       receivedAtMs: Date.now()
     })
     fs.writeFileSync(`${received}.tmp`, timing)

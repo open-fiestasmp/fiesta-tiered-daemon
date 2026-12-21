@@ -347,3 +347,16 @@ lifetime. A stalled-server regression passed ten race-tested runs.
 Production offload and eviction remain disabled. Independent review, a
 stopped-writer layout migration, recovery validation and a monitored pilot
 are still required before enabling them.
+
+## Pre-generated cold-client fixture — 2026-12-22
+
+An isolated Paper/FUSE test using the dedicated remote volume passed at
+00:02 IST. The loopback client received the target chunk 7.681 seconds after
+the teleport request, including 2.911 seconds after the target position.
+Paper's send event preceded receipt by 10 ms. The fixture had pre-generated
+a seven-by-seven chunk neighborhood. An earlier run with only the target
+chunk seeded took 20.394 seconds from request to receipt.
+
+The Go race suite and vet passed. These synthetic measurements exclude an
+external player's network and do not establish production cold-load latency.
+Production offload and eviction remain disabled.

@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -124,6 +125,22 @@ func TestPaperGuardDisposable(t *testing.T) {
 	})
 	control := filepath.Join(base, "ctl")
 	serverDir := filepath.Join(base, "server")
+	if serverRoot := os.Getenv("FIESTA_TEST_SERVER_ROOT"); serverRoot != "" {
+		if !filepath.IsAbs(serverRoot) {
+			t.Fatal("disposable server root must be absolute")
+		}
+		serverDir, err = os.MkdirTemp(serverRoot, "ft-paper-server-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if dedicatedConfig != "" && t.Failed() {
+				t.Logf("retaining failed disposable server at %s", serverDir)
+				return
+			}
+			_ = os.RemoveAll(serverDir)
+		})
+	}
 	visible := filepath.Join(serverDir, "world")
 	backing := filepath.Join(base, "backing")
 	for _, dir := range []string{control, serverDir, backing} {
@@ -178,7 +195,7 @@ func TestPaperGuardDisposable(t *testing.T) {
 				if !entry.Type().IsRegular() {
 					t.Fatalf("unexpected seeded file %s", entry.Name())
 				}
-				if err := os.Rename(filepath.Join(source, entry.Name()), filepath.Join(target, entry.Name())); err != nil {
+				if err := moveSeedFile(filepath.Join(source, entry.Name()), filepath.Join(target, entry.Name())); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -618,6 +635,96 @@ func TestPaperGuardDisposable(t *testing.T) {
 	}
 }
 
+// The disposable server can live on tmpfs while the backing store is on disk.
+func moveSeedFile(source, destination string) error {
+	err := os.Rename(source, destination)
+	if !errors.Is(err, syscall.EXDEV) {
+		return err
+	}
+	in, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	out, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, info.Mode().Perm())
+	if err != nil {
+		return err
+	}
+	_, writeErr := io.Copy(out, in)
+	modeErr := out.Chmod(info.Mode().Perm())
+	closeErr := out.Close()
+	if writeErr != nil || modeErr != nil || closeErr != nil {
+		_ = os.Remove(destination)
+		return errors.Join(writeErr, modeErr, closeErr)
+	}
+	if err := os.Chtimes(destination, info.ModTime(), info.ModTime()); err != nil {
+		_ = os.Remove(destination)
+		return err
+	}
+	return os.Remove(source)
+}
+
+func TestMoveSeedFile(t *testing.T) {
+	for _, crossDevice := range []bool{false, true} {
+		name := "same filesystem"
+		if crossDevice {
+			name = "different filesystems"
+		}
+		t.Run(name, func(t *testing.T) {
+			sourceDir := t.TempDir()
+			destinationDir := t.TempDir()
+			if crossDevice {
+				var err error
+				destinationDir, err = os.MkdirTemp("/dev/shm", "fiesta-seed-test-")
+				if err != nil {
+					t.Skip("shared memory filesystem unavailable")
+				}
+				t.Cleanup(func() { _ = os.RemoveAll(destinationDir) })
+				from, err := os.Stat(sourceDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				to, err := os.Stat(destinationDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if from.Sys().(*syscall.Stat_t).Dev == to.Sys().(*syscall.Stat_t).Dev {
+					t.Skip("temporary directories share a filesystem")
+				}
+			}
+			source, destination := filepath.Join(sourceDir, "seed"), filepath.Join(destinationDir, "seed")
+			if err := os.WriteFile(source, []byte("fixture"), 0640); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(source, 0640); err != nil {
+				t.Fatal(err)
+			}
+			stamp := time.Unix(1700000000, 0)
+			if err := os.Chtimes(source, stamp, stamp); err != nil {
+				t.Fatal(err)
+			}
+			if err := moveSeedFile(source, destination); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(destination)
+			if err != nil || string(data) != "fixture" {
+				t.Fatalf("moved data = %q, %v", data, err)
+			}
+			info, err := os.Stat(destination)
+			if err != nil || info.Mode().Perm() != 0640 || !info.ModTime().Equal(stamp) {
+				t.Fatalf("moved metadata = %v, %v", info, err)
+			}
+			if _, err := os.Stat(source); !os.IsNotExist(err) {
+				t.Fatalf("source still present: %v", err)
+			}
+		})
+	}
+}
+
 type fixtureObject struct {
 	key  index.Key
 	hash string
@@ -813,9 +920,14 @@ func seedDisposableWorldMode(t *testing.T, jar, serverDir, plugin, base string, 
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "java", "-XX:ActiveProcessorCount=2", "-Xms512M", "-Xmx1G",
-		"-Dfiesta.test.mode="+mode, fmt.Sprintf("-Dfiesta.test.chunkX=%d", chunkX), fmt.Sprintf("-Dfiesta.test.chunkZ=%d", chunkZ),
-		"-Dfiesta.test.result="+filepath.Join(base, "seed-result"), "-jar", jar, "nogui")
+	args := []string{"-XX:ActiveProcessorCount=2", "-Xms512M", "-Xmx1G",
+		"-Dfiesta.test.mode=" + mode, fmt.Sprintf("-Dfiesta.test.chunkX=%d", chunkX), fmt.Sprintf("-Dfiesta.test.chunkZ=%d", chunkZ),
+		"-Dfiesta.test.result=" + filepath.Join(base, "seed-result")}
+	if mode == "seed" {
+		args = append(args, "-Dfiesta.test.seedRadius=3")
+	}
+	args = append(args, "-jar", jar, "nogui")
+	cmd := exec.CommandContext(ctx, "java", args...)
 	cmd.Dir = serverDir
 	log, err := os.Create(filepath.Join(base, "seed.log"))
 	if err != nil {
@@ -891,13 +1003,50 @@ func checkColdClient(t *testing.T, ctx context.Context, base string, db *index.S
 		t.Fatal(err)
 	}
 	var timing struct {
-		ClientElapsedMS int64 `json:"clientElapsedMs"`
-		LoginToChunkMS  int64 `json:"loginToChunkMs"`
+		ClientElapsedMS      int64  `json:"clientElapsedMs"`
+		LoginToChunkMS       int64  `json:"loginToChunkMs"`
+		PositionToChunkMS    *int64 `json:"positionToChunkMs"`
+		PositionToFirstMS    *int64 `json:"positionToFirstChunkMs"`
+		ChunksBeforeTarget   *int64 `json:"chunksBeforeTarget"`
+		TargetPositionWallMS *int64 `json:"targetPositionWallMs"`
+		ReceivedAtMS         int64  `json:"receivedAtMs"`
 	}
 	if err := json.Unmarshal(data, &timing); err != nil || timing.LoginToChunkMS <= 0 {
 		t.Fatalf("invalid client timing: %s, %v", data, err)
 	}
 	t.Logf("loopback client received target chunk %d ms after start, %d ms after login", timing.ClientElapsedMS, timing.LoginToChunkMS)
+	result, err := os.ReadFile(filepath.Join(base, "cold-result"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(result), "\n") {
+		if stamp, ok := strings.CutPrefix(line, "COLD_RESTORE_REQUESTED:"); ok {
+			requestMS, err := strconv.ParseInt(stamp, 10, 64)
+			if err != nil || requestMS <= 0 || timing.ReceivedAtMS < requestMS {
+				t.Fatalf("invalid cold request timing: %q", stamp)
+			}
+			t.Logf("loopback target chunk received %d ms after Paper requested the teleport", timing.ReceivedAtMS-requestMS)
+			if timing.TargetPositionWallMS != nil && *timing.TargetPositionWallMS >= requestMS {
+				t.Logf("loopback target position received %d ms after Paper requested the teleport", *timing.TargetPositionWallMS-requestMS)
+			}
+		}
+		if stamp, ok := strings.CutPrefix(line, "COLD_TARGET_SENT:"); ok {
+			sentMS, err := strconv.ParseInt(stamp, 10, 64)
+			if err != nil || sentMS <= 0 || sentMS > timing.ReceivedAtMS+1000 {
+				t.Fatalf("invalid chunk send timing: %q", stamp)
+			}
+			t.Logf("loopback target chunk received %d ms after Paper's send event", timing.ReceivedAtMS-sentMS)
+			if timing.TargetPositionWallMS != nil {
+				t.Logf("Paper's target send event followed the position packet by %d ms", sentMS-*timing.TargetPositionWallMS)
+			}
+		}
+	}
+	if timing.PositionToChunkMS != nil {
+		t.Logf("loopback target chunk received %d ms after the target position packet", *timing.PositionToChunkMS)
+	}
+	if timing.PositionToFirstMS != nil && timing.ChunksBeforeTarget != nil {
+		t.Logf("loopback first chunk arrived %d ms after the target position, with %d chunk packets before the target", *timing.PositionToFirstMS, *timing.ChunksBeforeTarget)
+	}
 	state, err := db.Get(key)
 	if err != nil || state.Tier != index.India || state.State != index.Active || state.RemoteReady {
 		t.Fatalf("client recall state: %+v, %v", state, err)

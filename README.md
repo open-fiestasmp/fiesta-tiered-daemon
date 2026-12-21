@@ -312,6 +312,9 @@ chunk, moves its region, then verifies the client receives the target chunk and
 Paper finds the saved block. The logged client timing includes local login or
 spawn processing as indicated. It does not measure Luna SFTP or internet latency.
 The seed and test servers run on loopback in a temporary directory.
+Set `FIESTA_TEST_SERVER_ROOT` to an absolute, private directory to place the
+disposable server on a separate filesystem. The fixture copies seeded files
+across filesystems while preserving their metadata.
 
 For an explicitly authorized dedicated-volume test, set
 `FIESTA_TEST_DEDICATED_VOLUME_CONFIG` to an owned mode-0600 quota config and
