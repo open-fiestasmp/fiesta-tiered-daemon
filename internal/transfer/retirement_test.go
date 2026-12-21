@@ -51,7 +51,7 @@ func recalledFixture(t *testing.T) (*moveFixture, index.Retirement) {
 }
 
 func TestRetirementRequiresUnchangedLocalBundleAndHeldGuard(t *testing.T) {
-	for _, change := range []string{"none", "local change", "nearby player", "recent access", "missing quota", "size cap"} {
+	for _, change := range []string{"none", "local change", "pinned", "nearby player", "recent access", "missing quota", "size cap"} {
 		t.Run(change, func(t *testing.T) {
 			f, record := recalledFixture(t)
 			ttl := time.Nanosecond
@@ -59,6 +59,10 @@ func TestRetirementRequiresUnchangedLocalBundleAndHeldGuard(t *testing.T) {
 			case "local change":
 				path := filepath.Join(f.root, "region", "r.0.0.mca")
 				if err := os.WriteFile(path, []byte("changed"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			case "pinned":
+				if err := f.db.SetPinned(f.key, true); err != nil {
 					t.Fatal(err)
 				}
 			case "nearby player":
@@ -88,6 +92,9 @@ func TestRetirementRequiresUnchangedLocalBundleAndHeldGuard(t *testing.T) {
 			}
 			if err == nil {
 				t.Fatal("unsafe retirement was accepted")
+			}
+			if (change == "pinned" || change == "nearby player" || change == "recent access") && !errors.Is(err, ErrRetirementDeferred) {
+				t.Fatalf("expected deferred retirement, got %v", err)
 			}
 			if _, err := f.store.Verify(context.Background(), f.key, record.StoredSHA256); err != nil {
 				t.Fatalf("remote copy was lost: %v", err)

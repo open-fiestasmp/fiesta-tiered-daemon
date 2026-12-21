@@ -284,3 +284,17 @@ about 86 ms on loopback.
 The live host reported Btrfs quotas disabled at that check. The dedicated
 offload volume described above was subsequently verified. Production offload
 remains disabled pending rollout and recovery review.
+
+## Guarded retirement — 2026-12-21
+
+The disposable Paper/FUSE test passed with the pinned SFTP store and an
+isolated filesystem. It verified a complete synthetic recall, guarded removal
+of the retained remote copy, and restart. The cold read took about 10 seconds
+in that run. This is host-side synthetic evidence and does not measure a
+real player's connection or production load.
+
+The optional scheduler can now consider one retained copy per interval when
+remote headroom prevents a move. It uses the same guarded retirement as the
+manual command, requires separate authorization, and retains changed or pinned
+copies. Production eviction and automatic retirement remain disabled pending
+review and rollout checks.

@@ -20,6 +20,9 @@ type RetirementIndex interface {
 	CompleteRetirement(index.Retirement) error
 }
 
+// ErrRetirementDeferred means no remote removal was attempted.
+var ErrRetirementDeferred = errors.New("retirement deferred before removal")
+
 // Retirer removes a retained Tier 2 copy only after checking the complete
 // local copy under the same writer barriers used for eviction. All writers
 // and cleanup calls must share those barriers.
@@ -48,6 +51,9 @@ func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retir
 	}
 	if current.Tier != index.India || current.State != index.Active || current.RemoteReady || current.PendingReady {
 		return errors.New("retirement requires an active local region")
+	}
+	if current.Pinned {
+		return fmt.Errorf("%w: region is pinned", ErrRetirementDeferred)
 	}
 	record, err := r.Index.GetRetirement(requested.Key)
 	if err != nil {
@@ -78,18 +84,25 @@ func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retir
 	if permit == nil {
 		return errors.New("retirement guard returned no permit")
 	}
-	defer func() { err = errors.Join(err, permit.Close()) }()
+	defer func() {
+		if closeErr := permit.Close(); closeErr != nil {
+			err = fmt.Errorf("release retirement guard (previous result: %v): %w", err, closeErr)
+		}
+	}()
 	// The local copy may have changed while the barriers were being acquired.
 	current, err = r.Index.Get(requested.Key)
 	if err != nil || current.Tier != index.India || current.State != index.Active || current.RemoteReady || current.PendingReady {
 		return errors.Join(index.ErrConflict, err)
+	}
+	if current.Pinned {
+		return fmt.Errorf("%w: region is pinned", ErrRetirementDeferred)
 	}
 	currentFiles, err := scan()
 	if err != nil {
 		return fmt.Errorf("verify local retirement copy: %w", err)
 	}
 	if !sameBundleFiles(files, currentFiles) || index.BundleManifestHash(currentFiles) != requested.StoredSHA256 {
-		return errors.New("local copy differs from the retained bundle")
+		return fmt.Errorf("%w: local copy differs from the retained bundle", ErrRetirementDeferred)
 	}
 	evidence, err := permit.Snapshot(ctx)
 	if err != nil {
@@ -105,7 +118,7 @@ func (r *Retirer) Retire(ctx context.Context, root string, requested index.Retir
 	}
 	decision := eviction.EvaluateReadyRemoval(requested.Key, paths, current.LastAccessed, evidence)
 	if !decision.Eligible {
-		return fmt.Errorf("retirement guard denied: %v", decision.Reasons)
+		return fmt.Errorf("%w: guard denied: %v", ErrRetirementDeferred, decision.Reasons)
 	}
 	// Removal is idempotent when an earlier attempt lost its acknowledgement.
 	if err := r.Store.RemoveVerified(ctx, requested.Key, requested.StoredSHA256); err != nil && !errors.Is(err, objectstore.ErrObjectAbsent) {

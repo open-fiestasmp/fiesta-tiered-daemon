@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/chunkylock"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
 )
@@ -17,6 +18,7 @@ import (
 type AutomaticConfig struct {
 	TargetFreeBytes uint64
 	IntervalSeconds int64
+	RetireRetained  bool
 }
 
 func (c AutomaticConfig) validate(reserve uint64) error {
@@ -60,7 +62,8 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 	var cursor discoveryCursor
 	plan := func(ctx context.Context, target uint64) (Plan, error) {
 		p, err := r.Plan(ctx, target)
-		if err != nil || p.LocalFreeBytes >= target || !p.RemoteMeasured || p.RemoteHeadroomBytes < 8192 {
+		if err != nil || p.LocalFreeBytes >= target || !p.RemoteMeasured ||
+			(p.RemoteHeadroomBytes < 8192 && !config.RetireRetained) {
 			return p, err
 		}
 		// Newly indexed regions start their idle timer now and cannot appear
@@ -73,19 +76,26 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 		}
 		return p, nil
 	}
-	return runAutomatic(ctx, config, plan, r.Pilot, report)
+	var retire func(context.Context, index.Key) (index.Key, int64, error)
+	if config.RetireRetained && r.cfg.AllowRetirement {
+		retire = r.retireNext
+	}
+	return runAutomatic(ctx, config, plan, r.Pilot, retire, report)
 }
 
 func runAutomatic(ctx context.Context, config AutomaticConfig,
 	plan func(context.Context, uint64) (Plan, error),
-	move func(context.Context, index.Key) (transfer.Result, error), report func(AutomaticEvent)) error {
-	var last index.Key
+	move func(context.Context, index.Key) (transfer.Result, error),
+	retire func(context.Context, index.Key) (index.Key, int64, error), report func(AutomaticEvent)) error {
+	var last, lastRetired index.Key
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		event, err := automaticStep(ctx, config.TargetFreeBytes, plan, move, last)
-		if event.Key.Dimension != "" {
+		event, err := automaticCycle(ctx, config.TargetFreeBytes, plan, move, retire, last, lastRetired)
+		if event.State == "retired" || event.State == "retirement-deferred" {
+			lastRetired = event.Key
+		} else if event.Key.Dimension != "" {
 			last = event.Key
 		}
 		if report != nil {
@@ -102,6 +112,33 @@ func runAutomatic(ctx context.Context, config AutomaticConfig,
 		case <-timer.C:
 		}
 	}
+}
+
+// A full remote allocation can be relieved by retiring one verified duplicate.
+// Each pass considers a single candidate and rechecks it through Retire.
+func automaticCycle(ctx context.Context, target uint64,
+	plan func(context.Context, uint64) (Plan, error),
+	move func(context.Context, index.Key) (transfer.Result, error),
+	retire func(context.Context, index.Key) (index.Key, int64, error), last, lastRetired index.Key) (AutomaticEvent, error) {
+	p, err := plan(ctx, target)
+	if err == nil && retire != nil && p.LocalFreeBytes < target && p.RemoteMeasured &&
+		p.MoveBlockedByHeadroom && len(p.Candidates) == 0 {
+		key, bytes, retireErr := retire(ctx, lastRetired)
+		switch {
+		case errors.Is(retireErr, errNoRetirementCandidate):
+			return AutomaticEvent{State: "remote-full"}, nil
+		case errors.Is(retireErr, transfer.ErrRetirementDeferred), errors.Is(retireErr, chunkylock.ErrBusy),
+			errors.Is(retireErr, transfer.ErrPaperBusy), errors.Is(retireErr, transfer.ErrPaperUnavailable):
+			return AutomaticEvent{State: "retirement-deferred", Key: key, Error: retireErr}, nil
+		case retireErr != nil:
+			return AutomaticEvent{State: "stopped", Key: key, Error: retireErr}, fmt.Errorf("automatic retirement requires review: %w", retireErr)
+		case bytes < 8192 || bytes > PilotMaxBytes || key.Dimension == "":
+			return AutomaticEvent{State: "stopped", Key: key}, errors.New("unexpected automatic retirement result")
+		default:
+			return AutomaticEvent{State: "retired", Key: key, Bytes: bytes}, nil
+		}
+	}
+	return automaticStep(ctx, target, func(context.Context, uint64) (Plan, error) { return p, err }, move, last)
 }
 
 func automaticStep(ctx context.Context, target uint64,

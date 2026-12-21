@@ -143,7 +143,7 @@ func TestRuntimePaperSFTPDisposable(t *testing.T) {
 		ControlDirectory: filepath.Join(base, "control"), ChunkyLock: filepath.Join(base, "chunky.lock"),
 		PaperService: fmt.Sprintf("fiesta-runtime-test-%d.service", os.Getpid()),
 		Backing:      map[string]string{}, Visible: map[string]string{}, Remote: remote, AccountRoot: account,
-		MinFreeBytes: 15 << 30, AllowPilot: true, Tier2LimitBytes: limit,
+		MinFreeBytes: 15 << 30, AllowPilot: true, AllowRetirement: os.Getenv("FIESTA_TEST_RETIREMENT") == "1", Tier2LimitBytes: limit,
 	}
 	if raw := os.Getenv("FIESTA_TEST_TIER2_LIMIT_BYTES"); raw != "" {
 		cfg.Tier2LimitBytes, err = strconv.ParseInt(raw, 10, 64)
@@ -290,7 +290,7 @@ sys.stdin.read()
 	if err := run("systemctl", "stop", cfg.PaperService); err != nil {
 		t.Fatal(err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
 	defer cancel()
 	// Exercise the real stopped-service and writer locks in both directions.
 	owner, err := startup.AcquireOwner(filepath.Join(cfg.StateDirectory, "owner.lock"))
@@ -465,6 +465,22 @@ sys.stdin.read()
 		t.Fatalf("recalled state %+v: %v", row, err)
 	}
 	cleanRemote = true
+	if cfg.AllowRetirement {
+		// Only the disposable fixture uses a shorter idle interval.
+		if delay := time.Until(row.LastAccessed.Add(1500 * time.Millisecond)); delay > 0 {
+			time.Sleep(delay)
+		}
+		retired, err := r.retireRegion(ctx, key, time.Second)
+		if err != nil || retired <= 0 {
+			t.Fatalf("guarded retirement: %d bytes, %v", retired, err)
+		}
+		if _, err := r.index.GetRetirement(key); !errors.Is(err, index.ErrNotFound) {
+			t.Fatalf("retirement record remains: %v", err)
+		}
+		if _, err := remoteStore.Verify(ctx, key, row.SHA256); !errors.Is(err, objectstore.ErrObjectAbsent) {
+			t.Fatalf("retired remote object remains: %v", err)
+		}
+	}
 	if err := r.Close(); err == nil {
 		t.Fatal("runtime closed while Paper was active")
 	}

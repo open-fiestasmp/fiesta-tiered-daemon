@@ -383,6 +383,9 @@ func validate(c Config) error {
 		if !c.AllowPilot {
 			return errors.New("automatic transfers require explicit pilot authorization")
 		}
+		if c.Automatic.RetireRetained && !c.AllowRetirement {
+			return errors.New("automatic retirement requires explicit retirement authorization")
+		}
 		if err := c.Automatic.validate(c.MinFreeBytes); err != nil {
 			return err
 		}

@@ -29,6 +29,7 @@ type Plan struct {
 	TargetFreeBytes       uint64      `json:"target_free_bytes"`
 	RemoteMeasured        bool        `json:"remote_measured"`
 	RemoteHeadroomBytes   int64       `json:"remote_headroom_bytes"`
+	MoveBlockedByHeadroom bool        `json:"move_blocked_by_headroom"`
 	EstimatedReclaimBytes int64       `json:"estimated_reclaim_bytes"`
 	Candidates            []Candidate `json:"candidates"`
 }
@@ -97,13 +98,10 @@ func buildPlan(db *index.Store, free, target, reserve uint64, q index.Quota, usa
 		remaining = int64(headroom)
 	}
 	plan.RemoteHeadroomBytes = remaining
-	if free >= target || remaining < 8192 {
+	if free >= target {
 		return plan, nil
 	}
-	if remaining > PilotMaxBytes {
-		remaining = PilotMaxBytes
-	}
-	candidates, err := db.BoundedEvictionCandidates(now.Add(-pilotIdleTime), planCandidateLimit, remaining)
+	candidates, err := db.BoundedEvictionCandidates(now.Add(-pilotIdleTime), planCandidateLimit, PilotMaxBytes)
 	if err != nil {
 		return Plan{}, err
 	}
@@ -123,6 +121,7 @@ func buildPlan(db *index.Store, free, target, reserve uint64, q index.Quota, usa
 		plan.Candidates = append(plan.Candidates, Candidate{Key: region.Key, Bytes: region.RawBytes})
 		plan.EstimatedReclaimBytes += region.RawBytes
 	}
+	plan.MoveBlockedByHeadroom = len(candidates) > 0 && len(plan.Candidates) == 0
 	return plan, nil
 }
 

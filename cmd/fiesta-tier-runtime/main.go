@@ -38,6 +38,7 @@ type config struct {
 	Automatic        *struct {
 		TargetFreeBytes uint64 `json:"target_free_bytes"`
 		IntervalSeconds int64  `json:"interval_seconds"`
+		RetireRetained  bool   `json:"retire_retained"`
 	} `json:"automatic"`
 	Remote struct {
 		Address           string `json:"address"`
@@ -99,6 +100,7 @@ func readConfig(path string) (tierdaemon.Config, error) {
 		cfg.Automatic = &tierdaemon.AutomaticConfig{
 			TargetFreeBytes: raw.Automatic.TargetFreeBytes,
 			IntervalSeconds: raw.Automatic.IntervalSeconds,
+			RetireRetained:  raw.Automatic.RetireRetained,
 		}
 	}
 	return cfg, nil

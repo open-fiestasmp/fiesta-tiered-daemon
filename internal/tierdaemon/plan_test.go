@@ -63,7 +63,7 @@ func TestPlanBoundsCandidatesAndAccountsForAllStorage(t *testing.T) {
 	}
 	usage.FreeBytes = 15 << 30
 	plan, err = buildPlan(db, 100000, 200000, 90000, q, usage, now)
-	if err != nil || len(plan.Candidates) != 0 || plan.RemoteHeadroomBytes != 0 {
+	if err != nil || len(plan.Candidates) != 0 || plan.RemoteHeadroomBytes != 0 || !plan.MoveBlockedByHeadroom {
 		t.Fatalf("full filesystem plan: %+v %v", plan, err)
 	}
 	usage.MeasuredAt = now.Add(-index.ExternalUsageFreshness - time.Second)

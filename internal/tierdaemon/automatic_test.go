@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/chunkylock"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/index"
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
 )
@@ -27,6 +28,13 @@ func TestAutomaticRequiresExplicitAuthorization(t *testing.T) {
 			t.Fatalf("accepted %+v", config)
 		}
 	}
+	f.cfg.Automatic = nil
+	f.cfg.AllowPilot = true
+	f.cfg.Automatic = &AutomaticConfig{TargetFreeBytes: f.cfg.MinFreeBytes, IntervalSeconds: 300, RetireRetained: true}
+	if _, err := start(context.Background(), f.cfg, f.deps); err == nil {
+		t.Fatal("automatic retirement accepted without retirement authorization")
+	}
+	f.cfg.AllowPilot = false
 	f.cfg.Automatic = nil
 	r, err := start(context.Background(), f.cfg, f.deps)
 	if err != nil {
@@ -123,7 +131,7 @@ func TestAutomaticStopsOnCancellationAndUncertainMove(t *testing.T) {
 	err := runAutomatic(ctx, config, func(context.Context, uint64) (Plan, error) {
 		checks++
 		return Plan{}, nil
-	}, nil, func(event AutomaticEvent) { cancel() })
+	}, nil, nil, func(event AutomaticEvent) { cancel() })
 	if err != nil || checks != 1 {
 		t.Fatalf("cancellation checks %d, error %v", checks, err)
 	}
@@ -135,9 +143,54 @@ func TestAutomaticStopsOnCancellationAndUncertainMove(t *testing.T) {
 		return Plan{RemoteMeasured: true, Candidates: []Candidate{{Bytes: 8192}}}, nil
 	}, func(context.Context, index.Key) (transfer.Result, error) {
 		return transfer.Result{}, errors.New("partial transfer")
-	}, nil)
+	}, nil, nil)
 	if err == nil || checks != 1 {
 		t.Fatalf("uncertain move retried or ignored, checks %d, error %v", checks, err)
+	}
+}
+
+func TestAutomaticRetirementOnlyUnderPressure(t *testing.T) {
+	key := index.Key{Dimension: "overworld", RegionX: 1}
+	failed := errors.New("removal acknowledgement lost")
+	for _, tc := range []struct {
+		name       string
+		plan       Plan
+		retireErr  error
+		retireSize int64
+		wantState  string
+		wantCall   bool
+		wantStop   bool
+	}{
+		{name: "local space available", plan: Plan{LocalFreeBytes: 100, RemoteMeasured: true}, wantState: "idle"},
+		{name: "unmeasured", plan: Plan{}, wantState: "idle"},
+		{name: "headroom available", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: PilotMaxBytes}, wantState: "idle"},
+		{name: "move available", plan: Plan{RemoteMeasured: true, Candidates: []Candidate{{Key: key, Bytes: 8192}}}, wantState: "moved"},
+		{name: "no candidates to move", plan: Plan{RemoteMeasured: true}, wantState: "idle"},
+		{name: "no candidate", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retireErr: errNoRetirementCandidate, wantState: "remote-full", wantCall: true},
+		{name: "record disappeared during removal", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retireErr: index.ErrNotFound, wantState: "stopped", wantCall: true, wantStop: true},
+		{name: "busy", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retireErr: chunkylock.ErrBusy, wantState: "retirement-deferred", wantCall: true},
+		{name: "changed local copy", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retireErr: transfer.ErrRetirementDeferred, wantState: "retirement-deferred", wantCall: true},
+		{name: "uncertain removal", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retireErr: failed, wantState: "stopped", wantCall: true, wantStop: true},
+		{name: "invalid result", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retireSize: PilotMaxBytes + 1, wantState: "stopped", wantCall: true, wantStop: true},
+		{name: "success", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retireSize: 8192, wantState: "retired", wantCall: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			called := false
+			event, err := automaticCycle(context.Background(), 100,
+				func(context.Context, uint64) (Plan, error) { return tc.plan, nil },
+				func(context.Context, index.Key) (transfer.Result, error) {
+					return transfer.Result{State: index.Warm, StoredBytes: 8192}, nil
+				}, func(_ context.Context, after index.Key) (index.Key, int64, error) {
+					called = true
+					if after != key {
+						t.Fatal("wrong retirement cursor")
+					}
+					return key, tc.retireSize, tc.retireErr
+				}, index.Key{}, key)
+			if event.State != tc.wantState || called != tc.wantCall || (err != nil) != tc.wantStop {
+				t.Fatalf("event %+v, called %v, error %v", event, called, err)
+			}
+		})
 	}
 }
 

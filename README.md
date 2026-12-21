@@ -153,13 +153,17 @@ remote usage, then attempts at most one 64 MiB bundle through the same guards
 as the manual pilot. The current Paper guard requires an empty server and can
 briefly reject logins. A busy guard defers the attempt. An uncertain guard
 release or transfer stops scheduling for operator
-review and may require offline recovery. No automatic remote retirement is
-performed. A retained copy can be removed one region at a time with
+review and may require offline recovery. A retained copy can be removed one region at a time with
 `retire -state /absolute/state -dimension overworld -x REGION_X -z REGION_Z
 -execute` only when `allow_retirement` and `allow_pilot` are both explicitly
 enabled. This verifies the unchanged local bundle, holds the writer barriers,
 and requires a fresh remote quota proof. Failed removal acknowledgements leave
-the retirement record available for a guarded retry. Leave these options absent
+the retirement record available for a guarded retry. To allow the scheduler to
+retire retained copies when remote headroom prevents a move, explicitly set
+`automatic.retire_retained` and `allow_retirement` along with `allow_pilot`.
+Each interval considers at most one idle, unpinned copy and rechecks the local
+bundle and writer barriers before removal. Changed copies remain retained.
+Unexpected errors stop scheduling for review. Leave these options absent
 in production until the rollout gates
 have been independently approved.
 

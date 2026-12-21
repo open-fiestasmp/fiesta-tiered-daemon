@@ -945,6 +945,41 @@ func (s *Store) Retirements() ([]Retirement, error) {
 	return result, rows.Err()
 }
 
+// NextRetirementCandidate returns one idle, unpinned local copy with a retained
+// Tier 2 object. The caller must verify the actual files under the writer guard.
+func (s *Store) NextRetirementCandidate(cutoff time.Time, maxBytes int64, after Key) (Retirement, error) {
+	if cutoff.IsZero() || maxBytes < 8192 {
+		return Retirement{}, errors.New("retirement cutoff and size limit are required")
+	}
+	query := `SELECT x.dimension,x.region_x,x.region_z,x.tier,x.stored_bytes,x.stored_sha256,x.created_at
+		FROM remote_retirements x JOIN regions r USING (dimension,region_x,region_z)
+		WHERE x.tier=2 AND r.tier=1 AND r.state='ACTIVE' AND r.pinned=0
+		AND r.remote_ready=0 AND r.pending_ready=0 AND r.last_accessed>0 AND r.last_accessed<=?
+		AND x.stored_bytes BETWEEN 8192 AND ? AND lower(r.sha256)=lower(x.stored_sha256)`
+	args := []any{unix(cutoff), maxBytes}
+	if after != (Key{}) {
+		if err := validateKey(after); err != nil {
+			return Retirement{}, err
+		}
+		query += ` AND (x.dimension,x.region_x,x.region_z) > (?,?,?)`
+		args = append(args, after.Dimension, after.RegionX, after.RegionZ)
+	}
+	query += ` ORDER BY x.dimension,x.region_x,x.region_z LIMIT 1`
+	var record Retirement
+	var tier int
+	var created int64
+	err := s.db.QueryRow(query, args...).Scan(&record.Dimension, &record.RegionX, &record.RegionZ,
+		&tier, &record.StoredBytes, &record.StoredSHA256, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Retirement{}, ErrNotFound
+	}
+	if err != nil {
+		return Retirement{}, err
+	}
+	record.Tier, record.CreatedAt = Tier(tier), fromUnix(created)
+	return record, nil
+}
+
 func (s *Store) GetRetirement(key Key) (Retirement, error) {
 	if err := validateKey(key); err != nil {
 		return Retirement{}, err

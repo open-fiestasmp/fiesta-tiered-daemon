@@ -345,6 +345,47 @@ func TestGetRetirementReturnsOnlyTheRequestedRegion(t *testing.T) {
 	}
 }
 
+func TestNextRetirementCandidateFiltersAndRotates(t *testing.T) {
+	store := openTestStore(t)
+	now := time.Now().UTC()
+	for x := int64(0); x < 7; x++ {
+		region := testRegion(x, 0, 8192)
+		region.LastAccessed = now.Add(-2 * time.Hour)
+		if err := store.InsertLocal(region); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`INSERT INTO remote_retirements VALUES('overworld',?,0,2,8192,?,?)`, x, testHash, unix(now)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, statement := range []string{
+		`UPDATE regions SET pinned=1 WHERE region_x=1`,
+		`UPDATE regions SET pending_ready=1 WHERE region_x=2`,
+		`UPDATE regions SET last_accessed=9000000000000000000 WHERE region_x=3`,
+		`UPDATE remote_retirements SET stored_bytes=16384 WHERE region_x=4`,
+		`UPDATE remote_retirements SET stored_sha256=printf('%064d',1) WHERE region_x=5`,
+	} {
+		if _, err := store.db.Exec(statement); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cutoff := now.Add(-time.Hour)
+	first, err := store.NextRetirementCandidate(cutoff, 8192, Key{})
+	if err != nil || first.RegionX != 0 {
+		t.Fatalf("first: %+v, %v", first, err)
+	}
+	last, err := store.NextRetirementCandidate(cutoff, 8192, first.Key)
+	if err != nil || last.RegionX != 6 {
+		t.Fatalf("last: %+v, %v", last, err)
+	}
+	if _, err := store.NextRetirementCandidate(cutoff, 8192, last.Key); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("end of candidates: %v", err)
+	}
+	if _, err := store.NextRetirementCandidate(time.Time{}, 8192, Key{}); err == nil {
+		t.Fatal("accepted missing cutoff")
+	}
+}
+
 func TestTierTransitionsAreConditionalAndPreserveHash(t *testing.T) {
 	store := openTestStore(t)
 	region := testRegion(4, -2, 16384)

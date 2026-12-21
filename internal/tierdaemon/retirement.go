@@ -11,11 +11,45 @@ import (
 	"github.com/open-fiestasmp/fiesta-tiered-daemon/internal/transfer"
 )
 
+var errNoRetirementCandidate = errors.New("no eligible retained copy")
+
 // Retire removes one retained remote duplicate after verifying the complete
 // local copy under the same writer barriers used for a pilot. It is opt-in.
 func (r *Runtime) Retire(ctx context.Context, key index.Key) (int64, error) {
+	return r.retireRegion(ctx, key, pilotIdleTime)
+}
+
+func (r *Runtime) retireNext(ctx context.Context, after index.Key) (index.Key, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return index.Key{}, 0, err
+	}
+	r.lifetime.RLock()
+	if r.closing || r.index == nil {
+		r.lifetime.RUnlock()
+		return index.Key{}, 0, errors.New("runtime is not ready")
+	}
+	cutoff := time.Now().Add(-pilotIdleTime)
+	record, err := r.index.NextRetirementCandidate(cutoff, PilotMaxBytes, after)
+	if errors.Is(err, index.ErrNotFound) && after != (index.Key{}) {
+		record, err = r.index.NextRetirementCandidate(cutoff, PilotMaxBytes, index.Key{})
+	}
+	r.lifetime.RUnlock()
+	if errors.Is(err, index.ErrNotFound) {
+		return index.Key{}, 0, errNoRetirementCandidate
+	}
+	if err != nil {
+		return index.Key{}, 0, err
+	}
+	bytes, err := r.Retire(ctx, record.Key)
+	return record.Key, bytes, err
+}
+
+func (r *Runtime) retireRegion(ctx context.Context, key index.Key, idleTTL time.Duration) (int64, error) {
 	if r == nil {
 		return 0, errors.New("runtime is required")
+	}
+	if idleTTL <= 0 {
+		return 0, errors.New("positive retirement idle duration is required")
 	}
 	r.lifetime.RLock()
 	defer r.lifetime.RUnlock()
@@ -36,7 +70,7 @@ func (r *Runtime) Retire(ctx context.Context, key index.Key) (int64, error) {
 	guard := &transfer.RemoteQuotaGuard{Transport: r.cfg.Remote, AccountRoot: r.cfg.AccountRoot,
 		Tier2LimitBytes: r.index.Tier2Limits().Hard, Base: r.writerGuard(key.Dimension)}
 	retirer := &transfer.Retirer{Index: r.index, Store: r.store, Guard: guard,
-		IdleTTL: pilotIdleTime, MaxBytes: PilotMaxBytes}
+		IdleTTL: idleTTL, MaxBytes: PilotMaxBytes}
 	if err := retirer.Retire(ctx, r.cfg.Backing[key.Dimension], record); err != nil {
 		return 0, err
 	}
