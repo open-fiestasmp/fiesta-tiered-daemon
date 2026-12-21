@@ -65,13 +65,13 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 		if err != nil || p.LocalFreeBytes >= target || !p.RemoteMeasured {
 			return p, err
 		}
-		if p.MoveBlockedByHeadroom && config.RetireRetained && r.cfg.AllowRetirement {
+		if needsRemoteSpace(p) && len(p.Candidates) == 0 && config.RetireRetained && r.cfg.AllowRetirement {
 			available, err := r.hasRetirementCandidate()
 			if err != nil || available {
 				return p, err
 			}
 		}
-		if !shouldDiscover(p, target, config.RetireRetained) {
+		if !shouldDiscover(p, target) {
 			return p, nil
 		}
 		// Newly indexed regions start their idle timer now and cannot appear
@@ -91,11 +91,12 @@ func (r *Runtime) RunAutomatic(ctx context.Context, report func(AutomaticEvent))
 	return runAutomatic(ctx, config, plan, r.Pilot, retire, report)
 }
 
-func shouldDiscover(p Plan, target uint64, retireRetained bool) bool {
-	if p.LocalFreeBytes >= target || !p.RemoteMeasured {
-		return false
-	}
-	return p.RemoteHeadroomBytes >= 8192 || (retireRetained && !p.MoveBlockedByHeadroom)
+func needsRemoteSpace(p Plan) bool {
+	return p.MoveBlockedByHeadroom || p.RemoteHeadroomBytes < 8192
+}
+
+func shouldDiscover(p Plan, target uint64) bool {
+	return p.LocalFreeBytes < target && p.RemoteMeasured && len(p.Candidates) == 0 && p.RemoteHeadroomBytes >= 8192
 }
 
 func runAutomatic(ctx context.Context, config AutomaticConfig,
@@ -137,7 +138,7 @@ func automaticCycle(ctx context.Context, target uint64,
 	retire func(context.Context, index.Key) (index.Key, int64, error), last, lastRetired index.Key) (AutomaticEvent, error) {
 	p, err := plan(ctx, target)
 	if err == nil && retire != nil && p.LocalFreeBytes < target && p.RemoteMeasured &&
-		p.MoveBlockedByHeadroom && len(p.Candidates) == 0 {
+		needsRemoteSpace(p) && len(p.Candidates) == 0 {
 		key, bytes, retireErr := retire(ctx, lastRetired)
 		switch {
 		case errors.Is(retireErr, errNoRetirementCandidate):

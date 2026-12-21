@@ -79,22 +79,19 @@ func TestAutomaticDoesNotAcquireWriterBarriersWhenSpaceIsSufficient(t *testing.T
 
 func TestShouldDiscover(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		plan   Plan
-		retire bool
-		want   bool
+		name string
+		plan Plan
+		want bool
 	}{
 		{name: "local space sufficient", plan: Plan{LocalFreeBytes: 100, RemoteMeasured: true}},
 		{name: "remote unmeasured"},
-		{name: "blocked move without retirement", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 10000, MoveBlockedByHeadroom: true}, want: true},
-		{name: "small headroom can discover smaller regions", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 10000, MoveBlockedByHeadroom: true}, retire: true, want: true},
-		{name: "no headroom for discovery", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retire: true},
-		{name: "no headroom or retirement", plan: Plan{RemoteMeasured: true}},
-		{name: "discovery with retirement", plan: Plan{RemoteMeasured: true}, retire: true, want: true},
+		{name: "smaller region may fit", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 10000, MoveBlockedByHeadroom: true}, want: true},
+		{name: "no headroom", plan: Plan{RemoteMeasured: true}},
+		{name: "move first", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 8192, Candidates: []Candidate{{Bytes: 8192}}}},
 		{name: "headroom available", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 8192}, want: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := shouldDiscover(tc.plan, 100, tc.retire); got != tc.want {
+			if got := shouldDiscover(tc.plan, 100); got != tc.want {
 				t.Fatalf("shouldDiscover = %v, want %v", got, tc.want)
 			}
 		})
@@ -243,7 +240,8 @@ func TestAutomaticRetirementOnlyUnderPressure(t *testing.T) {
 		{name: "unmeasured", plan: Plan{}, wantState: "idle"},
 		{name: "headroom available", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: PilotMaxBytes}, wantState: "idle"},
 		{name: "move available", plan: Plan{RemoteMeasured: true, Candidates: []Candidate{{Key: key, Bytes: 8192}}}, wantState: "moved"},
-		{name: "no candidates to move", plan: Plan{RemoteMeasured: true}, wantState: "idle"},
+		{name: "no candidates to move", plan: Plan{RemoteMeasured: true, RemoteHeadroomBytes: 8192}, wantState: "idle"},
+		{name: "no headroom before discovery", plan: Plan{RemoteMeasured: true}, retireSize: 8192, wantState: "retired", wantCall: true},
 		{name: "no candidate", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retireErr: errNoRetirementCandidate, wantState: "remote-full", wantCall: true},
 		{name: "record disappeared during removal", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retireErr: index.ErrNotFound, wantState: "stopped", wantCall: true, wantStop: true},
 		{name: "busy", plan: Plan{RemoteMeasured: true, MoveBlockedByHeadroom: true}, retireErr: chunkylock.ErrBusy, wantState: "retirement-deferred", wantCall: true},
