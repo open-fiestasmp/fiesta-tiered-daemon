@@ -321,3 +321,22 @@ A separate test copied three stable world files into an isolated sample,
 uploaded and recalled them, and matched their hashes. The download took about
 10.5 seconds. The source world was read only and the synthetic remote copy
 was removed after verification.
+
+## Streamed recall candidate — 2026-12-21
+
+Dedicated-volume recalls can stream a checked bundle over one pinned SSH
+channel. The remote reader is read-only and rejects symlinks and unexpected
+members. The daemon validates the manifest against its index, hashes every
+file and checks the remote process exit before installing the staged copy.
+The stream is bounded to two minutes. Other quota modes retain SFTP reads.
+
+The Go race suite and vet passed. An isolated Paper/FUSE test with the
+dedicated remote volume passed recall, retained-copy retirement and restart.
+Its synthetic cold read took 3.4 seconds in one run. A separate sample of
+three copied world files passed hash verification after a 4.9-second download,
+compared with 10.5 seconds for the earlier SFTP path. These are single
+host-side samples and do not measure production player latency.
+
+Production offload and eviction remain disabled. Independent review, a
+stopped-writer layout migration, recovery validation and a monitored pilot
+are still required before enabling them.

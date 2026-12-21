@@ -41,6 +41,16 @@ func CollectRemoteQuota(ctx context.Context, config sftptransport.Config, accoun
 // DialVerifiedVolume verifies the pinned volume and opens SFTP on the same
 // authenticated connection. The returned session owns that connection.
 func DialVerifiedVolume(ctx context.Context, config sftptransport.Config, accountRoot string, limit int64) (*sftptransport.Session, error) {
+	client, err := DialVerifiedSSH(ctx, config, accountRoot, limit)
+	if err != nil {
+		return nil, err
+	}
+	return sftptransport.OpenSFTP(ctx, client, config.Root)
+}
+
+// DialVerifiedSSH returns a pinned connection after checking the dedicated
+// volume. The caller owns the connection.
+func DialVerifiedSSH(ctx context.Context, config sftptransport.Config, accountRoot string, limit int64) (*ssh.Client, error) {
 	if err := config.Validate(); err != nil {
 		return nil, err
 	}
@@ -60,7 +70,7 @@ func DialVerifiedVolume(ctx context.Context, config sftptransport.Config, accoun
 		}
 		return nil, err
 	}
-	return sftptransport.OpenSFTP(ctx, client, config.Root)
+	return client, nil
 }
 
 func collectVolume(ctx context.Context, client *ssh.Client, config sftptransport.Config, accountRoot string, limit int64, includeAccount bool) (Proof, error) {

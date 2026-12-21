@@ -243,6 +243,10 @@ func readManifestFile(remote remoteFS, root string) (objectstore.Manifest, error
 	if len(data) == 0 || len(data) > 4<<20 {
 		return objectstore.Manifest{}, errors.New("Tier 2 manifest exceeds its size limit")
 	}
+	return decodeManifest(data)
+}
+
+func decodeManifest(data []byte) (objectstore.Manifest, error) {
 	decoder := json.NewDecoder(strings.NewReader(string(data)))
 	decoder.DisallowUnknownFields()
 	var manifest objectstore.Manifest

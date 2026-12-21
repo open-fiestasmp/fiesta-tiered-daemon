@@ -369,6 +369,12 @@ Verify writer paths before any pilot.
 The command does not enable quotas, transfer data or change services.
 No production offload is enabled by this check.
 
+Dedicated-volume recalls require Python 3 on the remote host and permission
+to run the read-only bundle reader over the pinned SSH connection. The reader
+streams the manifest and members in one channel. The daemon checks the trusted
+index hash, each file hash and the remote exit status before installing data.
+The stream has a two-minute deadline. Other quota modes retain SFTP reads.
+
 The disposable Btrfs integration script also tests the remote collector over
 an ephemeral loopback SSH connection. It does not modify Luna.
 

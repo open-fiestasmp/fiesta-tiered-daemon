@@ -74,6 +74,7 @@ type Store struct {
 	quotaConfig  *sftptransport.Config
 	accountRoot  string
 	open         openRemote
+	stream       func(context.Context, index.Key) (readBundle, error)
 	minFreeBytes int64
 	tier2Limits  index.Tier2Limits
 }
@@ -105,6 +106,11 @@ func NewWithLimit(config sftptransport.Config, accountRoot string, hardLimit int
 	store.tier2Limits = limits
 	store.authority = config.Authority()
 	store.quotaConfig, store.accountRoot = &config, accountRoot
+	if config.QuotaVolumeImage != "" {
+		store.stream = func(ctx context.Context, key index.Key) (readBundle, error) {
+			return openBundleStream(ctx, config, accountRoot, limits.Hard, key)
+		}
+	}
 	return store, nil
 }
 
@@ -375,20 +381,41 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 	defer unlock()
 	// Recall only reads remote files. The trusted index and per-file hashes
 	// authenticate the downloaded bytes without a second quota probe.
-	remote, err := s.openChecked(ctx)
-	if err != nil {
-		return objectstore.Prepared{}, err
-	}
-	defer remote.Close()
-	remoteDir, err := s.checkedObjectDescendants(remote, key)
-	if err != nil {
-		return objectstore.Prepared{}, err
-	}
-	// The download hashes every member against the trusted manifest. Avoid
-	// transferring the same data twice over the remote connection.
-	manifest, err := inspectRemote(ctx, remote, remoteDir, key)
-	if err != nil {
-		return objectstore.Prepared{}, err
+	var manifest objectstore.Manifest
+	var download func(string) error
+	if s.stream != nil {
+		stream, err := s.stream(ctx, key)
+		if err != nil {
+			return objectstore.Prepared{}, err
+		}
+		defer stream.Close()
+		manifest, err = readStreamManifest(stream, key)
+		if err != nil {
+			return objectstore.Prepared{}, err
+		}
+		download = func(destination string) error {
+			if err := downloadStream(ctx, stream, destination, manifest.Files); err != nil {
+				return err
+			}
+			return stream.Wait()
+		}
+	} else {
+		remote, err := s.openChecked(ctx)
+		if err != nil {
+			return objectstore.Prepared{}, err
+		}
+		defer remote.Close()
+		remoteDir, err := s.checkedObjectDescendants(remote, key)
+		if err != nil {
+			return objectstore.Prepared{}, err
+		}
+		manifest, err = inspectRemote(ctx, remote, remoteDir, key)
+		if err != nil {
+			return objectstore.Prepared{}, err
+		}
+		download = func(destination string) error {
+			return downloadMembers(ctx, remote, remoteDir, destination, manifest.Files)
+		}
 	}
 	if manifest.BundleSHA256 != strings.ToLower(expected) {
 		return objectstore.Prepared{}, errors.New("Tier 2 bundle hash does not match the trusted index")
@@ -414,7 +441,7 @@ func (s *Store) Fetch(ctx context.Context, key index.Key, stagingRoot, expected 
 			err = errors.Join(err, prepared.Cleanup())
 		}
 	}()
-	if err := downloadMembers(ctx, remote, remoteDir, prepared.Path, manifest.Files); err != nil {
+	if err := download(prepared.Path); err != nil {
 		return objectstore.Prepared{}, err
 	}
 	if err := writeLocalManifest(prepared.Path, manifest); err != nil {
